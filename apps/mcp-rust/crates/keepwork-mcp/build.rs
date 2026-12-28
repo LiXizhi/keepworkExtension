@@ -68,6 +68,15 @@ fn main() {
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let workspace = crate_dir.join("../..");
     let mut files = Vec::new();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let file = crate_dir.join("src/personas/wechat_macos.m");
+        cc::Build::new().file(&file).flag("-fobjc-arc").flag("-fblocks").compile("wechat_macos");
+        files.push(file);
+        for framework in ["AppKit","ApplicationServices","Vision","Security","CoreGraphics"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    }
     source_files(&crate_dir.join("src"), &mut files);
     files.extend([crate_dir.join("Cargo.toml"), crate_dir.join("build.rs")]);
     let mut entries = files

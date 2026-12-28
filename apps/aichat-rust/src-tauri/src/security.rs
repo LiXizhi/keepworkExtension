@@ -116,12 +116,34 @@ fn is_keepwork_cdn(parsed: &Url) -> bool {
         && parsed.port_or_known_default() == Some(443)
 }
 
-fn is_login_provider_host(host: &str) -> bool {
-    matches!(host, "accounts.google.com" | "open.weixin.qq.com")
-        || host == "feishu.cn"
+fn is_login_provider_popup(host: &str, path: &str) -> bool {
+    // Feishu and Lark also host tenant documents, native message links and
+    // media. Only authentication flows need an in-app window and its opener.
+    if host == "feishu.cn"
         || host.ends_with(".feishu.cn")
         || host == "larksuite.com"
         || host.ends_with(".larksuite.com")
+    {
+        return matches!(
+            host,
+            "accounts.feishu.cn"
+                | "accounts.larksuite.com"
+                | "passport.feishu.cn"
+                | "passport.larksuite.com"
+                | "login.feishu.cn"
+                | "login.larksuite.com"
+        ) || [
+            "/open-apis/authen",
+            "/suite/passport",
+            "/oauth",
+            "/oauth2",
+            "/login",
+            "/sso",
+        ]
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")));
+    }
+    matches!(host, "accounts.google.com" | "open.weixin.qq.com")
         || host == "dingtalk.com"
         || host.ends_with(".dingtalk.com")
 }
@@ -169,7 +191,7 @@ pub fn allowed_in_app_popup(raw_url: &str, dev_url: Option<&str>) -> bool {
     {
         return false;
     }
-    if is_login_provider_host(host) {
+    if is_login_provider_popup(host, parsed.path()) {
         return true;
     }
     if let Ok(entry) = Url::parse(ENTRY) {
@@ -397,6 +419,27 @@ mod tests {
                 None
             ));
             assert!(external_url(&format!("{url}&access_token=private")).is_none());
+        }
+    }
+
+    #[test]
+    fn feishu_content_links_go_to_the_system_browser() {
+        for link in [
+            "https://team.feishu.cn/docx/demo",
+            "https://team.larksuite.com/wiki/demo",
+            "https://applink.feishu.cn/client/chat/open?openChatId=oc_demo&position=5",
+            "https://team.feishu.cn/file/demo.mp4?foo=1&v=2",
+            "https://example.com/demo.mp4",
+        ] {
+            assert!(!allowed_in_app_popup(link, None), "{link}");
+            assert_eq!(external_url(link).as_deref(), Some(link));
+        }
+        for login in [
+            "https://open.feishu.cn/open-apis/authen/v1/index",
+            "https://accounts.larksuite.com/open-apis/authen/v1/authorize",
+            "https://team.feishu.cn/suite/passport/oauth/authorize",
+        ] {
+            assert!(allowed_in_app_popup(login, None), "{login}");
         }
     }
 

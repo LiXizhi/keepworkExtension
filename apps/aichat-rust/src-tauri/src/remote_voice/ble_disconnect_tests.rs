@@ -18,42 +18,6 @@ fn record(event: &'static str) {
     EVENTS.with(|events| events.borrow_mut().push(event));
 }
 
-struct TestChannel<'a> {
-    id: Uuid,
-    handlers: &'a Mutex<Vec<(Uuid, i64)>>,
-}
-
-impl NotificationChannel for TestChannel<'_> {
-    async fn stop_notifications(&mut self) -> Result<(), Failure> {
-        record(match self.id {
-            CONTROL => "stop-control",
-            AUDIO => "stop-audio",
-            _ => "stop-other",
-        });
-        match RESPONSE.with(Cell::get) {
-            Response::Stop => Ok(()),
-            Response::Fail => Err(Failure::temporary("通知写入失败")),
-            Response::Wait => pending().await,
-        }
-    }
-
-    fn detach(&mut self) {
-        detach_handler(self.id, self.handlers);
-    }
-}
-
-fn detach_handler(id: Uuid, handlers: &Mutex<Vec<(Uuid, i64)>>) {
-    record(match id {
-        TX => "detach-tx",
-        CONTROL => "detach-control",
-        AUDIO => "detach-audio",
-        _ => "detach-other",
-    });
-    if let Ok(mut handlers) = handlers.lock() {
-        handlers.retain(|(handler, _)| *handler != id);
-    }
-}
-
 struct TestResources {
     handlers: Mutex<Vec<(Uuid, i64)>>,
     link: bool,
@@ -81,39 +45,46 @@ impl TestResources {
 }
 
 impl DisconnectResources for TestResources {
-    type Channel<'a> = TestChannel<'a>;
-
-    fn channel(&self, id: Uuid) -> Option<Self::Channel<'_>> {
-        [TX, CONTROL, AUDIO].contains(&id).then(|| TestChannel {
-            id,
-            handlers: &self.handlers,
-        })
-    }
-
     fn is_closed(&self) -> bool {
         self.closed
     }
 
-    fn mark_closed(&mut self) {
-        self.closed = true;
+    fn detach_notifications(&self) -> Vec<Uuid> {
+        let mut handlers = self.handlers.lock().unwrap();
+        handlers
+            .drain(..)
+            .map(|(id, _)| {
+                record(match id {
+                    CONTROL => "detach-control",
+                    AUDIO => "detach-audio",
+                    _ => "detach-other",
+                });
+                id
+            })
+            .collect()
     }
 
-    fn detach(&self, id: Uuid) {
-        detach_handler(id, &self.handlers);
+    fn can_stop_notifications(&self) -> bool {
+        self.link
+    }
+
+    async fn stop_notifications(&self, id: Uuid) -> Result<(), Failure> {
+        record(match id {
+            CONTROL => "stop-control",
+            AUDIO => "stop-audio",
+            _ => "stop-other",
+        });
+        match RESPONSE.with(Cell::get) {
+            Response::Stop => Ok(()),
+            Response::Fail => Err(Failure::temporary("通知写入失败")),
+            Response::Wait => pending().await,
+        }
     }
 
     fn close_watch(&mut self) {
         if self.link {
             self.link = false;
             record("close-watch");
-        }
-    }
-
-    fn close_gatt_session(&mut self) {
-        if self.gatt_session {
-            self.gatt_session = false;
-            record("maintain-false");
-            record("close-gatt-session");
         }
     }
 
@@ -126,7 +97,12 @@ impl DisconnectResources for TestResources {
         });
     }
 
-    fn close_service_and_device(&self) {
+    fn release_connection(&mut self) {
+        assert!(!self.closed);
+        self.closed = true;
+        self.gatt_session = false;
+        record("maintain-false");
+        record("close-gatt-session");
         record("close-service");
         record("close-device");
     }
@@ -163,19 +139,16 @@ async fn normal_stop_disables_notifications_then_releases_every_reference_once()
     assert_eq!(
         events(),
         [
+            "detach-control",
+            "detach-audio",
             "stop-control",
-            "detach-control",
             "stop-audio",
-            "detach-audio",
-            "detach-tx",
-            "detach-control",
-            "detach-audio",
             "close-watch",
-            "maintain-false",
-            "close-gatt-session",
             "close-tx",
             "close-control",
             "close-audio",
+            "maintain-false",
+            "close-gatt-session",
             "close-service",
             "close-device",
         ]
@@ -183,7 +156,7 @@ async fn normal_stop_disables_notifications_then_releases_every_reference_once()
     resources.disconnect().await;
     resources.close();
     drop(resources);
-    assert_eq!(events().len(), 15);
+    assert_eq!(events().len(), 12);
 }
 
 #[tokio::test]
@@ -201,7 +174,7 @@ async fn failed_notification_writes_still_release_every_reference() {
     );
     assert!(events()
         .windows(2)
-        .any(|events| events == ["close-gatt-session", "close-tx"]));
+        .any(|events| events == ["close-gatt-session", "close-service"]));
     assert_eq!(
         events()
             .iter()
@@ -212,7 +185,7 @@ async fn failed_notification_writes_still_release_every_reference() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stuck_notification_writes_time_out_before_references_are_released() {
+async fn first_timeout_skips_the_second_shutdown_write() {
     reset(Response::Wait);
     let mut resources = TestResources::new();
     {
@@ -224,7 +197,7 @@ async fn stuck_notification_writes_time_out_before_references_are_released() {
                 .is_err()
         );
         assert!(!events().iter().any(|event| event.starts_with("close-")));
-        assert_eq!(events(), ["stop-control"]);
+        assert_eq!(events(), ["detach-control", "detach-audio", "stop-control"]);
         disconnect.as_mut().await;
     }
     assert_closed(&resources);
@@ -233,7 +206,7 @@ async fn stuck_notification_writes_time_out_before_references_are_released() {
             .iter()
             .filter(|event| event.starts_with("stop-"))
             .count(),
-        2
+        1
     );
     assert_eq!(
         events()
@@ -253,15 +226,14 @@ fn dropping_resources_before_disconnect_still_releases_every_reference_once() {
     assert_eq!(
         events(),
         [
-            "detach-tx",
             "detach-control",
             "detach-audio",
             "close-watch",
-            "maintain-false",
-            "close-gatt-session",
             "close-tx",
             "close-control",
             "close-audio",
+            "maintain-false",
+            "close-gatt-session",
             "close-service",
             "close-device",
         ]
@@ -270,8 +242,96 @@ fn dropping_resources_before_disconnect_still_releases_every_reference_once() {
 
 #[test]
 fn subscription_descriptor_prefers_notify_over_indicate() {
-    assert_eq!(subscription_descriptor(true, true), Some(Descriptor::Notify));
-    assert_eq!(subscription_descriptor(true, false), Some(Descriptor::Notify));
-    assert_eq!(subscription_descriptor(false, true), Some(Descriptor::Indicate));
+    assert_eq!(
+        subscription_descriptor(true, true),
+        Some(Descriptor::Notify)
+    );
+    assert_eq!(
+        subscription_descriptor(true, false),
+        Some(Descriptor::Notify)
+    );
+    assert_eq!(
+        subscription_descriptor(false, true),
+        Some(Descriptor::Indicate)
+    );
     assert_eq!(subscription_descriptor(false, false), None);
+}
+
+#[tokio::test]
+async fn disconnected_remote_never_receives_shutdown_writes() {
+    reset(Response::Wait);
+    let mut resources = TestResources::new();
+    resources.link = false;
+    resources.disconnect().await;
+    assert_closed(&resources);
+    assert!(!events().iter().any(|event| event.starts_with("stop-")));
+}
+
+#[tokio::test]
+async fn only_registered_channels_are_disabled() {
+    reset(Response::Stop);
+    let mut resources = TestResources::new();
+    resources.handlers.lock().unwrap().remove(0);
+    resources.disconnect().await;
+    assert_closed(&resources);
+    assert_eq!(
+        &events()[..3],
+        ["detach-audio", "stop-audio", "close-watch"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_disconnect_then_close_never_detaches_twice() {
+    reset(Response::Wait);
+    let mut resources = TestResources::new();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), resources.disconnect())
+            .await
+            .is_err()
+    );
+    resources.close();
+    assert_closed(&resources);
+    drop(resources);
+    assert_eq!(
+        events().iter().filter(|s| s.starts_with("detach-")).count(),
+        2
+    );
+    assert_eq!(events().iter().filter(|s| **s == "close-device").count(), 1);
+}
+
+#[tokio::test]
+async fn native_completion_keeps_owners_alive_after_timeout() {
+    // This actual WinRT operation ignores Cancel(), just like a late driver completion.
+    let (finish, wait) = std::sync::mpsc::channel();
+    let operation = IAsyncOperation::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        Ok(GattCommunicationStatus::Success)
+    });
+    let owner = Arc::new(());
+    let weak = Arc::downgrade(&owner);
+    let write = await_gatt(operation, owner);
+    assert!(tokio::time::timeout(Duration::from_millis(20), write)
+        .await
+        .is_err());
+    assert!(weak.upgrade().is_some());
+    finish.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while weak.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("owner must be released after completion");
+}
+
+#[tokio::test]
+async fn synchronous_completion_releases_owner_before_return() {
+    let owner = Arc::new(());
+    let weak = Arc::downgrade(&owner);
+    let operation = IAsyncOperation::ready(Ok(GattCommunicationStatus::Success));
+    assert!(matches!(
+        await_gatt(operation, owner).await,
+        Ok(GattCommunicationStatus::Success)
+    ));
+    assert!(weak.upgrade().is_none());
 }

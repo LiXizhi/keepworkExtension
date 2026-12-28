@@ -200,7 +200,7 @@ export class PersonaWechat {
                 windowsChatReadGranted:windowsChatReadVersion && window.chatReadVersion===1 && !state.expired ? true : undefined,
                 windowsSendMode:windowsSendGrantVersion && !state.expired ? window.sendMode ?? 'confirm' : undefined,
                 windowsSendVersion:this.windows?.send && state.status==='已连接' && !state.expired ? 1 : undefined,
-                status:state.status,rows:state.status==='已连接' ? state.rows : undefined,windowsNotice:state.notice,last:state.rows ? checked : undefined};
+                status:state.status,rows:!state.expired && (state.status==='已连接' || state.status==='仅可预览会话') ? state.rows : undefined,windowsNotice:state.notice,last:state.rows ? checked : undefined};
         }
         if(!b)return {...web,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,enabled:false,status:'未绑定'};
         const {owner:_,id:__,profileId:___,...state}=b;
@@ -351,6 +351,7 @@ export class PersonaWechat {
                 fs.rmSync(this.file,{force:true});
                 this.binding=undefined;
             }
+            if(state.status==='仅可预览会话')window={...window,sendMode:'confirm',chatReadVersion:undefined};
             if(state.expired && window.sendMode==='session')window={...window,sendMode:'confirm'};
             this.desktop={owner,id,window,state,checked:Date.now(),recentRecipient:!select && !state.expired ? current?.recentRecipient : undefined};
             this.change(owner);

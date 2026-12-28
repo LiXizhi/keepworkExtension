@@ -384,6 +384,21 @@ Debug 默认启用 AIChat 本地源码服务。Release 可通过 `AICHAT_DESKTOP
 
 隔离联调时，将 `KP_TEST_VSCODE_CLI` 指向旧版扩展的 `dist/cli.js`，将 `KP_TEST_RUST_BUNDLE` 指向包含 `runtime.json` 的 Rust 包目录。在本目录运行 `cargo test --manifest-path src-tauri/Cargo.toml --features dev-bins --lib live_vscode_to_rust_handoff -- --ignored --nocapture`。测试使用临时用户目录、独立端口和真实程序，分别覆盖开启和关闭鉴权。
 
+### Windows 本地崩溃转储
+
+调试意外退出时，可在管理员 PowerShell 中为 `Keepwork.exe` 配置 [Windows Error Reporting 本地转储](https://learn.microsoft.com/en-us/windows/win32/wer/collecting-user-mode-dumps)。该配置按进程文件名生效，覆盖同名的 Debug 版和安装版。请先检查是否已有自定义配置，保留原有设置。
+
+```powershell
+$key = 'HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Keepwork.exe'
+reg.exe query $key /reg:64
+# 仅在该项不存在时开启小型转储
+reg.exe add $key /v DumpType /t REG_DWORD /d 1 /reg:64
+```
+
+没有全局覆盖设置时，系统将转储写入 `%LOCALAPPDATA%\CrashDumps`，默认最多保留 10 份。正常退出、开发模式自动重启和强制结束进程不会触发转储。异常退出后，请在重新编译前保留同次构建的 `Keepwork.exe` 和 `Keepwork.pdb`，记录退出时间和最后几行日志。小型转储可用于检查异常线程和调用栈，可能缺少定位堆破坏所需的内存。转储可能含有私密数据，请勿提交到仓库或公开分享。
+
+如果上面的命令新建了专用项且后续没有添加其他设置，可用管理员 PowerShell 执行 `reg.exe delete $key /reg:64` 撤销。不要删除上级 LocalDumps 项。
+
 ### Windows 签名与自动安装
 
 Windows 发布工作流支持仓库 Secrets `WINDOWS_CERT_PFX_BASE64`（含代码签名私钥的 PFX，Base64 编码）和 `WINDOWS_CERT_PASSWORD`。配置后先对 Rust MCP 签名，再生成资源清单；Tauri 对桌面程序和 NSIS 安装包签名，最后验证安装包及解包后的程序签名和证书指纹。未配置证书时工作流明确告警，生成的仍是未签名测试包。证书须支持 CI 签名；依赖硬件或云签名服务的证书需要对应签名提供程序。

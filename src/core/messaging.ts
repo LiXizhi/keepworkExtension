@@ -1,4 +1,5 @@
 import { DingTalkHistorySync, dingtalkHistorySelf, latestDingTalkPage } from './messagingDingtalkSync';
+import { actOnMessage, messageFlags, removedMessage } from './messagingMessageActions';
 import { dingTalkContext, dingTalkIdentityAnswer, dingTalkProfile } from './dingtalkAutoReply';
 import { Circles } from './circles';
 import { MessagingCoordinator, computerIdentity, coordinationKey } from './messagingCoordination';
@@ -8,7 +9,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { configValue, confined, defaultMessageConfig, DEFAULT_PROMPT, digestMessage, dingTalkMessageId, dingTalkGroupAddress, dingTalkAddressedToSelf, incoming, Incoming, knowledgeContext, knowledgeDirectory, MessageConfig, readRules, RULE_DIR, trigger, conversationContext, automatedText, validDingTalkGroupTarget, quotedReplyContext } from './messagingPolicy';
-import { FeishuDelivery, feishuIdentity, pollFeishu, feishuConversation, feishuGroups, feishuNickname, setFeishuNickname, feishuGroupName, feishuSenderName } from './messagingFeishu';
+import { FeishuDelivery, feishuIdentity, pollFeishu, feishuConversation, feishuGroups, feishuNickname, setFeishuNickname, feishuGroupName, feishuSenderName, readFeishuHistory } from './messagingFeishu';
 import { DingTalkDelivery, DwsError, dws, listenDws, loginDws, dingtalkConversation, dingtalkQuote, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName, parseDingTalkContacts, deliverDingTalkContact } from './messagingDingtalk';
 import { replyImageCapability, ReplyImageMetadata, parseReplyImage, stageReplyImage, saveReplyImageLedger, imageSendReceipt, imageReceiptIds, coalesceImageEchoes } from './messagingImage';
 import { AnswerInput, BeforeSubmission, messagingExecutorChoice, restrictedCliAnswer, MessagingWorkers } from './messagingExecutor';
@@ -17,7 +18,8 @@ import { MessageAgent, routeMessageAgents, agentNameMentioned, agentBrainInstruc
 import { GroupWorkApproval, readGroupKnowledge } from './messagingAgentWork';
 import { AGENT_ROLE_WRITE_POLICY, roleApprovalProperties, roleNeedsApproval, roleToolTarget, executeRoleTool } from './agentRolePolicy';
 import { runTerminal } from './terminal';
-import { downloadInboxImages } from './messagingInboxImages';
+import type { FeishuMedia } from './messagingFeishu';
+import { downloadInboxImages, downloadFeishuImages } from './messagingInboxImages';
 import { clearDingtalkRedPoint } from './messagingRead';
 
 interface Binding { channel?: 'dingtalk' | 'feishu'; id: string; root: string; profile: string; enabled: boolean; agentOwner?: string; agentId?: string; peers?: {owner:string;agentId:string}[]; rulesDir?: string; agentPrompt?: string }
@@ -37,7 +39,7 @@ function writeBindingRules(root: string, directory: string, config: MessageConfi
         fs.writeFileSync(file, data, {mode: 0o600});
     }
 }
-type InboxMessage = Incoming & { direction: string; state?: string; needsAttention?: boolean; image?: ReplyImageMetadata; error?: string; remoteTaskId?: string; remoteMessageId?: string; remoteConversationId?: string; remoteEvent?: boolean };
+type InboxMessage = Incoming & FeishuMedia & { direction: string; state?: string; feishuExternalDenied?: boolean; senderName?:string; chatName?:string; messagePosition?:number; needsAttention?: boolean; image?: ReplyImageMetadata; error?: string; remoteTaskId?: string; remoteMessageId?: string; remoteConversationId?: string; remoteEvent?: boolean };
 interface Receipt { id: string; time: number; state: string; reason?: string; executor?: string; model?: string; server?: 'cli' | 'client' | 'headless'; card?: string; workKey?: string }
 interface RecentMessage { binding: string; channel: string; persona: string; profile: string; conversation: string; sender: string; direction: string; kind: string; relevant: boolean; text: string; reply: string; receipt: Receipt }
 interface Runtime { historyStop?: () => void; historySync?: { status: string; since?: number; error?: string }; admitting?: number; inbound?: Promise<void>; pollAbort?: AbortController; lastPollAt?: number; binding: Binding; status: string; error: string; identity: string; ownsIdentity?: boolean; self: string; since: number; stop?: () => void; starting?: Promise<void>; queues: Map<string, { message: Incoming; receipt: Receipt; agent?: MessageAgent }[]>; active: Map<string, AbortController>; receipts: Receipt[]; seen: string[]; history: Map<string, { role: string; content: string }[]>; subscriptions: string; retry?: NodeJS.Timeout; retries: number; nextRetryAt?: number }
@@ -327,7 +329,7 @@ export class MessagingService {
     private logins = new Map<string, Promise<any>>();
     private inboxRefreshes = new Map<string, Promise<{status:string;since:number;imported:number}>>();
     private inboxRefreshEpoch = new WeakMap<Runtime, number>();
-    private inbox: Record<string, { messages: InboxMessage[]; paused: string[]; read: Record<string,number>; readFutureIds?: Record<string,string[]>; sends?: Record<string,string>; autoReplyTimes?: Record<string,number[]> }> = {};
+    private inbox: Record<string, { messages: InboxMessage[]; messageActions?:Record<string,string>; paused: string[]; read: Record<string,number>; readFutureIds?: Record<string,string[]>; sends?: Record<string,string>; autoReplyTimes?: Record<string,number[]> }> = {};
     private saveInbox() { const file=path.join(this.home,'inbox.json');fs.writeFileSync(file+'.tmp',JSON.stringify(this.inbox),{mode:0o600});fs.renameSync(file+'.tmp',file); }
     private box(id:string) { return this.inbox[id] ||= {messages:[],paused:[],read:{}}; }
     private nicknames: MessagingNicknames;
@@ -523,48 +525,92 @@ export class MessagingService {
         return this.box(id).messages.filter(m=>scope===null||(m.kind!=='direct'&&scope.has(m.conversation)));
     }
     agentBindings(owner:string,agentId:string){return this.list().filter(b=>this.hasAgent(b,owner,agentId)).sort((a,b)=>(a.listening?0:a.enabled?1:2)-(b.listening?0:b.enabled?1:2)).map(b=>({...b,
-        ...((b.channel||'dingtalk')==='dingtalk'?{inboxReadVersion:1,inboxImageVersion:1,inboxConversationRefreshVersion:1}:{}),
+        inboxMessageActionsVersion:1,
+        ...(b.channel==='feishu' && agentId==='default-persona'?{feishuInboxHistoryVersion:1,feishuImageVersion:1,inboxOlderVersion:1}:{}),
+        ...((b.channel||'dingtalk')==='dingtalk'?{inboxReadVersion:1,inboxImageVersion:1,inboxConversationRefreshVersion:1,inboxOlderVersion:1}:{}),
         unreadScope:agentId!=='default-persona'&&this.messageAgents?'assigned-groups':'all',
         groups:[...(this.inboxScope(owner,agentId,b.id)||[])].map(id=>({id,name:this.inboxName(owner,agentId,b.id,id)})),
         unread:this.scopedInbox(owner,agentId,b.id).filter(m=>this.inboxUnread(owner,agentId,b.id,m)).length}));}
     assertAgentBinding(owner:string,agentId:string,id:string){const b=this.get(id).binding;if(!this.hasAgent(b,owner,agentId))throw Error('渠道不属于此分身');}
     private conversationRefreshes = new Map<string,Promise<{status:string;imported:number;conversation:string}>>();
-    async refreshInboxConversation(owner:string,agentId:string,id:string,conversation:string) {
+    private olderPages=new Map<string,string>();
+    private olderKey(id:string,conversation:string,anchor:string) {
+        return JSON.stringify([id,this.get(id).binding.profile,conversation,anchor]);
+    }
+    async olderInbox(owner:string,agentId:string,id:string,conversation:string,beforeId:string) {
+        this.assertAgentBinding(owner,agentId,id);
+        const channel=this.get(id).binding.channel||'dingtalk';
+        if(channel!=='dingtalk' && !(channel==='feishu'&&agentId==='default-persona'))throw Error('当前渠道不支持获取更早的消息');
+        if(!conversation || typeof beforeId!=='string'||!beforeId||beforeId.length>4096)throw Error('请选择已有消息');
+        const local=()=>this.scopedInbox(owner,agentId,id).filter(m=>m.conversation===conversation);
+        const rows=local(),i=rows.findIndex(m=>m.id===beforeId);
+        if(i<0)throw Error('消息位置已变化，请重新打开会话');
+        const key=this.olderKey(id,conversation,beforeId),cursor=this.olderPages.get(key);
+        if(cursor===undefined?i===0:cursor && cursor!=='-') {
+            await this.refreshInboxConversation(owner,agentId,id,conversation,{anchor:beforeId,time:rows[i].time,cursor:cursor||''});
+        }
+        const view=this.inboxView(owner,agentId,id,conversation,Infinity,beforeId);
+        if(!('messages' in view))throw Error('请选择已有会话');
+        const first=view.messages[0]?.id, next=this.olderPages.get(key);
+        const hasMore=first ? this.olderPages.get(this.olderKey(id,conversation,first))!=='' || local()[0]?.id!==first : !!next&&next!=='-';
+        return {...view,conversation,hasMore};
+    }
+    async refreshInboxConversation(owner:string,agentId:string,id:string,conversation:string,older?:{anchor:string;time:number;cursor:string}) {
         if (typeof id!=='string' || !id || !dingTalkMessageId(conversation) || conversation.startsWith('-'))
             throw Error('Invalid inbox conversation request');
         this.assertAgentBinding(owner,agentId,id);
         const runtime=this.get(id), {root,profile}=runtime.binding;
-        if (runtime.binding.channel==='feishu') throw Object.assign(Error('当前渠道不支持主动同步'),{code:'UNSUPPORTED_FEATURE'});
+        const feishu=runtime.binding.channel==='feishu';
+        if (feishu && agentId!=='default-persona') throw Object.assign(Error('请在我的分身中同步飞书消息'),{code:'UNSUPPORTED_FEATURE'});
         const epoch=this.inboxRefreshEpoch.get(runtime)||0;
         const local=()=>this.scopedInbox(owner,agentId,id).filter(row=>row.conversation===conversation);
         const existing=local(), anchor=existing.at(-1);
         if (!anchor) throw Error('请选择已有会话');
         const direct=anchor.kind==='direct';
         if (existing.some(row=>direct ? row.kind!=='direct' : !['group','mention'].includes(row.kind)))
-            throw Error('钉钉会话类型不匹配');
+            throw Error('会话类型不匹配');
         const peerKey=direct && existing.some(row=>row.direction==='in' && row.sender===conversation);
         const check=()=>{
             this.assertAgentBinding(owner,agentId,id);
             if (this.closed || this.get(id)!==runtime || (this.inboxRefreshEpoch.get(runtime)||0)!==epoch ||
-                runtime.binding.profile!==profile || runtime.binding.root!==root || (runtime.binding.channel||'dingtalk')!=='dingtalk' ||
+                runtime.binding.profile!==profile || runtime.binding.root!==root || (runtime.binding.channel||'dingtalk')!==(feishu?'feishu':'dingtalk') ||
                 !local().includes(anchor)) throw Error('消息同步已取消，请重新打开会话');
         };
         check();
-        const key=JSON.stringify([owner,agentId,id,profile,root,epoch,conversation]);
+        const key=JSON.stringify([owner,agentId,id,profile,root,epoch,conversation,older?.anchor]);
         const pending=this.conversationRefreshes.get(key);
         if (pending) return pending;
-        if (this.conversationRefreshes.size>=3) throw Error('钉钉会话同步繁忙，请重试');
-        const task=latestDingTalkPage(root,profile,conversation,direct,peerKey,check).then(({rows,partial})=>{
+        if (this.conversationRefreshes.size>=3) throw Error('会话同步繁忙，请重试');
+        const page=feishu ? readFeishuHistory(root,profile,check,{conversation,direct,older})
+            : latestDingTalkPage(root,profile,conversation,direct,peerKey,check,undefined,older);
+        const task=page.then(result=>{
+            const {rows,partial}=result;
             check();
+            const remember=()=>{
+                const keys=new Set(rows.map(m=>m.id));
+                const first=local().find(m=>keys.has(m.id))?.id||older?.anchor;
+                if(this.olderPages.size>=512)this.olderPages.clear();
+                if(older)this.olderPages.set(this.olderKey(id,conversation,older.anchor),'-');
+                if(first && result.nextOlder!==undefined){
+                    const k=this.olderKey(id,conversation,first);
+                    if(this.olderPages.get(k)!=='-'||first===older?.anchor)this.olderPages.set(k,result.nextOlder);
+                }
+            };
+            if (feishu) {
+                const imported=this.mergeInboxHistory(id,rows);
+                remember();
+                return {status:partial?'partial':'current',conversation,imported};
+            }
+            if ('self' in result) this.repairDingDirect(id,result.self);
             const box=this.box(id), known=new Set<string>();
             for (const m of box.messages) {
                 if (m.conversation===conversation) known.add(m.id);
-                if (m.direction==='out' && m.image && m.remoteMessageId &&
+                if (m.direction==='out' && (m.image||m.state==='sent') && m.remoteMessageId &&
                     (m.conversation===conversation || m.remoteConversationId===conversation)) known.add(m.remoteMessageId);
             }
             const added:InboxMessage[]=[];
             for (const row of rows) {
-                if (known.has(row.id)) continue;
+                if (known.has(row.id)||removedMessage(box,row)) continue;
                 known.add(row.id);
                 added.push({...row,state:'synced'});
             }
@@ -574,6 +620,7 @@ export class MessagingService {
                 try { this.saveInbox(); } catch (error) { box.messages=previous; throw error; }
                 for (const update of this.watchers.keys()) update();
             }
+            remember();
             return {status:partial?'partial':'current',conversation,imported:added.length};
         }).finally(()=>this.conversationRefreshes.delete(key));
         this.conversationRefreshes.set(key,task);
@@ -583,7 +630,7 @@ export class MessagingService {
     async refreshInbox(owner:string,agentId:string,id:string) {
         this.assertAgentBinding(owner,agentId,id);
         const r=this.get(id);
-        if(r.binding.channel==='feishu')throw Object.assign(Error('当前渠道不支持主动同步'),{code:'UNSUPPORTED_FEATURE'});
+        if(r.binding.channel==='feishu' && agentId!=='default-persona')throw Object.assign(Error('请在我的分身中同步飞书消息'),{code:'UNSUPPORTED_FEATURE'});
         let task=this.inboxRefreshes.get(id);
         if(!task){
             task=this.refreshInboxPage(owner,agentId,r).finally(()=>{if(this.inboxRefreshes.get(id)===task)this.inboxRefreshes.delete(id);});
@@ -593,16 +640,67 @@ export class MessagingService {
         this.assertAgentBinding(owner,agentId,id);
         return result;
     }
+    private repairDingDirect(id:string,self:string) {
+        if(!self || (this.get(id).binding.channel||'dingtalk')!=='dingtalk')return;
+        const box=this.box(id), previous=box.messages;
+        const own=(m:InboxMessage)=>m.kind==='direct' && m.direction==='in' && m.sender===self && m.conversation!==self;
+        if(!previous.some(own))return;
+        box.messages=previous.map(m=>own(m)?{...m,direction:'out',remoteEvent:true}:m);
+        try { this.saveInbox(); } catch(error) { box.messages=previous; throw error; }
+        for(const update of this.watchers.keys()) update();
+    }
+    private mergeInboxHistory(id:string,rows:InboxMessage[]) {
+        const box=this.box(id), previous=box.messages;
+        const key=(m:InboxMessage)=>JSON.stringify([m.conversation,m.id]);
+        const merged=new Map(previous.map(m=>[key(m),m]));
+        let imported=0, enriched=false;
+        for (const m of rows) {
+            if(removedMessage(box,m))continue;
+            if(m.direction==='out' && m.id.startsWith('om_') && previous.some(local=>local.direction==='out' &&
+                local.state==='sent' && local.conversation===m.conversation && local.remoteMessageId===m.id))continue;
+            const existing=merged.get(key(m));
+            if (!existing) {merged.set(key(m),{...m,state:'synced'}); imported++;}
+            else if (existing.sender===m.sender && existing.direction===m.direction) {
+                if (m.feishuType && (existing.text!==m.text || existing.feishuType!==m.feishuType ||
+                    existing.feishuLink!==m.feishuLink || JSON.stringify(existing.feishuImageKeys)!==JSON.stringify(m.feishuImageKeys))) {
+                    merged.set(key(m),{...existing,text:m.text,feishuType:m.feishuType,feishuLink:m.feishuLink,feishuImageKeys:m.feishuImageKeys});
+                    enriched=true;
+                }
+                for (const field of ['senderName','chatName','messagePosition'] as const) {
+                    if (m[field]!==undefined && m[field]!==existing[field]) {
+                        merged.set(key(m),{...merged.get(key(m))!,[field]:m[field]});
+                        enriched=true;
+                    }
+                }
+            }
+        }
+        if (imported||enriched) {
+            box.messages=[...merged.values()].sort((a,b)=>a.time-b.time||(a.messagePosition??-1)-(b.messagePosition??-1)||a.id.localeCompare(b.id));
+            try { this.saveInbox(); } catch (error) { box.messages=previous; throw error; }
+            for (const update of this.watchers.keys()) update();
+        }
+        return imported;
+    }
     private async refreshInboxPage(owner:string,agentId:string,r:Runtime) {
-        const {id,root,profile}=r.binding,epoch=this.inboxRefreshEpoch.get(r)||0;
-        const active=()=>!this.closed&&this.runs.get(id)===r&&(this.inboxRefreshEpoch.get(r)||0)===epoch&&r.binding.root===root&&r.binding.profile===profile&&this.hasAgent(r.binding,owner,agentId);
+        const {id,root,profile,channel}=r.binding,epoch=this.inboxRefreshEpoch.get(r)||0;
+        const active=()=>!this.closed&&this.runs.get(id)===r&&(this.inboxRefreshEpoch.get(r)||0)===epoch&&r.binding.root===root&&r.binding.profile===profile&&r.binding.channel===channel&&this.hasAgent(r.binding,owner,agentId);
         const requireActive=()=>{if(!active())throw Error('消息同步已取消，请重新刷新');};
         requireActive();
+        if (channel==='feishu') {
+            const {rows,partial,since,commit}=await readFeishuHistory(root,profile,requireActive,undefined,undefined,
+                path.join(this.home,id+'.feishu-refresh-cursor.json'));
+            requireActive();
+            const imported=this.mergeInboxHistory(id,rows);
+            requireActive();
+            commit();
+            return {status:partial?'syncing':'current',since,imported};
+        }
         const status=await dws(['event','status','--profile',profile,'--format','json'],root);
         requireActive();
         if(!status.identity?.corp_id||!status.identity?.user_id||`${status.identity.corp_id}:${status.identity.user_id}`!==profile)throw Error('DWS identity does not match configured profile');
         const self=status.identity.open_dingtalk_id||await dingtalkHistorySelf(root,profile);
         requireActive();
+        this.repairDingDirect(id,self);
         await this.resolveImageTasks(r,requireActive);
         requireActive();
         const now=Date.now();
@@ -612,7 +710,7 @@ export class MessagingService {
         const sync=new DingTalkHistorySync(path.join(this.home,id+'.refresh-cursor.json'),now-86400000+600000,profile,root,self,async rows=>{
             requireActive();
             const box=this.box(id),keys=new Set(box.messages.map(m=>JSON.stringify([m.conversation,m.id])));
-            for(const row of rows){const key=JSON.stringify([row.conversation,row.id]);if(keys.has(key)||row.direction==='out'&&box.messages.some(m=>m.direction==='out'&&m.image&&(m.conversation===row.conversation||m.remoteConversationId===row.conversation)&&m.remoteMessageId===row.id))continue;keys.add(key);box.messages.push({...row,state:'synced'});imported++;}
+            for(const row of rows){const key=JSON.stringify([row.conversation,row.id]);if(removedMessage(box,row)||keys.has(key)||row.direction==='out'&&box.messages.some(m=>m.direction==='out'&&(m.image||m.state==='sent')&&(m.conversation===row.conversation||m.remoteConversationId===row.conversation)&&m.remoteMessageId===row.id))continue;keys.add(key);box.messages.push({...row,state:'synced'});imported++;}
             box.messages=coalesceImageEchoes(box.messages);
             box.messages.sort((a,b)=>a.time-b.time||a.id.localeCompare(b.id));
             this.saveInbox();
@@ -680,8 +778,8 @@ export class MessagingService {
     private senderNameReads = new Map<string,Promise<void>>();
     private senderNameReader=(r:Runtime,m:Incoming)=>r.binding.channel==='feishu'?feishuSenderName(r.binding.root,r.binding.profile,m):dingtalkSenderName(r.binding.root,r.binding.profile,m);
     private senderNameKey(id:string,m:Incoming) { const b=this.get(id).binding;return JSON.stringify([id,b.channel,b.profile,b.root,m.conversation,m.sender]); }
-    private async warmSenderNames(id:string,messages:Incoming[]) {
-        const targets=[...new Map(messages.filter(m=>m.sender).map(m=>[this.senderNameKey(id,m),m])).entries()];
+    private async warmSenderNames(id:string,messages:InboxMessage[]) {
+        const targets=[...new Map(messages.filter(m=>m.sender&&!m.senderName).map(m=>[this.senderNameKey(id,m),m])).entries()];
         let cursor=0;
         await Promise.all(Array.from({length:Math.min(4,targets.length)},async()=>{
             while(cursor<targets.length&&!this.closed){
@@ -704,12 +802,24 @@ export class MessagingService {
     private inboxName(owner:string,agentId:string,id:string,conversation:string) {
         const cached=this.groupNames.get(JSON.stringify([id,conversation]));if(cached?.name)return cached.name;
         const b=this.get(id).binding;
+        if (b.channel==='feishu'||(b.channel||'dingtalk')==='dingtalk') {
+            const rows=this.box(id).messages;
+            for (let i=rows.length-1;i>=0;i--) {
+                const m=rows[i];
+                if(m.conversation!==conversation) continue;
+                if(m.kind==='direct'&&m.direction==='in') {
+                    const name=m.senderName||this.senderNames.get(this.senderNameKey(id,m))?.name;
+                    if(name)return name;
+                }
+                if(b.channel==='feishu'&&m.chatName)return m.chatName;
+            }
+        }
         return this.messageAgents?.().find(p=>p.owner===owner&&p.id===agentId)?.messaging?.groups.find(g=>g.id===conversation&&g.account===b.profile&&g.channel===(b.channel||'dingtalk'))?.name||conversation;
     }
     async namedInboxView(owner:string,agentId:string,id:string,conversation='',before=Infinity) {
         const view=this.inboxView(owner,agentId,id,conversation,before),r=this.get(id);
         const rows=conversation?[{id:conversation,last:'messages' in view?view.messages?.at(-1):undefined}]:view.conversations||[];
-        const targets=rows.filter(row=>row.last?.kind!=='direct').slice(0,100);
+        const targets=rows.filter(row=>row.last?.kind!=='direct'&&!row.last?.chatName).slice(0,100);
         let cursor=0;
         const warm=Promise.all(Array.from({length:Math.min(4,targets.length)},async()=>{
             while(cursor<targets.length&&!this.closed){
@@ -721,13 +831,51 @@ export class MessagingService {
             }
         }));
         let timer:NodeJS.Timeout|undefined;
-        const senders=this.warmSenderNames(id,conversation?('messages' in view?view.messages||[]:[]).filter(m=>m.direction==='in'):(view.conversations||[]).flatMap(c=>c.last?.direction==='in'?[c.last]:[]));
+        const senderRows:InboxMessage[]=conversation?('messages' in view?view.messages||[]:[]).filter(m=>m.direction==='in'):(view.conversations||[]).flatMap(c=>c.last?.direction==='in'?[c.last]:[]);
+        if (!conversation) {
+            const missing=new Set((view.conversations||[]).filter(c=>c.last?.kind==='direct'&&c.last.direction==='out'&&c.name===c.id).map(c=>c.id));
+            const rows=this.box(id).messages;
+            for(let i=rows.length-1;missing.size&&i>=0;i--){
+                const m=rows[i];
+                if(m.kind==='direct'&&m.direction==='in'&&missing.delete(m.conversation))senderRows.push(m);
+            }
+        }
+        const senders=this.warmSenderNames(id,senderRows);
         try{await Promise.race([Promise.all([warm,senders]),new Promise(resolve=>{timer=setTimeout(resolve,5000);})]);}finally{clearTimeout(timer);}
         return this.inboxView(owner,agentId,id,conversation,before);
     }
-    inboxView(owner:string,agentId:string,id:string,conversation='',before=Infinity){
-        this.assertAgentBinding(owner,agentId,id);const box=this.box(id),messages=this.scopedInbox(owner,agentId,id).map(m=>({...m,senderName:this.senderNames.get(this.senderNameKey(id,m))?.name||''}));
-        if(conversation){const scope=this.inboxScope(owner,agentId,id);if(scope&&!scope.has(conversation))throw Error('群聊未分配给此智能体');const rows=messages.filter(m=>m.conversation===conversation&&m.time<before).slice(-50);return {name:this.inboxName(owner,agentId,id,conversation),messages:rows,before:rows.length===50?rows[0].time:null,paused:box.paused.includes(conversation),...((this.get(id).binding.channel||'dingtalk')==='dingtalk'?{replyImage:replyImageCapability}:{})};}
+    inboxMessageAction(owner:string,agentId:string,input:any){
+        const id=input.binding;
+        this.assertAgentBinding(owner,agentId,id);
+        const r=this.get(id),box=this.box(id);
+        return actOnMessage(input,r.binding,box,()=>{
+            this.assertAgentBinding(owner,agentId,id);
+            if(this.closed||this.get(id)!==r||this.box(id)!==box||input.action==='recall'&&!this.gatewayAllowed(r))throw Error('消息渠道已变化，请刷新。');
+            return this.scopedInbox(owner,agentId,id);
+        },()=>this.saveInbox(),()=>this.persist(r));
+    }
+    inboxView(owner:string,agentId:string,id:string,conversation='',before=Infinity,beforeId?:string){
+        const channel=this.get(id).binding.channel||'dingtalk';
+        this.assertAgentBinding(owner,agentId,id);const box=this.box(id),messages=this.scopedInbox(owner,agentId,id).map(m=>{
+            const {feishuImageKeys,...visible}=m;
+            return {...visible,...messageFlags(box,channel,m),...(feishuImageKeys?.length?{feishuImageCount:feishuImageKeys.length}:{}),
+                senderName:m.senderName||this.senderNames.get(this.senderNameKey(id,m))?.name||''};
+        });
+        if(conversation){
+            const scope=this.inboxScope(owner,agentId,id);
+            if(scope&&!scope.has(conversation))throw Error('群聊未分配给此智能体');
+            const history=messages.filter(m=>m.conversation===conversation&&m.time<before);
+            const end=beforeId?history.findIndex(m=>m.id===beforeId):history.length;
+            if(end<0)throw Error('消息位置已变化，请重新打开会话');
+            const rows=history.slice(Math.max(0,end-50),end);
+            let boundary=false;
+            for(let i=rows.length-1;i>=0;i--){
+                const cursor=this.olderPages.get(this.olderKey(id,conversation,rows[i].id));
+                if(cursor && cursor!=='-'){rows.splice(0,i);boundary=true;break;}
+            }
+            return {name:this.inboxName(owner,agentId,id,conversation),messages:rows,before:rows.length===50||boundary?rows[0].time:null,
+                paused:box.paused.includes(conversation),...((this.get(id).binding.channel||'dingtalk')==='dingtalk'?{replyImage:replyImageCapability}:{})};
+        }
         const scope=this.inboxScope(owner,agentId,id);const ids=[...new Set([...(scope||[]),...messages.map(m=>m.conversation)])];return {conversations:ids.map(key=>({id:key,name:this.inboxName(owner,agentId,id,key),last:messages.filter(m=>m.conversation===key).at(-1),unread:messages.filter(m=>m.conversation===key&&this.inboxUnread(owner,agentId,id,m)).length,paused:box.paused.includes(key)}))};
     }
     private imageReads = 0;
@@ -737,7 +885,8 @@ export class MessagingService {
         this.assertAgentBinding(owner,agentId,id);
         const runtime = this.get(id);
         const {profile,root} = runtime.binding;
-        if ((runtime.binding.channel || 'dingtalk') !== 'dingtalk')
+        const channel = runtime.binding.channel || 'dingtalk';
+        if (channel !== 'dingtalk' && !(channel === 'feishu' && agentId === 'default-persona'))
             throw Object.assign(Error('该渠道不支持查看原图'),{code:'UNSUPPORTED_FEATURE'});
         const lookup = () => this.scopedInbox(owner,agentId,id).find(m =>
             m.id === messageId && m.conversation === conversation && (m.direction === 'in' ||
@@ -747,12 +896,13 @@ export class MessagingService {
         const check = () => {
             this.assertAgentBinding(owner,agentId,id);
             if (this.closed || this.get(id)!==runtime || runtime.binding.profile!==profile || runtime.binding.root!==root ||
-                (runtime.binding.channel || 'dingtalk')!=='dingtalk' || lookup()!==row)
+                (runtime.binding.channel || 'dingtalk')!==channel || lookup()!==row)
                 throw Error('渠道或会话已切换，请重新打开会话');
         };
         if (this.imageReads >= 4) throw Error('图片正在加载，请稍后重试');
         this.imageReads++;
         try {
+            if (channel==='feishu') return await downloadFeishuImages(profile,row,check);
             const peerKey = row.kind==='direct' && this.scopedInbox(owner,agentId,id)
                 .some(m=>m.conversation===conversation && m.direction==='in' && m.sender===conversation);
             const result = await downloadInboxImages(profile,row,check,peerKey);
@@ -787,6 +937,11 @@ export class MessagingService {
         this.saveInbox();this.persist(r);
         return {ok:true,remoteSynced:true};
     }
+    private pauseConversation(r:Runtime,conversation:string){
+        const box=this.box(r.binding.id);
+        if(!box.paused.includes(conversation))box.paused.push(conversation);
+        this.cancelPendingReplies(r,conversation);
+    }
     private cancelPendingReplies(r:Runtime,conversation:string){
         r.active.get(conversation)?.abort();
         for(const job of r.queues.get(conversation)||[])job.receipt.state='cancelled';
@@ -798,13 +953,33 @@ export class MessagingService {
             // advancing the time cursor and hiding later arrivals with normal timestamps.
             (box.readFutureIds||={})[key]=box.messages.filter(m=>m.conversation===conversation&&m.direction==='in'&&m.time>box.read[key]).map(m=>m.id);}
         else if(action==='clear')box.messages=box.messages.filter(m=>conversation&&m.conversation!==conversation);
-        else if(action==='pause'){if(!box.paused.includes(conversation))box.paused.push(conversation);this.cancelPendingReplies(r,conversation);}
+        else if(action==='pause')this.pauseConversation(r,conversation);
         else if(action==='resume'){box.paused=box.paused.filter(x=>x!==conversation);}else throw Error('Unknown inbox action');this.saveInbox();this.persist(r);return {ok:true};}
     async manualReply(owner:string,agentId:string,id:string,conversation:string,requestId:string,text:string,takeover=true){this.assertAgentBinding(owner,agentId,id);if(!/^[\w-]{1,160}$/.test(requestId)||!text.trim()||text.length>60000)throw Error('Invalid reply');const box=this.box(id);const previous=box.messages.find(m=>m.id===requestId&&m.direction==='out');if(previous)return previous;if(box.sends?.[requestId])return {id:requestId,state:box.sends[requestId]};
         const scope=this.inboxScope(owner,agentId,id);if(scope&&!scope.has(conversation))throw Error('群聊未分配给此智能体');
         const target:Incoming|undefined=[...box.messages].reverse().find(m=>m.conversation===conversation&&m.direction==='in')||(scope?.has(conversation)?{id:requestId,conversation,sender:'',text:'',time:Date.now(),kind:'group'}:undefined);if(!target)throw Error('请选择已有会话');if(takeover)this.inboxAction(owner,agentId,id,conversation,'pause');
-        const row={...target,id:requestId,text,time:Date.now(),direction:'out',state:'sending'};box.messages.push(row);(box.sends||={})[requestId]='unknown';this.saveInbox();const r=this.get(id);
-        try{await this.delivery(r).send(target,requestId,text,false);row.state='sent';}catch{row.state='unknown';}box.sends![requestId]=row.state;this.saveInbox();return row;}
+        const row:InboxMessage={...target,id:requestId,text,time:Date.now(),direction:'out',state:'sending'};
+        delete row.remoteEvent;delete row.remoteMessageId;delete row.remoteConversationId;delete row.remoteTaskId;
+        delete row.feishuImageKeys;delete row.feishuType;delete row.feishuLink;
+        box.messages.push(row);(box.sends||={})[requestId]='unknown';this.saveInbox();const r=this.get(id);
+        try{
+            const remote=await this.delivery(r).send(target,requestId,text,false);
+            if(r.binding.channel==='feishu' && typeof remote==='string')row.remoteMessageId=remote;
+            if(remote&&typeof remote==='object'){
+                Object.assign(row,remote);
+                if(row.remoteTaskId&&!row.remoteMessageId)await this.resolveImageTask(r,row);
+                if(row.remoteMessageId===target.id)delete row.remoteMessageId;
+            }
+            row.state='sent';
+        }catch(error:any){
+            row.state=r.binding.channel==='feishu' && error?.notSent===true?'failed':'unknown';
+            if(r.binding.channel==='feishu')row.error=error?.message||'飞书发送结果待核实';
+            if(r.binding.channel==='feishu' && error?.feishuExternalDenied===true){
+                row.feishuExternalDenied=true;
+                this.pauseConversation(r,conversation);
+            }
+        }
+        box.sends![requestId]=row.state;this.saveInbox();return row;}
     async manualImageReply(owner:string,agentId:string,id:string,conversation:string,requestId:string,input:unknown){
         this.assertAgentBinding(owner,agentId,id);
         if(typeof requestId!=='string'||!/^[\w-]{1,160}$/.test(requestId)||typeof conversation!=='string'||!conversation)throw Error('Invalid image reply');
@@ -1197,13 +1372,16 @@ export class MessagingService {
                 this.identities.add(r.identity);r.ownsIdentity=true;
                 if(!this.canRun(r)||this.closed)throw Error('Start cancelled');
                 // The adapter's persisted checkpoint excludes historical messages on first enable.
-                r.since=0;r.subscriptions=this.subscriptionKey(r,config);
+                r.since=Date.now();r.subscriptions=this.subscriptionKey(r,config);
                 r.pollAbort=new AbortController();
                 r.stop=await pollFeishu(r.binding.root,r.binding.profile,path.join(this.home,r.binding.id+'.cursor.json'),m=>{if(!this.gatewayAllowed(r,true))return Promise.reject(Error('gateway-draining-or-standby'));return this.receive(r,m);},error=>{
                     r.stop?.();r.stop=undefined;this.releaseIdentity(r);r.error=error.message;
                     if(this.closed||!this.canRun(r))return;
                     if(messagingNeedsRepair(error)){r.status='error';this.persist(r);}else this.scheduleReconnect(r);
-                },time=>{r.lastPollAt=time;this.persist(r);},undefined,undefined,r.pollAbort.signal);
+                },time=>{r.lastPollAt=time;this.persist(r);},undefined,undefined,r.pollAbort.signal,rows=>{
+                    if(!this.gatewayAllowed(r,true))throw Error('gateway-draining-or-standby');
+                    this.mergeInboxHistory(r.binding.id,rows);
+                });
                 if(!this.canRun(r)||this.closed){r.stop();r.stop=undefined;this.releaseIdentity(r);r.status='stopped';return;}
                 r.status='listening';r.retries=0;this.persist(r);return;
             }
@@ -1249,11 +1427,12 @@ export class MessagingService {
                 if (dingtalkHasLocalBusConflict(status) || dingtalkHasBlockingSubscriptions(status)) throw new Error('已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅');
                 r.identity = r.binding.profile; r.self = identity.open_dingtalk_id || '';
                 // Some DWS profiles expose only corp_id and user_id. Resolve
-                // the open ID before the listener can deliver the first quote.
-                if (!r.self && config.groups.length) {
-                    r.self = await dingtalkHistorySelf(r.binding.root, r.binding.profile, dws).catch(() => '');
+                // the open ID before the listener can deliver a direct message.
+                if (!r.self) {
+                    r.self = await dingtalkHistorySelf(r.binding.root, r.binding.profile, dws);
                     if (!this.canRun(r) || this.closed) throw new Error('Start cancelled');
                 }
+                this.repairDingDirect(r.binding.id,r.self);
                 if (this.identities.has(r.identity)) throw new Error('This account already has a listener');
                 this.identities.add(r.identity); r.ownsIdentity = true;
                 if (!this.canRun(r) || this.closed) throw new Error('Start cancelled');
@@ -1310,12 +1489,12 @@ export class MessagingService {
                         if(!active())throw Error('History sync stopped');
                         const box=this.box(r.binding.id), keys=new Set(box.messages.map(m=>JSON.stringify([m.conversation,m.id])));
                         for(const row of rows){
-                            const key=JSON.stringify([row.conversation,row.id]);if(keys.has(key)||row.direction==='out'&&box.messages.some(m=>m.direction==='out'&&m.image&&(m.conversation===row.conversation||m.remoteConversationId===row.conversation)&&m.remoteMessageId===row.id))continue;
-                            keys.add(key);box.messages.push({...row,state:'recovered'});
+                            const key=JSON.stringify([row.conversation,row.id]);if(removedMessage(box,row)||keys.has(key)||row.direction==='out'&&box.messages.some(m=>m.direction==='out'&&(m.image||m.state==='sent')&&(m.conversation===row.conversation||m.remoteConversationId===row.conversation)&&m.remoteMessageId===row.id))continue;
+                            keys.add(key);box.messages.push({...row,state:'synced'});
                         }
                         box.messages=coalesceImageEchoes(box.messages);
                         box.messages.sort((a,b)=>a.time-b.time||a.id.localeCompare(b.id));
-                        // Import a full window before considering private unanswered conversations.
+                        // History is always receive-only, including unanswered private chats.
                         this.saveInbox();
                     });
                 }
@@ -1324,7 +1503,6 @@ export class MessagingService {
                 more=await sync.step(Date.now(),active);
                 if(active()){
                     r.historySync={status:more?'syncing':'current',since:sync.state.since};
-                    if(!more)await this.replyRecoveredDirect(r);
                 }
             }catch{
                 if(active())r.historySync={status:'error',since:sync?.state.since,error:'历史补收失败，将从原位置重试；实时监听继续'};
@@ -1333,24 +1511,6 @@ export class MessagingService {
             }
         };
         void run();
-    }
-    private async replyRecoveredDirect(r:Runtime) {
-        const box=this.box(r.binding.id);
-        const latest=new Map<string,typeof box.messages[number]>();
-        for(const message of box.messages)if(message.kind==='direct'){
-            const previous=latest.get(message.conversation);
-            if(!previous||message.time>=previous.time)latest.set(message.conversation,message);
-        }
-        for(const message of latest.values()){
-            if(this.closed||!this.canRun(r)||!this.gatewayAllowed(r,true))return;
-            if(!r.self||message.direction!=='in'||message.sender===r.self||message.automated||message.state!=='recovered'||box.paused.includes(message.conversation))continue;
-            if(r.active.has(message.conversation)||r.queues.get(message.conversation)?.length)continue;
-            if([...this.runs.values()].reduce((n,x)=>n+[...x.queues.values()].reduce((a,q)=>a+q.length,0),0)>=100)break;
-            // Persist an admission marker before queueing. Unknown work is never replayed.
-            message.state='recovery-claimed';this.saveInbox();
-            await this.receive(r,{type:'user_im_message_receive_o2o_all',message_id:message.id,conversation_id:message.conversation,
-                sender_open_dingtalk_id:message.sender,content:message.text,create_time:message.time},true);
-        }
     }
     private releaseIdentity(r: Runtime) { if (r.ownsIdentity) this.identities.delete(r.identity); r.ownsIdentity = false; }
     private scheduleReconnect(r: Runtime) {
@@ -1442,9 +1602,14 @@ export class MessagingService {
         if (!this.canRun(r) || this.closed || !this.gatewayAllowed(r,true)) return;
         const listener = this.listeners.get(r);
         const message: Incoming | null = r.binding.channel==='feishu' ? event : incoming(event,r.binding.profile); if (!message) return;
-        if(r.binding.channel!=='feishu'&&message.sender===r.self&&this.box(r.binding.id).messages.some(m=>m.direction==='out'&&m.image&&(m.conversation===message.conversation||m.remoteConversationId===message.conversation)&&m.remoteMessageId===message.id))return;
-        if (!recovered && this.box(r.binding.id).messages.some(m=>['recovered','recovery-claimed','synced'].includes(m.state||'')&&m.id===message.id&&m.conversation===message.conversation)) return;
-        if(recovered)message.recovered=true;
+        if(removedMessage(this.box(r.binding.id),message))return;
+        if(r.binding.channel!=='feishu'&&message.sender===r.self&&this.box(r.binding.id).messages.some(m=>m.direction==='out'&&(m.image||m.state==='sent')&&(m.conversation===message.conversation||m.remoteConversationId===message.conversation)&&m.remoteMessageId===message.id))return;
+        const lateOwnDirect=(r.binding.channel||'dingtalk')==='dingtalk' && message.kind==='direct' && r.self && message.sender===r.self && message.time<r.since;
+        if (recovered || lateOwnDirect || (r.binding.channel==='feishu' && message.time<r.since)) {
+            this.mergeInboxHistory(r.binding.id,[{...message,direction:message.sender===r.self?'out':'in'}]);
+            return;
+        }
+        if (this.box(r.binding.id).messages.some(m=>['recovered','recovery-claimed','synced'].includes(m.state||'')&&m.id===message.id&&m.conversation===message.conversation)) return;
         const id = digestMessage(r.identity, message); if (r.seen.includes(id) || r.seen.includes(id + ':' + message.kind)) return;
         const receipt: Receipt = { id, time: Date.now(), state: 'ignored' }; r.receipts.push(receipt); r.receipts = r.receipts.slice(-200);
         const recent=this.rememberMessage(r,message,receipt);
@@ -1781,16 +1946,32 @@ export class MessagingService {
             if(this.coordinated(r)){await this.saveCheckpoint(r);await this.coordinator(r)!.sending(this.resource(r),receipt.workKey!,message.time);}
             if(signal.aborted||!this.gatewayAllowed(r))throw Error('gateway-not-owner');
             receipt.state = 'sending'; this.persist(r);
-            await delivery.send(message,receipt.id,text,true,async () => {
-                verifyPolicy();
-                if (!await stillCurrent()) return false;
-                if(agent)await this.refreshNickname(r,message.conversation);
-                verifyPolicy();
-                return true;
-            });
+            let remote;
+            try {
+                remote=await delivery.send(message,receipt.id,text,true,async () => {
+                    verifyPolicy();
+                    if (!await stillCurrent()) return false;
+                    if(agent)await this.refreshNickname(r,message.conversation);
+                    verifyPolicy();
+                    return true;
+                });
+            } catch(error:any) {
+                if(r.binding.channel!=='feishu' || error?.feishuExternalDenied!==true || signal.aborted)throw error;
+                receipt.state=error.notSent===true?'error':'unknown';
+                receipt.reason=error.message;
+                this.pauseConversation(r,message.conversation);
+                box.messages.push({id:receipt.id+'-answer',conversation:message.conversation,kind:message.kind,
+                    sender:r.self,text,time:Date.now(),direction:'out',automated:true,feishuExternalDenied:true,
+                    state:error.notSent===true?'failed':'unknown',error:error.message});
+                this.saveInbox();
+                if(this.coordinated(r))await this.saveCheckpoint(r);
+                return;
+            }
             receipt.state = 'done';
             if(this.coordinated(r))await this.coordinator(r)!.complete(this.resource(r),receipt.workKey!,message.time).catch(()=>{});
-            this.box(r.binding.id).messages.push({...message,quoted:undefined,id:receipt.id+'-answer',text,time:Date.now(),direction:'out',state:'sent',automated:true});this.saveInbox();
+            const remoteMessageId=typeof remote==='string'?remote:remote?.remoteMessageId;
+            this.box(r.binding.id).messages.push({...message,quoted:undefined,id:receipt.id+'-answer',text,time:Date.now(),direction:'out',state:'sent',automated:true,
+                remoteMessageId:remoteMessageId!==message.id?remoteMessageId:undefined,remoteConversationId:typeof remote==='object'?remote.remoteConversationId:undefined});this.saveInbox();
             r.history.set(historyKey,turns ? turns.sent(answer,Date.now()) : [...input.history,{role:'user',content:message.text},{role:'assistant',content:answer}].slice(-8));
             if (r.history.size > 100) r.history.delete(r.history.keys().next().value!);
         } catch(error) {

@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { imageReceiptIds } from './messagingImage';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -325,7 +326,8 @@ export class DingTalkDelivery {
                     await this.beforeSend?.();
                 }
             }
-            await dws(['chat', '+messages-send', '--as', 'user', ...(message.kind === 'direct' ? ['--open-dingtalk-id', message.sender] : ['--group', message.conversation]), '--text', part, ...options], this.root);
+            const receipt=await dws(['chat', '+messages-send', '--as', 'user', ...(message.kind === 'direct' ? ['--open-dingtalk-id', message.sender] : ['--group', message.conversation]), '--text', part, ...options], this.root);
+            if(parts.length===1)return imageReceiptIds(receipt,message.conversation,false,0,message.kind==='direct'&&message.sender===message.conversation);
         }
     }
 }

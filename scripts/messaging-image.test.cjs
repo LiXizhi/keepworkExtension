@@ -34,8 +34,15 @@ function fixture(t, channel = 'dingtalk', fileSystem = fs) {
     fs.mkdirSync(root);
     const calls = [], taskCalls = []; let hook = () => ({ result: { openTaskId: 'task-receipt' } }), taskHook = () => ({});
     const actual = load('core/messagingDingtalk');
+    const feishu = load('core/messagingFeishu');
     const { MessagingService } = load('core/messaging', {
         'node:fs': fileSystem,
+        './messagingFeishu': {...feishu, lark:async(args,cwd)=>{calls.push({args,cwd});return hook(args,cwd);},
+            FeishuDelivery:class extends feishu.FeishuDelivery {
+                constructor(root,profile,before){super(root,profile,before,async(args,cwd)=>{calls.push({args,cwd});return hook(args,cwd);});}
+            },
+            readFeishuHistory:(root,profile,check,focus,_call,file)=>
+            feishu.readFeishuHistory(root,profile,check,focus,async(args,cwd)=>{calls.push({args,cwd});return hook(args,cwd);},file)},
         './messagingDingtalk': { ...actual, DwsError, dws: async (args, cwd) => { if(args[2]==='query-send-status'){taskCalls.push({args,cwd});return taskHook(args,cwd);}calls.push({ args, cwd }); return hook(args, cwd); } },
         './messagingExecutor': { messagingExecutorChoice: () => ({ backend: 'copilot', model: '' }), MessagingWorkers: class { close() {} } },
         './aichatPresence': { latestAichatClient: () => null, latestAichatBrainRoot: () => root },
@@ -53,6 +60,49 @@ function fixture(t, channel = 'dingtalk', fileSystem = fs) {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     return { dir, root, home, service, binding, runtime, calls, taskCalls, create, reply, set hook(value) { hook = value; }, set taskHook(value) { taskHook = value; } };
 }
+
+test('inbox message actions only affect confirmed scoped records and verified native IDs',async t=>{
+    for(const channel of ['dingtalk','feishu']){
+        const f=fixture(t,channel),binding=f.binding.id,service=f.service,box=service.box(binding);
+        const row={...incoming('group'),direction:'out',state:'sent',id:'request-1',remoteMessageId:'om_sent'};
+        box.messages.push(row);
+        const input={binding,channel,conversation:row.conversation,direction:'out',messageId:row.id,time:row.time,confirmed:true,action:'recall'};
+        const run=(extra={})=>service.inboxMessageAction('owner','default-persona',{...input,...extra});
+        assert.equal(service.agentBindings('owner','default-persona')[0].inboxMessageActionsVersion,1);
+        assert.equal(service.inboxView('owner','default-persona',binding,'group').messages.find(m=>m.id===row.id).canRecall,true);
+        await assert.rejects(run({confirmed:false}));
+        await assert.rejects(run({time:1}));
+        await assert.rejects(run({messageId:box.messages[0].id,direction:'in',time:box.messages[0].time}));
+        assert.equal(f.calls.length,0);
+        f.hook=args=>args[0]==='event'?{identity:{corp_id:'real-corp',user_id:'real-user'}}:
+            args[0]==='auth'?{appId:'real-corp',identities:{user:{openId:'real-user',verified:true,available:true,status:'ready'}}}:
+            channel==='feishu'?{ok:true,data:{},identity:'user'}:{result:{success:true}};
+        assert.equal((await run({remoteMessageId:'om_untrusted'})).state,'recalled');
+        assert.equal(f.calls.length,2);
+        assert.deepEqual(f.calls[1].args.slice(0,channel==='feishu'?5:4),channel==='feishu'?
+            ['im','messages','delete','--message-id','om_sent']:['chat','+messages-recall','--msg-id','om_sent']);
+        service.mergeInboxHistory(binding,[{...row,id:'om_sent',state:'synced'}]);
+        assert.ok(box.messages.every(m=>m.direction==='in'));
+        const local=box.messages[0];
+        assert.equal((await run({action:'delete',messageId:local.id,time:local.time,direction:'in'})).state,'deleted');
+        service.mergeInboxHistory(binding,[local]);
+        assert.equal(box.messages.length,2);
+        assert.equal(f.calls.length,2);
+    }
+});
+
+test('uncertain recalls remain visible and cannot be dispatched twice',async t=>{
+    const f=fixture(t),binding=f.binding.id,box=f.service.box(binding);
+    const row={...incoming(),id:'native',direction:'out',state:'synced'};
+    box.messages.push(row);
+    const run=()=>f.service.inboxMessageAction('owner','default-persona',{binding,channel:'dingtalk',action:'recall',
+        conversation:row.conversation,direction:'out',time:row.time,messageId:row.id,confirmed:true});
+    f.hook=args=>args[0]==='event'?{identity:{corp_id:'real-corp',user_id:'real-user'}}:{success:true,result:{status:'pending'}};
+    assert.equal((await run()).state,'unknown');
+    await assert.rejects(run());
+    assert.equal(f.calls.filter(c=>c.args[1]==='+messages-recall').length,1);
+    assert.equal(f.service.inboxView('owner','default-persona',binding,'group').messages.find(m=>m.id===row.id).recallUnknown,true);
+});
 
 test('inbox images use scoped native DWS richText references, validate the ledger and clean private files', async t => {
     const f=fixture(t), id=f.binding.id, service=f.service;
@@ -104,6 +154,126 @@ test('inbox images use scoped native DWS richText references, validate the ledge
     }
 });
 
+test('manual Feishu delivery distinguishes a rejection, missing proof and a confirmed receipt',async t=>{
+    const f=fixture(t,'feishu'),{service,binding}=f;
+    const send=key=>service.manualReply('owner','default-persona',binding.id,'group',key,'test');
+    const identity={appId:'real-corp',identities:{user:{openId:'real-user',verified:true,available:true,status:'ready'}}};
+    f.hook=()=>({});
+    assert.equal((await send('preflight')).state,'failed');
+    f.hook=args=>{
+        if(args[0]==='auth')return identity;
+        throw Object.assign(Error('Feishu permission denied (230027)'),{notSent:true});
+    };
+    const denied=await send('denied');
+    assert.equal(denied.state,'failed');assert.match(denied.error,/230027/);
+    f.hook=args=>args[0]==='auth'?identity:{identity:'user',ok:true};
+    assert.equal((await send('uncertain')).state,'unknown');
+    f.hook=args=>args[0]==='auth'?identity:{identity:'user',ok:true,data:{message_id:'om_remote'}};
+    const sent=await send('confirmed');
+    assert.equal(sent.state,'sent');assert.equal(sent.remoteMessageId,'om_remote');
+    const count=f.calls.length;
+    assert.equal((await send('uncertain')).state,'unknown');
+    assert.equal(f.calls.length,count);
+});
+
+test('Feishu checks group metadata only after explicit refusal and preserves partial delivery',async t=>{
+    const f=fixture(t,'feishu'),{service,binding}=f;
+    const box=service.box(binding.id);
+    box.messages.push(incoming('oc_target'));
+    const send=(key,text='reply')=>service.manualReply('owner','default-persona',binding.id,'oc_target',key,text,false);
+    let external=false, reads=0, sent=0;
+    f.hook=args=>{
+        if(args[0]==='auth')return {appId:'real-corp',identities:{user:{openId:'real-user',verified:true,available:true,status:'ready'}}};
+        if(args[1]==='chats'){
+            reads++;
+            assert.equal(args[4],'oc_target');
+            return {data:{chat_id:'oc_target',external}};
+        }
+        if(++sent===1)return {ok:true,identity:'user',data:{message_id:'om_first'}};
+        throw Object.assign(Error('Feishu permission denied (230027)'),{notSent:true});
+    };
+    assert.equal((await send('ok')).state,'sent');
+    assert.equal(reads,0);
+    assert.equal((await send('internal')).feishuExternalDenied,undefined);
+    assert.deepEqual(box.paused,[]);
+    external=true;
+    assert.equal((await send('external')).feishuExternalDenied,true);
+    assert.deepEqual(box.paused,['oc_target']);
+    assert.equal(reads,2);
+    sent=0;
+    const partial=await send('partial','长'.repeat(5000));
+    assert.equal(partial.state,'unknown');
+    assert.equal(partial.feishuExternalDenied,true);
+    assert.equal(sent,2);
+    assert.equal(reads,3);
+});
+
+test('older inbox pages use scoped CLI cursors once and keep equal-time messages',async t=>{
+    for(const channel of ['feishu','dingtalk']){
+        const f=fixture(t,channel),{service,binding,runtime}=f,box=service.box(binding.id);
+        const chat=channel==='feishu'?'oc_group':'cid-group',scope=['owner','default-persona',binding.id,chat];
+        box.messages=[{...incoming(chat),time:5000}];
+        const time=Date.now()-60000;
+        let pages=0;
+        f.hook=args=>{
+            if(args[0]==='auth')return {appId:'real-corp',identities:{user:{openId:'real-user',verified:true,available:true,status:'ready'}}};
+            if(args[0]==='event')return {identity:{corp_id:'real-corp',user_id:'real-user',open_dingtalk_id:'self'}};
+            const next=pages++>0;
+            if(channel==='feishu'){
+                if(next)assert.equal(args[args.indexOf('--page-token')+1],'private-cursor');
+                const msg=p=>({chat_id:chat,message_id:'om_'+p,create_time:time,message_position:p,sender:{id:'peer'},msg_type:'text',content:'hello'});
+                return {data:{messages:next?[msg(2),msg(1)]:[msg(3),msg(2)],has_more:!next,page_token:'private-cursor'}};
+            }
+            if(next){
+                assert.equal(args[args.indexOf('--time')+1],'2026-12-21T09:39:25.34Z');
+                assert.ok(!args.includes('--order'));
+            }
+            const msg=p=>({conversationId:chat,messageId:'om_'+p,senderId:'peer',text:'hello',createTime:time});
+            return {contractVersion:'im.message-list.v1',complete:next,hasMore:!next,nextPage:{time:'2026-12-21T09:39:25.34Z'},
+                messages:next?[msg(2),msg(1)]:[msg(3),msg(2)]};
+        };
+        const older=()=>service.olderInbox(...scope,'om_2');
+        await service.refreshInboxConversation(...scope);
+        assert.deepEqual(service.inboxView(...scope).messages.map(m=>m.id),['om_2','om_3']);
+        const [a,b]=await Promise.all([older(),older()]);
+        assert.deepEqual(a,b);
+        assert.deepEqual(a.messages.map(m=>m.id),['in-'+chat,'om_1']);
+        assert.deepEqual(await older(),a);
+        await assert.rejects(service.olderInbox(...scope,'nonexistent'));
+        assert.equal(pages,2);
+        assert.equal(runtime.queues.size,0);
+    }
+});
+
+test('DingTalk delayed owner sends retain three distinct peers and remote read targets',async t=>{
+    const f=fixture(t), {service,binding,runtime}=f;
+    const scope=['owner','default-persona',binding.id],box=service.box(binding.id);
+    box.messages=[];
+    const time=Date.now()-10000;
+    const chats=['cid-a','cid-b','cid-c'];
+    for(const chat of chats) {
+        box.messages.push({...incoming(chat,'direct','peer-'+chat),time,senderName:'name-'+chat},
+            {...incoming(chat,'direct','me'),time:time+1,id:'own-'+chat,senderName:'owner'});
+        box.read[chat]=time-1;
+    }
+    f.hook=args=>args[0]==='event'?{identity:{corp_id:'real-corp',user_id:'real-user',open_dingtalk_id:'me'}}:
+        {contractVersion:'im.message-list.v1',complete:true,messages:[]};
+    await service.refreshInboxConversation(...scope,chats[0]);
+    const {conversations}=service.inboxView(...scope);
+    assert.equal(conversations.length,3);
+    for(const c of conversations) {
+        assert.equal(c.last.direction,'out');
+        assert.equal(c.name,'name-'+c.id);
+        assert.equal(c.unread,1);
+        assert.equal(box.read[c.id],time-1);
+        const {messages}=service.inboxView(...scope,c.id);
+        assert.equal(messages.length,2);
+        assert.equal(messages.findLast(m=>m.direction==='in').sender,'peer-'+c.id);
+    }
+    assert.equal(runtime.queues.size,0);
+    assert.equal(f.calls.length,2);
+});
+
 test('opening a scoped DingTalk conversation imports only that latest page, never triggers replies or alters account cursors',async t=>{
     const f=fixture(t), {service,binding,calls,home,runtime}=f;
     const box=service.box(binding.id), time=box.messages[0].time, read=time-5000;
@@ -149,8 +319,83 @@ test('opening a scoped DingTalk conversation imports only that latest page, neve
     await assert.rejects(refresh());
     const feishu=fixture(t,'feishu');
     assert.equal(feishu.service.agentBindings('owner','default-persona')[0].inboxConversationRefreshVersion,undefined);
-    await assert.rejects(feishu.service.refreshInboxConversation('owner','default-persona',feishu.binding.id,'group'),e=>e.code==='UNSUPPORTED_FEATURE');
+    await assert.rejects(feishu.service.refreshInboxConversation('owner','default-persona',feishu.binding.id,'group'),/不匹配/);
     assert.equal(feishu.calls.length,0);
+});
+
+test('Feishu repairs cached cards and images without sending, scopes native downloads and hides keys',async t=>{
+    const f=fixture(t,'feishu'),{service,binding}=f,id=binding.id;
+    const scope=['owner','default-persona',id,'oc_group'];
+    const status={appId:'real-corp',identities:{user:{openId:'real-user',verified:true,available:true,status:'ready'}}};
+    const row={chat_id:'oc_group',chat_type:'group',message_id:'om_pic',sender:{id:'ou_peer'},create_time:Date.now()-60000,
+        content:'[Image: img_v3_test]',msg_type:'image',message_app_link:'https://applink.feishu.cn/client/chat/open?openChatId=oc_group&position=17'};
+    const box=service.box(id);
+    box.messages.push({...incoming('oc_group','group','ou_peer'),id:'om_pic',text:'[非文本消息]',state:'synced'});
+    const card={...row,message_id:'om_card',msg_type:'interactive',content:'<card title="通知">[演示](https://example.com/a.mp4)</card>'};
+    const spoof={...row,message_id:'om_text',msg_type:'text'};
+    let dir;
+    f.hook=(args,cwd)=>{
+        if(args[0]==='auth')return status;
+        if(args[1]==='+chat-messages-list')return {data:{messages:[card,row,spoof]}};
+        assert.equal(args[1],'+messages-resources-download');
+        assert.equal(args[args.indexOf('--file-key')+1],'img_v3_test');
+        assert.equal(args[args.indexOf('--message-id')+1],'om_pic');
+        dir=cwd;
+        fs.writeFileSync(path.join(cwd,args[args.indexOf('--output')+1]),png);
+        return {data:{size_bytes:png.length}};
+    };
+    assert.equal(service.agentBindings('owner','default-persona')[0].feishuImageVersion,1);
+    assert.equal((await service.refreshInboxConversation(...scope)).imported,2);
+    const {messages}=service.inboxView(...scope);
+    const pic=messages.find(m=>m.id==='om_pic');
+    assert.equal(messages.length,3);
+    assert.equal(pic.text,'[图片]');assert.equal(pic.feishuImageCount,1);
+    assert.equal(pic.feishuLink,row.message_app_link);
+    assert.equal('feishuImageKeys' in pic,false);
+    assert.equal(messages.find(m=>m.id==='om_card').text,'通知\n\n[演示](https://example.com/a.mp4)');
+    assert.ok(messages.every(m=>m.state==='synced'));
+    const count=f.calls.length;
+    await assert.rejects(service.inboxImages(...scope,'om_text'));
+    await assert.rejects(service.inboxImages(...scope.slice(0,3),'oc_other','om_pic'));
+    assert.equal(f.calls.length,count);
+    assert.equal((await service.inboxImages(...scope,'om_pic')).images[0].data,png.toString('base64'));
+    assert.equal(fs.existsSync(dir),false);
+});
+
+test('Feishu history coalesces, resumes dense searches and stores scoped context without auto replies',async t=>{
+    const f=fixture(t,'feishu'),{service,binding,runtime}=f,id=binding.id;
+    const status={appId:'real-corp',identities:{user:{openId:'real-user',verified:true,available:true,status:'ready'}}};
+    const time=Date.now()-60000;
+    const row={chat_id:'oc_dm',chat_type:'p2p',message_id:'om_a',sender:{id:'ou_peer',name:'小林'},create_time:time,content:'hello',msg_type:'text'};
+    const group={...row,chat_id:'oc_group',chat_type:'group',chat_name:'测试群',message_id:'om_group'};
+    const refresh=()=>service.refreshInbox('owner','default-persona',id);
+    const focus=()=>service.refreshInboxConversation('owner','default-persona',id,'oc_dm');
+    let page=0;
+    f.hook=args=>{
+        if(args[0]==='auth')return status;
+        assert.equal(args[1],'+messages-search');
+        if(page)assert.equal(args.at(-1),'next'+page);
+        page++;
+        return {data:{messages:[row,group],has_more:page<4,page_token:'next'+page}};
+    };
+    const [first,same]=await Promise.all([refresh(),refresh()]);
+    assert.deepEqual(first,same);assert.equal(first.status,'syncing');assert.equal(first.imported,2);assert.equal(page,3);
+    assert.equal((await refresh()).status,'current');assert.equal(page,4);
+    const box=service.box(id);
+    assert.equal(box.messages.filter(m=>m.state==='synced').length,2);
+    assert.equal(box.messages.find(m=>m.id==='om_group').chatName,'测试群');
+    const out={...row,chat_id:undefined,message_id:'om_out',sender:{id:'real-user'},create_time:time+1000};
+    f.hook=args=>args[0]==='auth'?status:{data:{messages:[out,row]}};
+    assert.equal((await focus()).imported,1);
+    assert.equal(box.messages.find(m=>m.id==='om_out').direction,'out');
+    assert.equal(service.inboxView('owner','default-persona',id,'oc_dm').name,'小林');
+    const before=JSON.stringify(box);
+    f.hook=args=>args[0]==='auth'?status:{data:{messages:[group]}};
+    await assert.rejects(focus(),/不匹配/);
+    f.hook=()=>({...status,appId:'other'});
+    await assert.rejects(refresh(),/identity/);
+    assert.equal(JSON.stringify(box),before);
+    assert.equal(runtime.queues.size,0);assert.equal(runtime.receipts.length,0);
 });
 
 test('sender-keyed direct refresh verifies the remote conversation and native outgoing image before download',async t=>{

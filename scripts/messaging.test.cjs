@@ -30,7 +30,7 @@ function fixture(t, channel = 'dingtalk', historyDelay, statusWithoutOpenId = fa
     class BeforeSubmission extends Error {}
     const serviceModule=load('messaging',{
         ...(historyDelay ? {'node:timers/promises':{setTimeout:historyDelay}} : {}),
-        './messagingFeishu':{feishuContext:load('messagingFeishu').feishuContext,feishuConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},feishuIdentity:async()=>({id:'corp:user',self:'owner'}),pollFeishu:async(_r,_p,_f,event)=>{events.push(event);return()=>{};},FeishuDelivery:class{async create(){cards.push('created');return 'test-card';}async send(...args){sent.push(args);}}},
+        './messagingFeishu':{feishuContext:load('messagingFeishu').feishuContext,feishuConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},feishuIdentity:async()=>({id:'corp:user',self:'owner'}),pollFeishu:async(_r,_p,_f,event)=>{events.push(event);return()=>{};},FeishuDelivery:class{async create(){cards.push('created');return 'test-card';}async send(...args){sent.push(args);await sendHook?.();}}},
         './aichatPresence':{latestAichatClient:()=>null,latestAichatBrainRoot:()=>root},
         './messagingDingtalk':{dingtalkQuote,dingtalkConversation:async(_r,_p,target)=>{if(contextError)throw Error('history unavailable');return structuredClone(remoteRows || [target]);},loginDws:async(root,profile)=>{logins.push({root,profile});},dws:async(args)=>{
             if (args[1] === '+search-msg') {
@@ -1265,6 +1265,8 @@ test('Feishu persisted binding owns polling, inbox, delivery and cached status i
  receive({id:'message',conversation:'chat',sender:'peer',text:'hello',time:Date.now(),kind:'direct'});await tick();assert.equal(sent.length,1);
  assert.equal(service.inboxView('owner','agent',b.id).conversations.length,1);
  service.close();assert.ok(stops);const resumed=new module.MessagingService(home,8089);t.after(()=>resumed.close());resumed.resume();await tick();await tick();assert.equal(resumed.view(b.id).listening,true);
+ await receive({id:'offline',conversation:'chat',sender:'peer',text:'while away',time:Date.now()-60000,kind:'direct'});await tick();
+ assert.equal(resumed.box(b.id).messages.find(m=>m.id==='offline').state,'synced');assert.equal(sent.length,1);
  resumed.stop(b.id);assert.equal(resumed.view(b.id).status,'stopped');
 });
 
@@ -1687,6 +1689,29 @@ test('shared channel snapshot places the live binding before old stopped profile
  await f.service.start(newer.id);
  const rows=f.service.agentBindings('new-client','default-persona');
  assert.equal(rows[0].id,newer.id);assert.equal(rows[0].listening,true);assert.equal(rows[1].status,'stopped');
+});
+
+test('Feishu external group rejection pauses only its auto-replies and retains the exact draft',async t=>{
+ const f=fixture(t,'feishu');await f.service.start(f.binding.id);
+ f.sendHook=()=>{throw Object.assign(Error('Feishu permission denied (230027)'),{notSent:true,feishuExternalDenied:true});};
+ const incoming=(id,conversation='oc_extern')=>({id,conversation,sender:'peer',kind:'mention',text:'课程怎么学习',time:Date.now()+1000});
+ f.events[0](incoming('om_first'));await tick();
+ assert.equal(f.pending.length,1);
+ f.pending[0].end();await tick();await tick();
+ const box=f.service.box(f.binding.id);
+ assert.deepEqual(box.paused,['oc_extern']);
+ const draft=box.messages.at(-1);
+ assert.equal(draft.state,'failed');assert.equal(draft.feishuExternalDenied,true);
+ assert.equal(draft.text,f.sent[0][2]);
+ f.events[0](incoming('om_next'));await tick();
+ assert.equal(f.pending.length,1);
+ f.events[0](incoming('om_other','oc_other'));await tick();
+ assert.equal(f.pending.length,2);
+ assert.equal(f.sent.length,1);
+ f.sendHook=undefined;
+ f.pending[1].end();await tick();await tick();
+ assert.equal(f.sent.length,2);
+ assert.deepEqual(box.paused,['oc_extern']);
 });
 
 for(const chatMode of ['p2p','group'])test('Feishu explicit self mention in '+chatMode+' reaches persona once without reply loops',async t=>{
@@ -2257,20 +2282,22 @@ for(const channel of ['dingtalk','feishu'])test(channel+' assigned disabled agen
 
 // Regression: an event subscription can stay green while private deliveries are missing.
 function recoveredHistory(rows){return {success:true,result:{conversationMessagesList:[{singleChat:true,messages:rows.map(m=>({openMessageId:m.id,openConversationId:'dm',senderOpenDingTalkId:m.sender||'sender',sender:'display name',createTime:m.time,content:m.text||'missed private message'}))}],hasMore:false}};}
-test('DingTalk backfill merges private backlog into one reply and deduplicates late events/restart',async t=>{
- const f=fixture(t),time=Date.now()-60000;
- fs.writeFileSync(path.join(path.dirname(f.root),'state',f.binding.id+'.history-cursor.json'),JSON.stringify({since:time-1000}));
+test('DingTalk backfill is read-only across late deliveries and restart',async t=>{
+ const f=fixture(t),time=Date.now()-60000,id=f.binding.id;
+ fs.writeFileSync(path.join(path.dirname(f.root),'state',id+'.history-cursor.json'),JSON.stringify({since:time-1000}));
  f.historyResponse=recoveredHistory([{id:'earlier',time:time-1000},{id:'missed',time}]);
- await f.service.start(f.binding.id);await tick();
- const disk=path.join(path.dirname(f.root),'state','inbox.json');
- let rows=JSON.parse(fs.readFileSync(disk))[f.binding.id].messages;
- assert.equal(rows.length,2);assert.equal(rows[1].state,'recovery-claimed');assert.equal(f.pending.length,1);
- assert.equal(f.service.view(f.binding.id).historySync.status,'current');
- f.events[0]({...message('missed'),create_time:time});await tick();assert.equal(f.pending.length,1);
+ await f.service.start(id);await tick();
+ assert.equal(f.service.view(id).historySync.status,'current');
+ for(let i=0;i<2;i++){
+  if(i){f.service.stop(id);await f.service.start(id);await tick();}
+  f.events.at(-1)({...message('missed'),create_time:time});await tick();
+  const rows=JSON.parse(fs.readFileSync(path.join(path.dirname(f.root),'state','inbox.json')))[id].messages;
+  assert.deepEqual(rows.map(m=>m.state),['synced','synced']);
+  assert.equal(f.pending.length,0);assert.equal(f.sent.length,0);
+  assert.equal(f.service.view(id).recent.length,0);
+ }
+ f.events.at(-1)(message('new'));await tick();assert.equal(f.pending.length,1);
  f.pending[0].end();await tick();assert.equal(f.sent.length,1);
- f.service.stop(f.binding.id);await f.service.start(f.binding.id);await tick();
- rows=JSON.parse(fs.readFileSync(disk))[f.binding.id].messages;assert.equal(rows.length,3);
- assert.equal(f.pending.length,1);assert.equal(f.sent.length,1);
 });
 test('DingTalk recovered private messages with a later human reply do not generate',async t=>{
  const f=fixture(t),time=Date.now()-60000;
@@ -2278,23 +2305,12 @@ test('DingTalk recovered private messages with a later human reply do not genera
  f.historyResponse=recoveredHistory([{id:'missed',time},{id:'human',sender:'owner',time:time+1000}]);
  await f.service.start(f.binding.id);await tick();assert.equal(f.pending.length,0);assert.equal(f.sent.length,0);
 });
-test('DingTalk checks remote human replies before generating a recovered answer',async t=>{
- const f=fixture(t),time=Date.now()-60000;
- fs.writeFileSync(path.join(path.dirname(f.root),'state',f.binding.id+'.history-cursor.json'),JSON.stringify({since:time-1000}));
- f.historyResponse=recoveredHistory([{id:'missed',time}]);
- f.remoteRows=[{id:'missed',sender:'sender',conversation:'dm',time,text:'question',kind:'direct'},{id:'human',sender:'owner',conversation:'dm',time:time+1000,text:'answered',kind:'direct'}];
- await f.service.start(f.binding.id);await tick();assert.equal(f.pending.length,0);assert.equal(f.sent.length,0);
- assert.match(f.service.view(f.binding.id).recent[0].reason,/本人已回复/);
-});
-test('DingTalk cancels a recovered answer if the human replies during generation',async t=>{
- const f=fixture(t),time=Date.now()-60000;
- fs.writeFileSync(path.join(path.dirname(f.root),'state',f.binding.id+'.history-cursor.json'),JSON.stringify({since:time-1000}));
- const target={id:'missed',sender:'sender',conversation:'dm',time,text:'question',kind:'direct'};
- f.historyResponse=recoveredHistory([{id:'missed',time}]);f.remoteRows=[target];
- await f.service.start(f.binding.id);await tick();assert.equal(f.pending.length,1);
- f.remoteRows=[target,{...target,id:'human',sender:'owner',time:time+1000,text:'answered'}];
- f.pending[0].end();await tick();assert.equal(f.sent.length,0);
- assert.match(f.service.view(f.binding.id).recent[0].reason,/聊天已更新/);
+test('DingTalk legacy recovered messages are never replayed after upgrade',async t=>{
+ const f=fixture(t),id=f.binding.id;
+ for(const state of ['recovered','recovery-claimed'])f.service.box(id).messages.push({state,id:state,conversation:'dm',kind:'direct',sender:'sender',time:Date.now()-1000,text:'old',direction:'in'});
+ await f.service.start(id);await tick();
+ for(const state of ['recovered','recovery-claimed'])f.events[0](message(state));
+ await tick();assert.equal(f.pending.length,0);assert.equal(f.sent.length,0);
 });
 
 test('explicit DingTalk refresh imports recent remote messages without replying or changing takeover/read settings',async t=>{
@@ -2367,7 +2383,8 @@ test('explicit refresh keeps the same page after incomplete upstream results and
  assert.equal(pending.cursor,'0');
  const feishu=fixture(t,'feishu');feishu.service.bindAgent('owner','default-persona',feishu.binding.id);
  assert.equal(feishu.service.view(feishu.binding.id).inboxRefreshVersion,undefined);
- await assert.rejects(feishu.service.refreshInbox('owner','default-persona',feishu.binding.id),error=>error.code==='UNSUPPORTED_FEATURE');
+ assert.equal(feishu.service.agentBindings('owner','default-persona')[0].feishuInboxHistoryVersion,1);
+ await assert.rejects(feishu.service.refreshInbox('wrong-owner','default-persona',feishu.binding.id),/不属于/);
 });
 
 test('manual refresh and live messages preserve identical IDs in different conversations for incoming and self messages',async t=>{

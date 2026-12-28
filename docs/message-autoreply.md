@@ -60,6 +60,18 @@ dates or extra non-calendar clauses keep the normal model response.
 Feishu history supplied to the model uses local ISO timestamps with offsets.
 Receipt, ordering and scheduling logic still uses epoch milliseconds.
 A refusal, including 230027, never triggers a second attempt as another identity.
+After a 230027 reply rejection the same profile may read the target group's
+metadata once. Only a confirmed external group gets `feishuExternalDenied: true`.
+An automated rejection saves the draft as an outgoing failed row, pauses that
+conversation and cancels its pending jobs. Other conversations keep listening.
+The existing resume action clears the pause. Partial delivery stays unknown
+and requires verification. Reading old receipts never re-applies a pause.
+
+Manual Feishu text replies retain the original request ID. A verified user
+receipt includes the native message ID. A preflight failure or explicit
+first-part policy rejection is reported as failed. Missing proof, ambiguous
+transport failures and partial sends remain unknown. A later conversation
+refresh can show matching text but never replays the request.
 Inspect the developer console error detail for external-chat policy restrictions.
 
 ## Rust runtime scope
@@ -73,13 +85,22 @@ errors. The slice boundary and registered differences live in
 `docs/rust-runtime-migration.md`.
 
 Feishu verifies the personal identity and completes one bounded search page
-before reporting `listening`. Rust 0.2.241 adds group event wake-ups and
-five-second personal checks. The Node adapter keeps its original interval.
+before reporting `listening`. Rust 0.2.270 uses ten-minute personal checks
+like Node. A verified group event still wakes an immediate scoped read.
+Pending search pages continue after 30 seconds without a group scan. A
+completed page keeps the original window's next due time where possible.
 An unavailable or unverified personal login returns the same `needs-login` shape
 as Node. Stopping or replacing a connection cancels its pending CLI work; old poll
 generations cannot update a replacement connection, its cursor or its inbox.
 Changing a channel's brain directory still requires the existing explicit
 `CHANNEL_OCCUPIED` / `switchFromRoot` confirmation, including after a login failure.
+
+DingTalk resolves the bound user's open ID before listening, including when
+only private chats are enabled. Delayed outgoing direct messages stay outbound.
+On startup or verified history refresh, the helper repairs older misclassified
+direct rows for that binding without replaying replies or moving read markers.
+The contact comes from the other participant. Matching names, timestamps or
+previews never combine distinct conversation IDs.
 
 Rust inbox reads return the full cached response before optional display-name
 lookups finish. Conversation summaries use one grouping pass and clone only the
@@ -104,7 +125,44 @@ explicit refreshes, read actions and a fresh binding unread total that contradic
 the cached list invalidate or refresh them. Existing server response shapes remain
 usable without new pagination parameters or a coordinated client/server upgrade.
 
-### Explicit DingTalk inbox refresh
+### DingTalk and Feishu inbox refresh
+
+The default persona can request account history and the latest 50 messages of
+an existing Feishu conversation when the binding advertises
+`feishuInboxHistoryVersion: 1`. The same two inbox refresh routes accept the
+existing request shapes. An account search covers visible private and group
+messages together, with up to three pages of 50 per call. Its private
+`*.feishu-refresh-cursor.json` resumes fixed windows with ten minutes of overlap.
+Focused reads and the live poller use independent progress. Restored polls store
+pre-listener messages without routing them to the responder.
+
+Feishu history and live display rows retain card titles, links and native
+image references. Refreshing a conversation repairs old placeholders in place.
+With `feishuImageVersion: 1`, the default persona can request visible images
+through the existing inbox-images route. Only the service sees resource keys.
+It checks the bound user and scoped message, downloads to a private temporary
+directory and validates raster bytes. This does not queue a reply.
+
+With `inboxMessageActionsVersion: 1`, the persona route `POST /agents/personas/:id/inbox-message`
+accepts `{binding, channel, conversation, messageId, time, direction, action, confirmed:true}`.
+Confirm each action separately. `delete` removes only the local record. `recall`
+requires a verified outgoing platform ID and a matching active account.
+Results identify the local message and report `deleted`, `recalled` or `unknown`.
+Rust and Node persist a per-binding map keyed by the SHA-256 of the UTF-8 JSON
+array of conversation and message IDs. Removed records stay out of sync results.
+An uncertain recall retains the message and blocks repeat dispatch.
+
+Bindings with `inboxOlderVersion: 1` accept a scoped `beforeId` on the
+`inbox-older` route. The helper pages backwards by local message ID, using
+the private Feishu page token or DingTalk next-page time at a remote boundary.
+The request imports at most one platform page and does not update the account
+cursor, read position or reply queue. Equal timestamps retain distinct IDs.
+
+The UI reads cached conversations first. It can resume active DingTalk accounts
+on open when both `inboxCatchupVersion: 1` and `inboxRefreshVersion: 1` are
+present. Node already runs a DingTalk background sync. All imports, including
+unanswered direct messages, bypass automatic replies. Late deliveries of stored
+history are deduplicated by binding, conversation and message ID.
 
 A DingTalk binding view may advertise `inboxRefreshVersion: 1`. Only that explicit
 contract enables `POST /agents/personas/:id/inbox-refresh` with `{binding}` under
@@ -126,7 +184,7 @@ all historical messages were recovered. Repeated pages deduplicate by conversati
 and message ID. Reads stay within the account's authorized visibility; upstream
 visibility and indexing delays still limit coverage.
 
-AIChat waits for this page before fetching a fresh local conversation list and
+AIChat rereads the local conversation list after each batch and
 shows an in-progress or failure message. Missing or unknown capability, or an
 unsupported route after a peer change, falls back to refreshing local records
 with an explicit notice that active DingTalk synchronization is unavailable.
@@ -330,13 +388,13 @@ Preview and live replies use the saved scope. An @ mention is stripped for retri
 
 `messagingFeishu.ts` is the personal-user adapter; it never creates a bot, webhook or event subscription. POST `/agents/personas/:id/channel-connect` with `channel: "feishu"` binds the verified appId/userOpenId in the local second brain. Subsequent connections reuse the binding. Enabled bindings resume with the daemon, independently of browser sessions. Snapshots include channel, transport (`polling`), lastPollAt and pollIntervalMs; only a completed sweep sets listening.
 
-Node verifies the identity every ten minutes and searches the last eleven minutes. Rust targets a five-second cadence. Each scheduled read verifies the personal identity and searches across conversations via `im +messages-search` for up to 50 results. Fast reads cover the last two minutes. At startup and about every two minutes the longer search looks back up to 22 minutes for delayed indexing. Only group messages with a structured mention of the verified user qualify beyond eleven minutes. A search never starts before the initial checkpoint.
+Node and Rust verify the identity every ten minutes and search across conversations via `im +messages-search` for up to 50 results. The eleven-minute window includes one minute of overlap. Rust searches back up to 22 minutes to catch delayed indexing of group messages with a structured mention of the verified user. A live search never starts before the initial checkpoint.
 
 For a binding with approved bot groups, the helper starts a local `lark-cli event consume im.message.receive_v1 --as bot` consumer. The [CLI event guide](https://github.com/larksuite/cli/blob/main/skills/lark-event/references/lark-event-im.md) describes its flat event format. A structured mention of the bound person or an explicitly approved bot in that group wakes an immediate personal history read. Only messages visible through the verified user's CLI enter the inbox. Bot DMs, bot echoes and unrelated chats cannot trigger this path. The consumer never grants permissions, changes subscriptions in the developer console or stops other consumers.
 
 The periodic check also reads the latest page of one approved group in rotation. This covers missed pushes and groups where only mentions of the bot are pushed. A failed group read backs off independently. Private conversations and other groups depend on search indexing. All paths share the original message-ID deduplication, pause, human takeover, pre-send checks and sender rules.
 
-The status fields `feishuEventReady`, `lastFeishuEventAt`, `lastFeishuGroupCheckAt`, `pollIntervalMs`, `lastPollAt` and `feishuReadBackoffMs` distinguish CLI readiness, observed event hints, successful reads and temporary backoff. A ready consumer cannot guarantee that an app receives every event. Five seconds is a scheduling target. Latency also includes indexing, identity checks, AI generation and delivery. The CLI can make several API calls per page, so monitor API usage and limits. A busy window keeps its original range and page token until the next tick. Transient failures back off. Messages indexed after the applicable window can still be missed.
+The status fields `feishuEventReady`, `lastFeishuEventAt`, `lastFeishuGroupCheckAt`, `pollIntervalMs`, `lastPollAt` and `feishuReadBackoffMs` distinguish CLI readiness, observed event hints, successful reads and temporary backoff. The CLI can make several API calls per page. On recognized search rate limits Rust waits 10, 20 and then 40 minutes. Monthly quota exhaustion (99991403) stops polling until the listener is enabled again. Late indexing can still cause gaps.
 
 Rust tolerates up to 60 seconds of server clock lead at the query upper bound.
 The lower bound, start checkpoint and page-token range stay fixed. For latency
@@ -425,7 +483,7 @@ Regression cases in `scripts/messaging.test.cjs`: `status is shared...` (both ch
 
 无需创建机器人。飞书使用原个人 CLI 和绑定分身，在单聊（包括平台可读取的自己会话）或群聊中，本人发送且 mentions 指向当前账号 ID 的消息可触发分身；单聊仍按单聊读取上下文。普通本人消息、@其他人、纯文本 @名字、AI 回复回声不触发。重复消息仍按 ID 去重，发送前仍检查会话变化。模型提示明确这是本人向分身提问，避免误判为本人已经回答。
 
-钉钉沿用已有本人 @本人事件入口，CLI 上游是否投递仍待真实账号验证。飞书 Node 适配器约十分钟轮询，Rust 助手从 0.2.241 起约每五秒检查本人消息，已授权机器人群还支持事件唤醒和本人群历史补查。本人会话的检索可见性及客户端是否提供真实 @ 操作仍需实测。未增加别名配置或任意 @XXX 文本触发。
+钉钉沿用已有本人 @本人事件入口，CLI 上游是否投递仍待真实账号验证。飞书 Node 与 Rust 助手约每十分钟检查本人消息，Rust 已授权机器人群还支持事件唤醒和本人群历史补查。本人会话的检索可见性及客户端是否提供真实 @ 操作仍需实测。未增加别名配置或任意 @XXX 文本触发。
 
 验证：新增飞书单聊/群聊本人 @本人用例均通过，覆盖真实 mention ID、普通本人消息、@其他人、去重和 AI 回声。`npm run check:shared`、`git diff --check` 通过。消息与分身套件 92 项中 91 项通过，既有真实无头浏览器握手用例超过 30 秒超时；不报告整套通过。未发送真实消息，未重启或部署运行中的 MCP。
 

@@ -8,7 +8,9 @@ pub(super) fn available() -> bool {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAILABLE.get_or_init(windows::probe)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os="macos")]
+    { mac::available() }
+    #[cfg(not(any(windows,target_os="macos")))]
     {
         false
     }
@@ -19,12 +21,18 @@ pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
     if available() {
         return windows::request(input).await;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os="macos")]
+    if available() { return mac::request(input).await; }
+    #[cfg(not(any(windows,target_os="macos")))]
     let _ = input;
     Err(PersonaError::unsupported(
         "本机未提供可用的 Windows PowerShell 5.1 和微信窗口组件",
     ))
 }
+
+#[cfg(target_os="macos")]
+#[path="wechat_macos.rs"]
+mod mac;
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
 #[path = "wechat_observe.rs"]
@@ -283,6 +291,9 @@ try {
         let action = input["action"].as_str().unwrap_or("");
         let seconds = match action {
             "select" => 125,
+            "discover" => 10,
+            "fill-draft" => 75,
+            "fill-target-draft" | "submit-target-text" | "read-visual-chat" => 30,
             "read" => 18,
             "read-chat" => 25,
             "observe-window" | "wake-window" | "open-group-chat" | "restore-group-chat"
@@ -290,8 +301,10 @@ try {
             "send" => 150,
             _ => return Err(PersonaError::bad("未知的微信窗口操作")),
         };
-        let failure = if action == "send" {
+        let failure = if matches!(action, "send" | "submit-target-text") {
             UNKNOWN_SEND
+        } else if matches!(action, "fill-draft" | "fill-target-draft") {
+            "请在微信中核对草稿，未执行发送"
         } else {
             WINDOW_FAILED
         };

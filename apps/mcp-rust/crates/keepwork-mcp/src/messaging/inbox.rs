@@ -138,10 +138,22 @@ where
 }
 
 pub(crate) fn trim_inbox(box_: &mut InboxStore) {
-    if box_.messages.len() > 1000 {
-        let drop_from = box_.messages.len() - 1000;
+    // Match the listener's deduplication budget. A single live delivery after
+    // a busy day's imports used to evict all but the latest 1,000 messages.
+    const LIMIT: usize = 10_000;
+    if box_.messages.len() > LIMIT {
+        let drop_from = box_.messages.len() - LIMIT;
         box_.messages.drain(0..drop_from);
     }
+}
+
+fn insert_delivery(box_: &mut InboxStore, row: Value, time: i64) {
+    // Search results can arrive newest first or lag behind an event.
+    let index = box_
+        .messages
+        .partition_point(|m| m["time"].as_i64().unwrap_or(0) <= time);
+    box_.messages.insert(index, row);
+    trim_inbox(box_);
 }
 
 #[cfg(test)]
@@ -218,6 +230,9 @@ pub(super) fn decide_routed(
     // Disjoint-field borrows: `run` lives in inner.runs; the inbox map and the
     // identity set are sibling fields.
     let box_ = inner.inbox.entry(binding_id.to_string()).or_default();
+    if box_.removed(&message.conversation, &message.id) {
+        return IncomingDecision::Done;
+    }
     if run.binding.channel == "dingtalk"
         && message.sender == run.self_id
         && box_.messages.iter().any(|row| {
@@ -230,15 +245,41 @@ pub(super) fn decide_routed(
     {
         return IncomingDecision::Done;
     }
-    if !recovered
-        && box_.messages.iter().any(|row| {
-            matches!(
-                row["state"].as_str(),
-                Some("recovered" | "recovery-claimed" | "synced")
-            ) && row["id"].as_str() == Some(message.id.as_str())
-                && row["conversation"].as_str() == Some(message.conversation.as_str())
-        })
+    // DWS can replay the owner's own sends before the listener's start time.
+    // The "old" trigger result must not turn these into incoming peer messages.
+    let late_own_direct = run.binding.channel == "dingtalk"
+        && message.kind == "direct"
+        && !run.self_id.is_empty()
+        && message.sender == run.self_id
+        && message.time < run.since;
+    if recovered || late_own_direct || (run.binding.channel == "feishu" && message.time < run.since)
     {
+        if box_
+            .messages
+            .iter()
+            .any(|row| row["id"] == message.id && row["conversation"] == message.conversation)
+        {
+            return IncomingDecision::Done;
+        }
+        let direction = if message.sender == run.self_id {
+            "out"
+        } else {
+            "in"
+        };
+        insert_delivery(
+            box_,
+            message.to_row(direction, Some("synced")),
+            message.time,
+        );
+        return IncomingDecision::Save;
+    }
+    if box_.messages.iter().any(|row| {
+        matches!(
+            row["state"].as_str(),
+            Some("recovered" | "recovery-claimed" | "synced")
+        ) && row["id"].as_str() == Some(message.id.as_str())
+            && row["conversation"].as_str() == Some(message.conversation.as_str())
+    }) {
         return IncomingDecision::Done;
     }
     let digest = digest_message(&run.identity, message);
@@ -279,7 +320,7 @@ pub(super) fn decide_routed(
     let mut reason = reply_trigger(
         message,
         &config,
-        if recovered { 0 } else { run.since },
+        run.since,
         &run.self_id,
         circle_reply.as_ref(),
     );
@@ -324,15 +365,16 @@ pub(super) fn decide_routed(
             run.seen.drain(..run.seen.len().saturating_sub(10_000));
         }
         if !box_.messages.iter().any(|row| {
-            row["id"].as_str() == Some(message.id.as_str())
-                && row["conversation"].as_str() == Some(message.conversation.as_str())
-                && row["direction"].as_str() == Some("out")
+            row["direction"] == "out"
+                && ((row["id"] == message.id && row["conversation"] == message.conversation)
+                    || (row["state"] == "sent" && row["remoteMessageId"] == message.id
+                        && (row["conversation"] == message.conversation
+                            || row["remoteConversationId"] == message.conversation)))
         }) {
             let mut row = message.to_row("out", Some("sent"));
             row["remoteEvent"] = json!(true);
-            box_.messages.push(row);
+            insert_delivery(box_, row, message.time);
         }
-        trim_inbox(box_);
         return IncomingDecision::Save;
     }
     if reason != "echo"
@@ -342,8 +384,7 @@ pub(super) fn decide_routed(
                 && row["direction"].as_str() == Some("in")
         })
     {
-        box_.messages.push(message.to_row("in", None));
-        trim_inbox(box_);
+        insert_delivery(box_, message.to_row("in", None), message.time);
     }
     let seen_key = if reason == "reply" {
         digest.clone()
@@ -1347,11 +1388,44 @@ impl MessagingService {
             }
             self.set_receipt(binding_id, &receipt_id, "sending", None);
             let delivery = if channel == "feishu" {
-                feishu_send(&root, &profile, &message, &receipt_id, &text, feishu_sender).await
+                match feishu_send(&root, &profile, &message, &receipt_id, &text, feishu_sender).await {
+                    Ok((body, remote)) => Ok((body, remote)),
+                    Err(DeliveryFailure { error, external_draft: None }) => Err(error),
+                    Err(DeliveryFailure { error, external_draft: Some(draft) }) => {
+                        let mut inner = self.lock();
+                        let Some(run) = inner.runs.get_mut(binding_id) else { return };
+                        if run.active.get(&conversation) != Some(&receipt_id)
+                            || run.binding.profile != profile || run.binding.root != root
+                            || run.binding.channel != "feishu" || run.binding.agent_owner != agent_owner
+                            || run.binding.agent_id != agent_id
+                        {
+                            return;
+                        }
+                        let partial = error.code == Some("DELIVERY_UNKNOWN");
+                        if let Some(receipt) = run.receipts.iter_mut().find(|r| r["id"] == receipt_id) {
+                            receipt["state"] = json!(if partial { "unknown" } else { "error" });
+                            receipt["reason"] = json!(error.message);
+                        }
+                        Self::cancel_pending_replies(run, &conversation);
+                        let box_ = inner.inbox.entry(binding_id.to_owned()).or_default();
+                        if !box_.paused.contains(&conversation) {
+                            box_.paused.push(conversation.clone());
+                        }
+                        box_.messages.push(json!({
+                            "id": format!("{receipt_id}-answer"), "conversation": conversation,
+                            "sender": self_id, "text": draft, "time": now_ms(), "kind": message.kind,
+                            "automated": true, "direction": "out", "feishuExternalDenied": true,
+                            "state": if partial { "unknown" } else { "failed" }, "error": error.message
+                        }));
+                        trim_inbox(box_);
+                        // pump_now persists the inbox and notifies the owner on return.
+                        return;
+                    }
+                }
             } else {
                 dingtalk_send(&root, &profile, &message, &receipt_id, &text, true)
                     .await
-                    .map(|()| text.clone())
+                    .map(|remote| (text.clone(), remote))
             };
             if !lookup_retried
                 && dingtalk_group
@@ -1373,7 +1447,7 @@ impl MessagingService {
             break delivery;
         };
         match delivery {
-            Ok(text) => {
+            Ok((text, remote)) => {
                 self.set_receipt(binding_id, &receipt_id, "done", None);
                 {
                     let mut guard = self.lock();
@@ -1392,6 +1466,9 @@ impl MessagingService {
                         });
                         if feishu_sender == FeishuSender::Representative {
                             row["sentAs"] = json!("bot");
+                        }
+                        if let Some(remote) = remote {
+                            row["remoteMessageId"] = json!(remote);
                         }
                         let box_ = inner.inbox.entry(binding_id.to_string()).or_default();
                         box_.messages.push(row);
@@ -1522,12 +1599,16 @@ impl MessagingService {
         // Group targets: the focused conversation, else every conversation whose
         // latest row is a group message, capped at 100 like Node.
         let mut group_targets: Vec<String> = if !conversation.is_empty() {
-            let last_direct = view["messages"]
-                .as_array()
-                .and_then(|rows| rows.last())
-                .and_then(|row| row["kind"].as_str())
-                == Some("direct");
-            if last_direct {
+            let rows = view["messages"].as_array();
+            let legacy_denial = channel == "feishu" && rows.is_some_and(|rows| {
+                rows.iter().any(unclassified_denial)
+            });
+            if !legacy_denial && rows.is_some_and(|rows| {
+                rows.last().is_some_and(|row| row["kind"] == "direct")
+                    || rows
+                        .iter()
+                        .any(|row| row["chatName"].as_str().is_some_and(|s| !s.is_empty()))
+            }) {
                 Vec::new()
             } else {
                 vec![conversation.to_string()]
@@ -1539,6 +1620,7 @@ impl MessagingService {
                     rows.iter()
                         .filter(|row| {
                             row.get("last").and_then(|last| last["kind"].as_str()) != Some("direct")
+                                && row["last"]["chatName"].as_str().is_none_or(str::is_empty)
                         })
                         .take(100)
                         .filter_map(|row| row["id"].as_str())
@@ -1575,7 +1657,7 @@ impl MessagingService {
                 .unwrap_or_default()
         };
         // When we spoke last, the contact is still the last inbound sender.
-        if conversation.is_empty() && channel == "dingtalk" {
+        if conversation.is_empty() && matches!(channel.as_str(), "dingtalk" | "feishu") {
             let mut missing: HashSet<&str> = view["conversations"]
                 .as_array()
                 .into_iter()
@@ -1675,6 +1757,17 @@ impl MessagingService {
         conversation: &str,
         before: i64,
     ) -> Result<Value, MessageError> {
+        self.inbox_window(owner, agent_id, id, conversation, before, None)
+    }
+    pub(super) fn inbox_window(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        id: &str,
+        conversation: &str,
+        before: i64,
+        before_id: Option<&str>,
+    ) -> Result<Value, MessageError> {
         // Prefetch before the lock: personas owns the outer lock.
         let groups = self.personas.persona_messaging_groups(owner, agent_id);
         self.assert_agent_binding(owner, agent_id, id)?;
@@ -1709,23 +1802,55 @@ impl MessagingService {
         };
         let decorate = |row: &Value| {
             let mut value = row.clone();
+            if let Some(keys) = value
+                .as_object_mut()
+                .and_then(|o| o.remove("feishuImageKeys"))
+            {
+                value["feishuImageCount"] = json!(keys.as_array().map_or(0, Vec::len));
+            }
             value["senderName"] = json!(sender_name(row));
+            if let Some(store) = box_ {
+                store.decorate_message_action(&channel, &mut value);
+            }
             value
         };
+        let mut chat_names = HashMap::new();
+        if channel == "feishu" {
+            for row in messages {
+                if let (Some(key), Some(name)) =
+                    (row["conversation"].as_str(), row["chatName"].as_str())
+                {
+                    chat_names.insert(key, name);
+                }
+            }
+        }
         let name_for = |key: &str, peer: Option<&Value>| {
             if let Some(name) = peer.map(sender_name).filter(|s| !s.is_empty()) {
                 return name;
             }
-            Self::inbox_name(&inner, &groups, id, key)
+            let name = Self::inbox_name(&inner, &groups, id, key);
+            if name == key {
+                if let Some(label) = chat_names.get(key) {
+                    return (*label).to_owned();
+                }
+            }
+            name
         };
-        let direct_in = |row: &Value| {
-            channel == "dingtalk" && row["kind"] == "direct" && row["direction"] == "in"
-        };
+        let direct_in = |row: &Value| row["kind"] == "direct" && row["direction"] == "in";
         let paused: HashSet<&str> = box_
             .map(|box_| box_.paused.iter().map(String::as_str).collect())
             .unwrap_or_default();
         if !conversation.is_empty() {
             // Select the requested page before cloning or decorating message bodies.
+            let messages = if let Some(anchor) = before_id {
+                let end = messages
+                    .iter()
+                    .rposition(|row| row["conversation"] == conversation && row["id"] == anchor)
+                    .ok_or_else(|| MessageError::bad("消息位置已变化，请重新打开会话"))?;
+                &messages[..end]
+            } else {
+                messages
+            };
             let mut rows: Vec<Value> = messages
                 .iter()
                 .rev()
@@ -1739,11 +1864,24 @@ impl MessagingService {
                 .take(50)
                 .map(decorate)
                 .collect();
+            // A provider may return fewer than 50 messages while another
+            // page is available. Don't jump across that gap into older cache.
+            let boundary = rows.iter().position(|m| {
+                m["id"].as_str().is_some_and(|key| {
+                    inner
+                        .older_pages
+                        .get(&(id.into(), conversation.into(), key.into()))
+                        .is_some_and(|next| !next.is_empty() && next != "-")
+                })
+            });
+            if let Some(index) = boundary {
+                rows.truncate(index + 1);
+            }
             rows.reverse();
             let mut result = json!({
                 "name": name_for(conversation, messages.iter().rev().find(|row| row["conversation"] == conversation && direct_in(row))),
                 "messages": rows,
-                "before": if rows.len() == 50 { rows.first().and_then(|row| row["time"].as_i64()) } else { None },
+                "before": if rows.len() == 50 || boundary.is_some() { rows.first().and_then(|row| row["time"].as_i64()) } else { None },
                 "paused": paused.contains(conversation),
             });
             if channel == "dingtalk" {
@@ -1998,6 +2136,7 @@ impl MessagingService {
                 recovered: false,
             }
         };
+        let mut external_denied = false;
         let delivery = if channel == "feishu" {
             feishu_send(
                 &root,
@@ -2008,20 +2147,37 @@ impl MessagingService {
                 FeishuSender::User,
             )
             .await
-            .map(|_| ())
+            .map(|(_, remote)| remote)
+            .map_err(|failure| {
+                external_denied = failure.external_draft.is_some();
+                failure.error
+            })
         } else {
-            dingtalk_send(&root, &profile, &message, request_id, text, false).await
+            dingtalk_send(&root, &profile, &message, request_id, text, false)
+                .await
         };
         let mut inner = self.lock();
-        let state = match delivery {
-            Ok(()) => "sent",
+        let state = match &delivery {
+            Ok(_) => "sent",
+            Err(error) if channel == "feishu" && error.code != Some("DELIVERY_UNKNOWN") => "failed",
             Err(_) => "unknown",
         };
         let box_ = inner.inbox.entry(id.to_string()).or_default();
         box_.sends.insert(request_id.to_string(), state.into());
-        if let Some(row) = box_.messages.last_mut() {
-            if row["id"].as_str() == Some(request_id) {
-                row["state"] = json!(state);
+        // A live message can arrive while the CLI is waiting for a receipt.
+        if let Some(row) = box_.messages.iter_mut().find(|row| {
+            row["id"] == request_id
+                && row["conversation"] == conversation
+                && row["direction"] == "out"
+        }) {
+            row["state"] = json!(state);
+            if channel == "feishu" && delivery.as_ref().is_err_and(|e| e.message == FEISHU_DENIED) {
+                row["feishuExternalDenied"] = json!(external_denied);
+            }
+            match &delivery {
+                Ok(Some(remote)) => row["remoteMessageId"] = json!(remote),
+                Err(error) if channel == "feishu" => row["error"] = json!(error.message),
+                _ => {}
             }
         }
         let owners = self.persist_run_and_notify(&mut inner, id);
@@ -2030,9 +2186,11 @@ impl MessagingService {
             .inbox
             .get(id)
             .and_then(|box_| {
-                box_.messages
-                    .iter()
-                    .find(|row| row["id"].as_str() == Some(request_id))
+                box_.messages.iter().find(|row| {
+                    row["id"] == request_id
+                        && row["conversation"] == conversation
+                        && row["direction"] == "out"
+                })
             })
             .cloned();
         drop(inner);
@@ -2189,9 +2347,12 @@ impl MessagingService {
     }
 }
 
-/// Node-style bounded warm for group display names: up to four concurrent CLI
-/// readers share the queue; successes renew the cache, failures keep the
-/// previous entry so saved display names stay usable.
+fn unclassified_denial(row: &Value) -> bool {
+    row["direction"] == "out" && row["kind"] != "direct" && row["state"] == "failed"
+        && row["error"] == FEISHU_DENIED && row["feishuExternalDenied"].is_null()
+}
+
+/// Up to four concurrent readers share the queue. Failed lookups keep saved names.
 pub(crate) async fn warm_group_names(
     service: Arc<MessagingService>,
     binding_id: String,
@@ -2242,10 +2403,10 @@ pub(crate) async fn warm_group_names(
                     service.lock().metadata_reads.remove(&pending);
                     continue;
                 }
-                let read = if channel == "feishu" {
-                    feishu_group_name(&root, &profile, &group).await
+                let (read, external) = if channel == "feishu" {
+                    feishu_group_metadata(&root, &profile, &group).await.unwrap_or_default()
                 } else {
-                    dingtalk_group_name(&root, &profile, &group).await
+                    (dingtalk_group_name(&root, &profile, &group).await.ok(), false)
                 };
                 let mut inner = service.lock();
                 inner.metadata_reads.remove(&pending);
@@ -2258,8 +2419,18 @@ pub(crate) async fn warm_group_names(
                 {
                     continue;
                 }
+                // Enrich receipts from older clients during the existing name lookup.
+                // Reading history must never re-pause a conversation the owner resumed.
+                if external {
+                    if let Some(store) = inner.inbox.get_mut(&binding_id) {
+                        for row in &mut store.messages {
+                            if row["conversation"] == group && unclassified_denial(row) {
+                                row["feishuExternalDenied"] = json!(true);
+                            }
+                        }
+                    }
+                }
                 let name = read
-                    .ok()
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| {
                         inner

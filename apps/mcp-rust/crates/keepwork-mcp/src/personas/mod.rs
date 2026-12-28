@@ -33,6 +33,8 @@ pub(crate) mod wechat_weather;
 pub(crate) use circles::{CircleReply, Circles};
 pub(crate) use http::auto_reply;
 pub use http::handle;
+#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+pub use wechat::visual::run_visual_replies;
 pub use store::PersonaStore;
 pub use util::next_persona_run;
 

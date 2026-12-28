@@ -165,7 +165,7 @@ fn receipt_confirmed(value: &Value) -> bool {
 }
 
 /// The send task and remote message have different namespaces. Traverse only reviewed envelopes.
-fn receipt_ids(
+pub(super) fn receipt_ids(
     value: &Value,
     conversation: &str,
     require_conversation: bool,
@@ -237,7 +237,7 @@ pub(crate) fn coalesce_image_echoes(messages: &mut Vec<Value>) {
     });
 }
 
-async fn task_message_id(
+pub(super) async fn task_message_id(
     root: &str,
     profile: &str,
     task: &str,

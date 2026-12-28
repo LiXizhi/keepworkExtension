@@ -1,8 +1,34 @@
 # Long-lived AIChat Agents
 
+### Visible WeChat messages on Windows and Mac
+
+Click a preview and choose **读取可见消息** to switch chats and inspect up to 20 complete text bubbles from the current window. Switching may mark a chat read. Text recognition can be inaccurate. No image, file, voice or full history import is provided. The model can use this text when you explicitly request a draft.
+
+For an open private chat, **开启自动回复 → 确认开启** grants the current persona access to this chat for the current connection. Keep WeChat in the foreground, at the bottom of the conversation with an empty editor. The first screen only establishes a baseline. A stable new incoming message and up to five previous visible messages are passed to the persona model. The reply uses the existing WeChat generation policy without private workspace retrieval. A verified unchanged transcript and an idle foreground window are required before the helper pastes, checks the text and clicks Send once. This may replace the clipboard. No backlog is sent when observation resumes. Use **停止自动回复** in the list to revoke access. A new connection requires a new grant.
+
+The Mac adapter requires macOS 14 or later, a signed WeChat application, Screen Recording permission and Accessibility permission. It uses ScreenCaptureKit for a single window and Vision for local recognition. Use the standard light chat layout with the session sidebar expanded. Unrecognized layouts stop the action. Check the connection and sending workflow with File Transfer Assistant on the target Mac before enabling replies.
+
 ### Connecting WeChat on Windows
 
+In the Windows Rust desktop app, click **微信** to connect to the single open WeChat main window. If no window is visible, open WeChat, sign in and click **重新检查**. If several windows match, choose one in the panel. Click **填入微信** to place a draft for manual sending. **渠道设置 → 高级授权** opens the optional picker for other permissions.
+
+For supported Qt previews, **直接发送** authorizes only the displayed text and selected chat. Leave the mouse and keyboard idle. The helper selects the verified chat, pastes into an empty editor or checks an existing draft, and uses the clipboard to compare the text before clicking the green button once. This replaces clipboard contents. A different draft blocks the action. A cleared input indicates local submission only. If the result is uncertain, check WeChat before taking any further action.
+
+The desktop requires a fresh trusted button click for each `submit-target-text` request. Both `wechatSubmitTextVersion: 1` on the desktop and `windowsSubmitTextVersion: 1` in the preview are required. The helper verifies the signature over the owner, persona, draft session, timestamp, snapshot, name and body, rejects reused clicks and returns `submitted`, `blocked` or `unknown`. This never enables background messaging or automatic replies.
+
+Direct discovery requires both a capable desktop and a matching local helper. The main document bridge signs a fresh challenge after a trusted click. The helper verifies the short-lived receipt against its launcher's public key, the request origin and owner, persona and optional opaque window choice before discovery. The previous explicit `connect-windows` picker remains available independently.
+
 For an account that WeChat declines to sign in on the web, open the chat list in the signed-in Windows WeChat client. In the persona's WeChat panel, choose **连接 Windows 版微信**, select its main window and confirm in the local picker. **检查 Windows 微信** reads the visible conversation list on demand. Keep the list at the top for pinned previews or the first five visible conversations. The panel reports when the client cannot expose a preview through Windows accessibility.
+
+If Windows exposes only the Qt window, connecting or refreshing can show **仅可预览会话**. The helper uses local Windows Chinese OCR on the selected window's list, up to five complete rows. Leave the list expanded and scrolled to the top. Names and summaries may be inaccurate. This mode clears chat read and direct send grants and stops automatic replies. Once WeChat exposes accessible chat controls, reconnect and authorize the desired features again.
+
+On a supported Rust helper, choose **填入微信** for a manual or reviewed persona draft. Open the intended chat yourself, click the right half of its input area, then click **填入当前输入框** on the floating prompt. This replaces the clipboard with the draft and requests a single paste. Check both the conversation and the text in WeChat before sending manually. The prompt closes on cancellation, loss of foreground or timeout. Existing selections can be replaced by a paste.
+
+The optional `windowsDraftFillVersion: 1` capability uses a per-connection `draftSession`. The owner posts `{action:"fill-windows-draft",windowsDraftFillVersion:1,draftSession,text}` on the existing persona WeChat route. No OCR target, background request, chat read or send permission is used. Neither `paste-requested` nor `canceled` means delivered. Check the input before retrying an uncertain outcome.
+
+To select the chat automatically, reconnect and check **允许自动切换会话并填入草稿** in the native picker. This grant is separate from direct sending. In AIChat select a unique visible chat, write or review the draft and click **填入微信**. Leave the keyboard and mouse idle while the window switches. The chat may be marked read. Check the recipient and text and click **发送** yourself. If the client layout is unsupported or the editor cannot be confirmed empty, inspect WeChat and choose **手动定位输入框** for manual placement.
+
+New clients request `windowsTargetDraftVersion: 1` at connection only if advertised. The owner needs `windowsTargetDraftGranted: true` for `fill-target-draft`, which also requires both version fields, the draft session, current snapshot timestamp, exact recipient and body. With Qt previews, the native helper checks the visible name and avatar again, then verifies the highlighted row, title and editor before a single paste. It discards the bitmap locally. A `filled` response means an accessible control returned the requested text. No draft result confirms delivery.
 
 While the page shows the elapsed connection time, use **Alt+Tab** or the taskbar to find **Keepwork · 连接本机微信窗口**. Connecting or manually checking restores the selected window if minimized. You can retry after cancellation or timeout. If the page loses the reply, choose **重新检查** to retrieve the current binding.
 

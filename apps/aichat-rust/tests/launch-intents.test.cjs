@@ -363,18 +363,62 @@ test('a host-controlled local source switch retains the optional contract on the
   assert.equal(fixture.window.aichatDesktop.capabilities.launchIntents, true);
 });
 
+test('WeChat visible history cannot silently enable automatic replies',async()=>{
+  for(const platform of ['win32','darwin']){
+    const ui=renderer('rust',platform,false,false,{crypto,entryUrl});
+    const button=ui.document.createElement('button');
+    button.dataset.wechatVisual='read-visual-chat';
+    button.closest=selector=>selector.includes('data-wechat-visual')?button:null;
+    ui.document.body.appendChild(button);
+    const grant=operation=>ui.window.aichatDesktop.wechatVisualClick('owner','persona','session',{operation,recipient:'A',snapshotTime:100});
+    ui.fire(button,'click',{isTrusted:false});
+    await assert.rejects(grant('read-visual-chat'));
+    ui.fire(button,'click',{isTrusted:true});
+    await assert.rejects(grant('watch-visual-chat'));
+    ui.fire(button,'click',{isTrusted:true});
+    await grant('read-visual-chat');
+    await assert.rejects(grant('read-visual-chat'));
+    button.dataset.wechatVisual='watch-visual-chat';
+    ui.fire(button,'click',{isTrusted:true});
+    await grant('watch-visual-chat');
+  }
+});
+
+test('Windows WeChat quick connect requires a fresh trusted channel click', async () => {
+  const ui = renderer('rust','win32',false,false,{crypto,entryUrl});
+  const button = ui.document.createElement('button');
+  button.closest = selector => selector.includes('data-wechat-connect') ? button : null;
+  ui.document.body.appendChild(button);
+  const connect = () => ui.window.aichatDesktop.wechatConnectClick('owner','persona','','challenge');
+  ui.fire(button,'click',{isTrusted:false});
+  await assert.rejects(connect(), /重新点击微信/);
+  ui.fire(button,'click',{isTrusted:true});
+  await connect();
+  assert.equal(ui.calls.at(-1).command,'desktop_wechat_connect_click');
+  await assert.rejects(connect(), /重新点击微信/);
+  const send = () => ui.window.aichatDesktop.wechatSubmitClick('owner','persona','session',{recipient:'A',text:'ok',snapshotTime:10});
+  await assert.rejects(send(), /请点击直接发送/);
+  button.closest = selector => selector.includes('data-wechat-submit') ? button : null;
+  ui.fire(button,'click',{isTrusted:false});
+  await assert.rejects(send(), /请点击直接发送/);
+  ui.fire(button,'click',{isTrusted:true});
+  await send();
+  await assert.rejects(send(), /请点击直接发送/);
+  await assert.rejects(connect(), /重新点击微信/);
+});
+
 test('launch commands are allow-listed and reject the connection shell before reading or acknowledging', () => {
   const source = fs.readFileSync(path.join(app, 'src-tauri/src/app/launch.rs'), 'utf8');
   const permissions = fs.readFileSync(path.join(app, 'src-tauri/permissions/desktop-commands.toml'), 'utf8');
   const startup = fs.readFileSync(path.join(app, 'src-tauri/src/app/startup.rs'), 'utf8');
-  for (const command of ['desktop_get_launch_intent', 'desktop_acknowledge_launch_intent']) {
+  for (const command of ['desktop_get_launch_intent', 'desktop_acknowledge_launch_intent', 'desktop_wechat_connect_click']) {
     assert.ok(permissions.includes(`"${command}"`));
     assert.ok(startup.includes(`super::launch::${command}`));
   }
   assert.match(source, /verify_main_sender\(window, core\)\?/);
   assert.match(source, /page_connection\.lock\(\)\.unwrap\(\)\.is_shell\(&url\)/);
   assert.match(source, /security::trusted_page/);
-  assert.equal((source.match(/intents\.authenticate\(&token\)\?/g) || []).length, 2);
+  assert.equal((source.match(/intents\.authenticate\(&token\)\?/g) || []).length, 3);
   assert.match(startup, /launch_intents\.lock\(\)\.unwrap\(\)\.invalidate_document\(\)/);
 });
 

@@ -17,6 +17,7 @@ pub(super) fn address(id: &btleplug::platform::PeripheralId) -> u64 {
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::sync::Arc;
     use tokio::sync::watch;
     use windows::core::IInspectable;
     use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
@@ -26,12 +27,19 @@ mod platform {
         device.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected)
     }
 
+    struct WatchedDevice(BluetoothLEDevice);
+
+    impl Drop for WatchedDevice {
+        fn drop(&mut self) {
+            let _ = self.0.Close();
+        }
+    }
+
     pub(in crate::remote_voice::ble) struct ConnectionWatch {
         // The device keeps the handler alive; only the token is needed to detach it.
-        device: BluetoothLEDevice,
+        device: Option<Arc<WatchedDevice>>,
         token: i64,
         connected: watch::Receiver<bool>,
-        closed: bool,
     }
 
     impl ConnectionWatch {
@@ -50,22 +58,24 @@ mod platform {
                 .ok()?;
             let (sender, connected) = watch::channel(is_connected(&device));
             let handler_sender = sender.clone();
-            let handler =
-                TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(move |device, _| {
-                    if let Some(device) = device.as_ref() {
-                        handler_sender.send_replace(is_connected(device));
-                    }
-                    Ok(())
-                });
-            let token = device.ConnectionStatusChanged(&handler).ok()?;
+            let device = Arc::new(WatchedDevice(device));
+            // Never close the device while a status callback is querying it.
+            // A weak reference avoids a device -> handler -> device cycle.
+            let owner = Arc::downgrade(&device);
+            let handler = TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(move |_, _| {
+                if let Some(device) = owner.upgrade() {
+                    handler_sender.send_replace(is_connected(&device.0));
+                }
+                Ok(())
+            });
+            let token = device.0.ConnectionStatusChanged(&handler).ok()?;
             // Re-read after subscribing so a link-up between initial read and
             // handler registration is never lost.
-            sender.send_replace(is_connected(&device));
+            sender.send_replace(is_connected(&device.0));
             Some(Self {
-                device,
+                device: Some(device),
                 token,
                 connected,
-                closed: false,
             })
         }
 
@@ -85,13 +95,9 @@ mod platform {
 
     impl ConnectionWatch {
         pub(in crate::remote_voice::ble) fn close(&mut self) {
-            if self.closed {
-                return;
+            if let Some(device) = self.device.take() {
+                let _ = device.0.RemoveConnectionStatusChanged(self.token);
             }
-            self.closed = true;
-            let _ = self.device.RemoveConnectionStatusChanged(self.token);
-            // Release this independent device reference as well as the GATT session.
-            let _ = self.device.Close();
         }
     }
 
