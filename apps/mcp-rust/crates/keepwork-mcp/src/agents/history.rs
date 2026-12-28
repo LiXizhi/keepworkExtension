@@ -1,6 +1,6 @@
 //! Node-compatible ACP / Antigravity history. The registry is shared by independently shipped
 //! hosts, so transcripts must remain readable after switching runtime engines.
-use super::discovery::{definition, Protocol};
+use super::discovery::{definition, retired_backend_label, Protocol};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 
 fn sidecar(file: &Path, backend: &str, thread: &str) -> Result<Option<PathBuf>, String> {
-    let Some(spec) = definition(backend) else {
-        return Ok(None);
-    };
-    if !matches!(
-        spec.protocol,
-        Protocol::Acp | Protocol::Antigravity | Protocol::Trae
-    ) {
+    // Retired ACP providers retain their transcripts under the original ID.
+    if retired_backend_label(backend).is_none()
+        && !matches!(
+            definition(backend).map(|spec| spec.protocol),
+            Some(Protocol::Acp | Protocol::Antigravity | Protocol::Trae)
+        )
+    {
         return Ok(None);
     }
     if thread.is_empty()
@@ -113,6 +113,9 @@ fn safe(value: &Value, depth: usize, budget: &mut usize) -> Value {
 /// Returns bytes durably written, or zero for backends without a sidecar.
 pub fn save(file: &Path, data: &Value, native: &Value) -> Result<usize, String> {
     let backend = data["backend"].as_str().unwrap_or("codex");
+    if retired_backend_label(backend).is_some() {
+        return Ok(0);
+    }
     let thread = data["threadId"]
         .as_str()
         .ok_or("Native history thread ID required")?;

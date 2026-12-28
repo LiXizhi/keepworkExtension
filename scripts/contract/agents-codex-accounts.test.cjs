@@ -175,6 +175,7 @@ test('named Codex accounts isolate login, discovery and persisted session execut
   const secondPage = await ok(nativeCatalog + '?cursor=' + encodeURIComponent(firstPage.nextCursor));
   assert.equal(secondPage.accountId, shared.id);
   assert.deepEqual(secondPage.sessions.map(row => row.threadId), ['native-fixture-two']);
+  assert.equal(secondPage.sessions[0].title, 'Second page fixture');
   assert.equal(secondPage.nextCursor, null);
   const attached = await ok(nativeThread);
   assert.equal(attached.accountId, shared.id);

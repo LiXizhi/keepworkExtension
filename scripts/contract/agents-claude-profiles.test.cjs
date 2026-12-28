@@ -60,7 +60,7 @@ async function fixture(t, engine) {
     KEEPWORK_CLAUDE_FIXTURE_PROFILE_MODE: '1', KEEPWORK_MCP_ROOT: root, KEEPWORK_MCP_REQUIRE_AUTH: '1', KEEPWORK_MCP_HOST_KIND: 'standalone',
     CLAUDE_CONFIG_DIR: path.join(home, '.claude'), ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: '', ANTHROPIC_BASE_URL: '',
     CLAUDE_CODE_OAUTH_TOKEN: '', ANTHROPIC_MODEL: '' };
-  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CURSOR', 'TRAE', 'QWEN', 'QWENWORK', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) env['KEEPWORK_' + backend + '_PATH'] = absent;
+  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CURSOR', 'TRAE', 'QWEN', 'QODERCN', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) env['KEEPWORK_' + backend + '_PATH'] = absent;
   const originalSettings = JSON.stringify({ permissions: { defaultMode: 'default' }, env: { FIXTURE_UNRELATED: 'preserved' } });
   fs.mkdirSync(env.CLAUDE_CONFIG_DIR); fs.writeFileSync(path.join(env.CLAUDE_CONFIG_DIR, 'settings.json'), originalSettings);
   let daemon, activeEngine = engine;

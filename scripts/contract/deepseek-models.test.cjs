@@ -51,7 +51,7 @@ before(async () => {
   root = fs.realpathSync(logDir); logFile = path.join(root, 'fixture.log');
   const absent = path.join(root, 'absent-cli');
   const env = { KEEPWORK_MCP_ROOT: root, KEEPWORK_AGENT_FIXTURE_LOG: logFile, KEEPWORK_DEEPSEEK_PATH: fixture };
-  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'QWENWORK', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE']) {
+  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'QODERCN', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE']) {
     env['KEEPWORK_' + backend + '_PATH'] = absent;
   }
   daemon = await h.startRust({ env });

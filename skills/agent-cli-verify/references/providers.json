@@ -212,8 +212,8 @@
       ]
     },
     {
-      "id": "qwenwork",
-      "name": "千问办公",
+      "id": "qodercn",
+      "name": "Qoder CN",
       "protocol": "acp",
       "commands": [
         "qoderclicn"
@@ -221,33 +221,28 @@
       "args": [
         "--acp"
       ],
-      "login": "",
-      "accountUrl": "https://qwenwork.cn/app",
-      "source": "https://qwenwork.cn/download",
+      "login": "qoderclicn login",
+      "npm": "@qodercn-ai/qoderclicn",
+      "source": "https://docs.qoder.cn/cli/installation",
       "reviewedAt": "2026-12-28",
       "windows": {
-        "kind": "desktop",
-        "url": "https://qwenwork.cn/download",
-        "downloads": {
-          "x64": "https://assets.qwenwork.cn/release/latest/qwenworkcn-setup-x64.exe",
-          "arm64": "https://assets.qwenwork.cn/release/latest/qwenworkcn-setup-arm64.exe"
-        },
-        "evidence": "official download"
+        "kind": "powershell-script",
+        "url": "https://static.qoder.com.cn/qoder-cli-cn/install.ps1",
+        "evidence": "documented"
       },
       "macos": {
-        "kind": "desktop",
-        "url": "https://qwenwork.cn/download",
-        "downloads": {
-          "x64": "https://assets.qwenwork.cn/release/latest/qwenworkcn-darwin-x64.dmg",
-          "arm64": "https://assets.qwenwork.cn/release/latest/qwenworkcn-darwin-arm64.dmg"
-        },
-        "evidence": "official download"
+        "kind": "shell-script",
+        "url": "https://static.qoder.com.cn/qoder-cli-cn/install.sh",
+        "shell": "bash",
+        "evidence": "documented"
       },
       "notes": [
-        "Windows 10+ 和 macOS 14+ 可在 AIChat 连接窗口点击「自动安装」。从官网下载本机架构对应的已签名桌面安装包并安装到当前用户，随后重新检测随附的 CLI。手动安装或更新仍可使用官方下载页。",
-        "Keepwork MCP 可检测桌面版随附的 Qoder CLI CN。千问办公账号连接暂未开放，积分请在千问办公设置的「订阅和用量」查看。",
-        "如需指定安装检测路径，可在 MCP 进程环境中设置 KEEPWORK_QWENWORK_PATH 指向 qoderclicn 可执行文件。"
-      ]
+        "中国站官方脚本安装原生 Qoder CLI CN，无需 Node.js 或 npm。macOS 提供 arm64 和 x64。Windows 由官方脚本按系统选择适用的 x64 或 ARM64 原生包。",
+        "macOS 常见入口为 ~/.local/bin/qoderclicn。Windows 用户目录为 %USERPROFILE%\\.qoder-cn\\bin\\qoderclicn\\qoderclicn.exe。可用 KEEPWORK_QODERCN_PATH 指定独立 qoderclicn。",
+        "在中国站完成 Qoder CN 账号授权，再检测 ACP 连接和模型。用量和额度可在交互终端用 /usage 查看，退出用 /logout。",
+        "国际站 Qoder 和原千问办公的聊天记录可在原会话查看。使用 Qoder CN 请新建会话。"
+      ],
+      "update": "qoderclicn update"
     },
     {
       "id": "gemini",

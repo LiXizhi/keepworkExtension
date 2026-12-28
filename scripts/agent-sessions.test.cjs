@@ -545,14 +545,18 @@ test('native Codex catalog and history do not resume; send resumes the original 
     const {root,manager,owner,fake} = setup(t);
     const original = fake.call.bind(fake);
     let active = false;
+    const preview = '<aichat_context revision="test">\n' + 'context '.repeat(100) + '\n</aichat_context>\n<aichat_user_message>\noriginal CLI prompt';
     fake.call = async (method, params) => {
-        if (method === 'thread/list') { fake.calls.push({method,params}); return {data:[{id:'native-one',cwd:root,name:'Terminal task',updatedAt:123}],nextCursor:'page-two'}; }
-        if (method === 'thread/read') { fake.calls.push({method,params}); return {thread:{id:params.threadId,cwd:root,status:{type:active?'active':'idle'},turns:[{items:[{id:'u1',type:'userMessage',content:[{type:'text',text:'original CLI prompt'}]}]}]}}; }
+        if (method === 'thread/list') { fake.calls.push({method,params}); return {data:[{id:'native-one',cwd:root,preview,updatedAt:123}],nextCursor:'page-two'}; }
+        if (method === 'thread/read') { fake.calls.push({method,params}); return {thread:{id:params.threadId,cwd:root,preview:preview.slice(0,160),status:{type:active?'active':'idle'},turns:[{items:[{id:'u1',type:'userMessage',content:[{type:'text',text:preview}]}]}]}}; }
         return original(method,params);
     };
     const catalog = await manager.nativeCatalog(owner);
+    assert.equal(catalog.sessions[0].title, 'original CLI prompt');
+    assert.equal(fake.calls.filter(c=>c.method==='thread/read').length,0);
     assert.equal(catalog.sessions[0].updatedAt,123000); assert.equal(catalog.nextCursor,'page-two');
     const [a,b] = await Promise.all([manager.nativeSession(owner,'native-one'),manager.nativeSession(owner,'native-one')]);
+    assert.equal(a.title, 'original CLI prompt');
     assert.equal(a.id,b.id); assert.equal(a.items[0].content[0].text,'original CLI prompt');
     assert.equal(fake.calls.filter(c=>c.method==='thread/resume').length,0);
     await assert.rejects(manager.nativeSession('other-owner','native-one'),/unavailable/);

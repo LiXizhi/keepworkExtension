@@ -275,7 +275,7 @@ mod tests {
             "codebuddy",
             "deepseek",
             "qwen",
-            "qwenwork",
+            "qodercn",
             "kimi",
             "cursor",
             "copilot",

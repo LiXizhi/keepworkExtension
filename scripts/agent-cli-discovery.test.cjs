@@ -55,41 +55,40 @@ test('npm CLIs in the managed user prefix use the portable Node runtime when sys
     fs.unlinkSync(node);
     assert.equal(resolveAgentCli('qwen', macArgs, undefined, win.options).executable, process.execPath);
 });
-test('千问办公 selects the newest complete Windows bundle independently of Qwen Code and PATH', t => {
-    const { home, options, put } = fixture(t, 'win32');
+for (const platform of ['win32', 'darwin']) test('Qoder CN: ' + platform + ' finds only the standalone China CLI', t => {
+    const { home, options, put } = fixture(t, platform);
     options.env.LOCALAPPDATA = path.join(home, 'Local');
-    delete options.applicationDirs;
-    const spec = AGENT_CLI.qwenwork;
+    const spec = AGENT_CLI.qodercn;
+    assert.equal(AGENT_CLI.qwenwork, undefined);
+    assert.equal(AGENT_CLI.qoder, undefined);
     assert.deepEqual(spec.commands, ['qoderclicn']);
     assert.deepEqual(spec.args, ['--acp']);
-    assert.equal(spec.login, '');
-    assert.equal(spec.installUrl, 'https://qwenwork.cn/download');
-    assert.equal(spec.npm, undefined);
-    const bundle = version => 'Local/Programs/QwenWorkCN/' + version + '/resources/bin/';
-    const legacy = put('path/qwen.exe');
-    options.pathDirs = [path.dirname(legacy)];
-    put(bundle('2.11.0-26120703') + 'qwenwork.exe');
-    put(bundle('2.11.0-26120703') + 'qoderclicn-legacy.exe');
-    put(bundle('not-a-version') + 'qoderclicn.exe');
-    const resolve = () => resolveAgentCli('qwenwork', spec.args, undefined, options);
+    assert.equal(spec.login, 'qoderclicn login');
+    const suffix = platform === 'win32' ? '.exe' : '';
+    const international = put('path/qodercli' + suffix);
+    const dispatcher = put('path/qodercn' + suffix);
+    const embedded = put(platform === 'win32'
+        ? 'Local/Programs/QwenWorkCN/dist/bin/qoderclicn.exe'
+        : 'Applications/QwenWorkCN.app/Contents/Resources/bin/qoderclicn');
+    options.pathDirs = [path.dirname(international), path.dirname(embedded)];
+    const resolve = () => resolveAgentCli('qodercn', spec.args, undefined, options);
+    options.env.KEEPWORK_QODER_PATH = international;
     assert.throws(resolve, /CLI not found/);
-    const fallback = put('path/qoderclicn.exe');
-    assert.equal(resolve().path, fallback);
-    const previous = put(bundle('2.9.7-26113001') + 'qoderclicn.exe');
-    const latest = put(bundle('2.10.0-26120702') + 'qoderclicn.exe');
-    assert.deepEqual(resolve(), { executable: latest, args: ['--acp'], path: latest, source: 'desktop' });
-    assert.equal(resolveAgentCli('qwen', ['--acp'], undefined, options).path, legacy);
-    fs.unlinkSync(latest);
-    assert.equal(resolve().path, previous);
-    options.env.KEEPWORK_QWENWORK_PATH = fallback;
-    assert.equal(resolve().path, fallback);
-});
-test('千问办公 discovers its macOS application bundle before PATH', t => {
-    const { options, put } = fixture(t, 'darwin');
-    const bundled = put('Applications/千问办公.app/Contents/Resources/bin/qoderclicn');
-    options.pathDirs = [path.dirname(put('path/qoderclicn'))];
-    const launch = resolveAgentCli('qwenwork', [], undefined, options);
-    assert.deepEqual(launch, { executable: bundled, args: [], path: bundled, source: 'desktop' });
+    for (const invalid of [international, dispatcher, embedded]) {
+        assert.throws(() => resolveAgentCli('qodercn', spec.args, invalid, options), /Configured qodercn CLI not found/);
+    }
+    if (platform === 'darwin') {
+        fs.symlinkSync(international, path.join(home, 'path/qoderclicn'));
+        assert.throws(resolve, /CLI not found/);
+        fs.unlinkSync(path.join(home, 'path/qoderclicn'));
+    }
+    const native = put(platform === 'win32' ? '.qoder-cn/bin/qoderclicn/qoderclicn.exe' : '.local/bin/qoderclicn');
+    assert.deepEqual(resolve(), { executable: native, path: native, args: ['--acp'], source: 'common' });
+    const preferred = put('path/qoderclicn' + suffix);
+    assert.equal(resolve().path, preferred);
+    options.env.KEEPWORK_QODERCN_PATH = native;
+    assert.equal(resolve().source, 'configured');
+    assert.equal(resolve().path, native);
 });
 test('Cursor discovery rejects another provider named agent, including aliases in common directories', t => {
     const { home, options, put } = fixture(t, 'darwin');

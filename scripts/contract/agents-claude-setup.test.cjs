@@ -29,7 +29,7 @@ function env(auth = 'in') {
   const missing = path.join(directory, 'missing-cli');
   const value = { KEEPWORK_MCP_ROOT: root, KEEPWORK_CLAUDE_PATH: cli, KEEPWORK_AGENT_FIXTURE_LOG: log,
     KEEPWORK_CLAUDE_FIXTURE_AUTH: auth, KEEPWORK_MCP_REQUIRE_AUTH: '0', KEEPWORK_MCP_HOST_KIND: 'standalone' };
-  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CURSOR', 'TRAE', 'QWEN', 'QWENWORK', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) value['KEEPWORK_' + backend + '_PATH'] = missing;
+  for (const backend of ['CODEX', 'WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CURSOR', 'TRAE', 'QWEN', 'QODERCN', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) value['KEEPWORK_' + backend + '_PATH'] = missing;
   return value;
 }
 async function start() {

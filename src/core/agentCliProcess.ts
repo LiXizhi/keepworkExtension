@@ -43,12 +43,29 @@ export function resolveAgentCli(backend: AgentCliBackend, args: string[], overri
     const names = AGENT_CLI[backend].commands;
     const configured = override || (backend === 'gemini' ? env.KEEPWORK_ANTIGRAVITY_PATH : env[`KEEPWORK_${backend.toUpperCase()}_PATH`]);
     const pathDirs = (options.pathDirs || (env.PATH || env.Path || '').split(platform === 'win32' ? ';' : ':')).map(d => d.replace(/^"|"$/g, '')).filter(d => path.isAbsolute(d));
+    // Accept the native CN binary or its npm entry, including installer symlinks.
+    // A sibling desktop bundle or the international CLI has its own account.
+    const isStandaloneQoderCn = (target: string): boolean => {
+        const valid = (file: string) => {
+            const portable = file.replace(/\\/g, '/');
+            return /(?:^|\/)qoderclicn(?:-\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?)?(?:\.(?:exe|cmd|ps1|[cm]?js))?$/i.test(portable)
+                && !/(?:^|\/)(?:[^/]+\.app\/Contents|QwenWork[^/]*|QoderWork[^/]*|千问办公)(?:\/|$)/i.test(portable);
+        };
+        try { return valid(target) && valid(fs.realpathSync(target)); }
+        catch { return false; }
+    };
     const tryPath = (target: string, source: string): CliLaunch | undefined => {
+        if (backend === 'qodercn' && !isStandaloneQoderCn(target)) return;
         const script = nodeScript(target);
         if (file(target, platform, script)) return { executable: script ? agentNode(target, platform, env, home) : target, args: script ? [target, ...args] : args, path: target, source };
     };
     const tryLauncher = (target: string, source: string): CliLaunch => {
         const command = cliCommand(target, args, platform, env);
+        const program = command.executable === process.execPath ? command.args[0] : command.executable;
+        // cliCommand may resolve an npm shim to its JavaScript entry.
+        if (backend === 'qodercn' && (!isStandaloneQoderCn(target) || !program || !isStandaloneQoderCn(program))) {
+            throw new Error('Qoder CN requires a standalone qoderclicn executable.');
+        }
         if (command.executable !== process.execPath) return { ...command, path: command.executable, source };
         const entry = command.args[0];
         return { ...command, executable: agentNode(entry, platform, env, home), path: entry, source };
@@ -110,30 +127,6 @@ export function resolveAgentCli(backend: AgentCliBackend, args: string[], overri
         }
         throw new Error(`Configured ${backend} CLI not found: ${expanded}. Fix KEEPWORK_${backend === 'gemini' ? 'ANTIGRAVITY' : backend.toUpperCase()}_PATH.`);
     }
-    if (backend === 'qwenwork') {
-        // Prefer the agent packaged with the desktop app over a separate Qoder installation.
-        if (platform === 'win32') {
-            const roots = [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'),
-                ...(options.applicationDirs || [env.ProgramFiles, env['ProgramFiles(x86)']])];
-            for (const root of roots) {
-                if (!root || !path.isAbsolute(root)) continue;
-                const app = path.join(root, 'QwenWorkCN');
-                const versions = entries(app).filter(v => /^\d+\.\d+\.\d+-\d+$/.test(v))
-                    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-                for (const version of [...versions, '']) {
-                    const launch = tryPath(path.join(app, version, 'resources', 'bin', 'qoderclicn.exe'), 'desktop');
-                    if (launch) return launch;
-                }
-            }
-        } else if (platform === 'darwin') {
-            for (const root of options.applicationDirs || ['/Applications', path.join(home, 'Applications')]) {
-                for (const app of ['QwenWorkCN.app', '千问办公.app', 'QwenWork.app']) {
-                    const launch = tryPath(path.join(root, app, 'Contents', 'Resources', 'bin', 'qoderclicn'), 'desktop');
-                    if (launch) return launch;
-                }
-            }
-        }
-    }
     for (const dir of pathDirs) { const launch = tryDir(dir, 'PATH'); if (launch) return launch; }
     const common = platform === 'win32' ? [
         env.APPDATA && path.join(env.APPDATA, 'npm'), path.join(home, '.local', 'bin'), path.join(home, 'scoop', 'shims'),
@@ -145,6 +138,7 @@ export function resolveAgentCli(backend: AgentCliBackend, args: string[], overri
         env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'cursor-agent'),
     ] : [path.join(home, '.local', 'bin'), path.join(home, '.npm-global', 'bin'), path.join(home, '.npm', 'bin'),
         path.join(home, '.volta', 'bin'), ...['codebuddy', 'claude', 'cursor', 'opencode', 'kimi'].map(name => path.join(home, '.' + name, 'bin')), ...(options.systemDirs || ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'])];
+    if (backend === 'qodercn') common.push(path.join(home, '.qoder-cn', 'bin', 'qoderclicn'));
     if (env.npm_config_prefix) common.push(path.join(env.npm_config_prefix, platform === 'win32' ? '' : 'bin'));
     if (platform !== 'win32') {
         const versions = path.join(env.NVM_DIR || path.join(home, '.nvm'), 'versions', 'node');

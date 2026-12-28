@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -54,7 +55,7 @@ pub const BACKENDS: &[&str] = &[
     "cursor",
     "trae",
     "qwen",
-    "qwenwork",
+    "qodercn",
     "gemini",
     "kimi",
     "codebuddy",
@@ -135,14 +136,14 @@ static DEFINITIONS: &[BackendDefinition] = &[
         install_url: "https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/",
     },
     BackendDefinition {
-        id: "qwenwork",
-        name: "千问办公",
+        id: "qodercn",
+        name: "Qoder CN",
         protocol: Protocol::Acp,
         commands: &["qoderclicn"],
         args: &["--acp"],
-        npm: None,
-        login: "",
-        install_url: "https://qwenwork.cn/download",
+        npm: Some("@qodercn-ai/qoderclicn"),
+        login: "qoderclicn login",
+        install_url: "https://docs.qoder.cn/cli/installation",
     },
     BackendDefinition {
         id: "gemini",
@@ -201,11 +202,16 @@ static DEFINITIONS: &[BackendDefinition] = &[
     },
 ];
 
-pub(super) const QWEN_WORK_AUTH_UNAVAILABLE: &str =
-    "UNSUPPORTED_FEATURE: Qwen Work account authorization is unavailable.";
-
 pub fn definition(id: &str) -> Option<&'static BackendDefinition> {
     DEFINITIONS.iter().find(|definition| definition.id == id)
+}
+
+pub fn retired_backend_label(id: &str) -> Option<&'static str> {
+    match id {
+        "qwenwork" => Some("Qwen Work"),
+        "qoder" => Some("Qoder International"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -398,12 +404,39 @@ fn node_executable(script: &Path, directories: &[PathBuf]) -> Option<PathBuf> {
         .find(|path| usable_file(path, false))
 }
 
+fn verified_qoder_cn_path(path: &Path) -> bool {
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^qoderclicn(?:-\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?)?(?:\.(?:exe|cmd|ps1|[cm]?js))?$",
+        )
+        .unwrap()
+    });
+    let standalone = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| NAME.is_match(name))
+            && !path.components().any(|component| {
+                component.as_os_str().to_str().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    matches!(
+                        name.strip_suffix(".app").unwrap_or(&name),
+                        "qwenwork" | "qwenworkcn" | "qoderwork" | "qoderworkcn" | "千问办公"
+                    )
+                })
+            })
+    };
+    standalone(path) && std::fs::canonicalize(path).is_ok_and(|path| standalone(&path))
+}
+
 fn launch_path(
     path: &Path,
     source: &str,
     definition: &BackendDefinition,
     directories: &[PathBuf],
 ) -> Option<CliLaunch> {
+    if definition.id == "qodercn" && !verified_qoder_cn_path(path) {
+        return None;
+    }
     // Rust's Windows Command can implicitly invoke cmd.exe for batch files.
     // A configured path never authorizes evaluating shell launcher text.
     if path
@@ -488,6 +521,9 @@ fn windows_shim(
     definition: &BackendDefinition,
     directories: &[PathBuf],
 ) -> Option<CliLaunch> {
+    if definition.id == "qodercn" && !verified_qoder_cn_path(path) {
+        return None;
+    }
     let root = path.parent()?;
     let native = path.with_extension("exe");
     if let Some(launch) = launch_path(&native, source, definition, directories) {
@@ -556,64 +592,16 @@ fn directory_launch(
     None
 }
 
-// Qwen Work keeps several versions side by side. Only consider numeric
-// release directories, newest first, and skip incomplete updates.
-fn qwenwork_windows_bins(root: &Path) -> Vec<PathBuf> {
-    let mut releases = entries(root)
-        .into_iter()
-        .filter_map(|path| {
-            let name = path.file_name()?.to_str()?;
-            if !name
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
-            {
-                return None;
-            }
-            let (version, build) = name.split_once('-')?;
-            let mut parts = version.split('.');
-            let mut number = || parts.next()?.parse::<u32>().ok();
-            let key = (number()?, number()?, number()?, build.parse::<u64>().ok()?);
-            parts.next().is_none().then_some((key, path))
-        })
-        .collect::<Vec<_>>();
-    releases.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
-    releases
-        .into_iter()
-        .map(|(_, path)| path)
-        .chain(std::iter::once(root.to_owned()))
-        .map(|path| path.join("resources").join("bin").join("qoderclicn.exe"))
-        .collect()
-}
-
-fn qwenwork_bundles() -> Vec<PathBuf> {
-    let mut paths = vec![];
-    if cfg!(windows) {
-        let local = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs"));
-        let system = ["ProgramFiles", "ProgramFiles(x86)"]
-            .iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from);
-        for root in local
-            .into_iter()
-            .chain(system)
-            .filter(|path| path.is_absolute())
-        {
-            paths.extend(qwenwork_windows_bins(&root.join("QwenWorkCN")));
-        }
-    } else if cfg!(target_os = "macos") {
-        let user = crate::config::os_home_dir().map(|home| home.join("Applications"));
-        for root in std::iter::once(PathBuf::from("/Applications")).chain(user) {
-            for app in ["QwenWorkCN.app", "千问办公.app", "QwenWork.app"] {
-                paths.push(root.join(app).join("Contents/Resources/bin/qoderclicn"));
-            }
-        }
-    }
-    paths
-}
-
 pub fn discover(backend: &str) -> Result<CliLaunch, String> {
     let definition = definition(backend).ok_or_else(|| "Unsupported agent backend".to_string())?;
-    let directories = search_dirs();
+    let mut directories = search_dirs();
+    if backend == "qodercn" {
+        if let Some(home) = crate::config::os_home_dir().filter(|path| path.is_absolute()) {
+            // The standalone installer keeps its public entry here on Windows
+            // and can use it on Unix before the desktop process refreshes PATH.
+            directories.push(home.join(".qoder-cn/bin/qoderclicn"));
+        }
+    }
     let variable = format!(
         "KEEPWORK_{}_PATH",
         if backend == "gemini" {
@@ -670,13 +658,6 @@ pub fn discover(backend: &str) -> Result<CliLaunch, String> {
             }
         }
         return Err(format!("Configured {} CLI not found or unsupported launcher. Fix {variable}; select its native executable or JavaScript entry.", definition.name));
-    }
-    if backend == "qwenwork" {
-        for path in qwenwork_bundles() {
-            if let Some(launch) = launch_path(&path, "desktop", definition, &directories) {
-                return Ok(launch);
-            }
-        }
     }
     let inherited = std::env::var_os("PATH")
         .or_else(|| std::env::var_os("Path"))
@@ -801,25 +782,18 @@ mod tests {
         );
         assert!(definition("gemini").unwrap().protocol.supported());
         assert!(definition("other").is_none());
-        let work = definition("qwenwork").unwrap();
-        assert_eq!(work.commands, &["qoderclicn"]);
-        assert_eq!(work.args, &["--acp"]);
-        assert!(work.login.is_empty());
+        assert!(definition("qwenwork").is_none());
+        assert!(definition("qoder").is_none());
+        let qodercn = definition("qodercn").unwrap();
+        assert_eq!(qodercn.commands, &["qoderclicn"]);
+        assert_eq!(qodercn.args, &["--acp"]);
+        assert_eq!(qodercn.login, "qoderclicn login");
+        assert_eq!(qodercn.npm, Some("@qodercn-ai/qoderclicn"));
+        assert_eq!(
+            qodercn.install_url,
+            "https://docs.qoder.cn/cli/installation"
+        );
         assert_eq!(definition("qwen").unwrap().commands, &["qwen"]);
-    }
-
-    #[test]
-    fn qwenwork_numeric_release_order() {
-        let root = std::env::temp_dir().join(format!("kp-qwenwork-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        for version in ["2.9.5-89", "2.10.1-12", "2.10.1-9", "9.0.0-dev", "cache"] {
-            std::fs::create_dir(root.join(version)).unwrap();
-        }
-        let expected = ["2.10.1-12", "2.10.1-9", "2.9.5-89", ""]
-            .map(|dir| root.join(dir).join("resources/bin/qoderclicn.exe"));
-        let bins = qwenwork_windows_bins(&root);
-        std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(bins, expected);
     }
 
     #[test]
@@ -832,5 +806,54 @@ mod tests {
             confined_child(root, "dist/cli.cjs"),
             Some(root.join("dist/cli.cjs"))
         );
+    }
+
+    #[test]
+    fn qoder_cn_discovery_rejects_international_cli_and_the_office_bundle() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "keepwork-qodercn-discovery-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let shell_exe = if cfg!(windows) { ".exe" } else { "" };
+        let write_executable = |name: &str| {
+            let path = root.0.join(format!("{name}{shell_exe}"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "native test fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            path
+        };
+        let spec = definition("qodercn").unwrap();
+        let international = write_executable("bin/qodercli");
+        let dispatcher = write_executable("bin/qodercn");
+        let bundled = write_executable("QwenWorkCN.app/Contents/Resources/bin/qoderclicn");
+        let common = root.0.join("bin");
+        assert!(directory_launch(&common, "common", spec, &[]).is_none());
+        for path in [&international, &dispatcher, &bundled] {
+            assert!(launch_path(path, "configured", spec, &[]).is_none());
+        }
+        #[cfg(unix)]
+        for target in [&international, &bundled] {
+            let alias = common.join("qoderclicn");
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+            assert!(directory_launch(&common, "common", spec, &[]).is_none());
+            std::fs::remove_file(&alias).unwrap();
+        }
+        let native = write_executable("bin/qoderclicn");
+        let launch = directory_launch(&common, "common", spec, &[]).unwrap();
+        assert_eq!(launch.executable, native);
+        assert_eq!(launch.source, "common");
+        assert_eq!(launch.args, ["--acp"]);
+        let installed = write_executable("bin/qoderclicn-1.2.6");
+        assert!(verified_qoder_cn_path(&installed));
     }
 }

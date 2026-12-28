@@ -28,7 +28,7 @@ const BACKENDS: &[&str] = &[
     "cursor",
     "trae",
     "qwen",
-    "qwenwork",
+    "qodercn",
     "gemini",
     "kimi",
     "codebuddy",

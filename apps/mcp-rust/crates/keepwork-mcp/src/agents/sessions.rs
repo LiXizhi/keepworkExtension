@@ -13,11 +13,6 @@ impl AgentManager {
         for backend in BACKENDS {
             let spec = definition(backend).unwrap();
             let mut item = json!({"name":spec.name,"available":false,"actions":{}});
-            if *backend == "qwenwork" {
-                item["error"] = json!(QWEN_WORK_AUTH_UNAVAILABLE);
-                catalog.insert(backend.to_string(), item);
-                continue;
-            }
             match discover(backend) {
                 Err(error) => item["error"] = json!(error),
                 Ok(launch) => {
@@ -32,7 +27,9 @@ impl AgentManager {
                             "workbuddy" | "codebuddy" => {
                                 (vec!["/login"], Some(vec![]), Some("/logout"))
                             }
-                            "kimi" | "copilot" => (vec!["login"], Some(vec![]), Some("/logout")),
+                            "kimi" | "copilot" | "qodercn" => {
+                                (vec!["login"], Some(vec![]), Some("/logout"))
+                            }
                             "qwen" => (vec![], None, Some("/auth")),
                             "deepseek" => (vec!["web"], None, None),
                             "trae" => (vec!["--help"], None, None),
@@ -174,15 +171,6 @@ impl AgentManager {
                 result.insert(backend.into(), value);
                 continue;
             }
-            if backend == "qwenwork" {
-                value["available"] = json!(false);
-                value["protocolSupported"] = json!(false);
-                value["setup"] = json!("qwenwork-account");
-                value["error"] = json!(QWEN_WORK_AUTH_UNAVAILABLE);
-                value.as_object_mut().unwrap().remove("cli");
-                result.insert(backend.into(), value);
-                continue;
-            }
             if !spec.protocol.supported() {
                 // Finding a CLI and supporting its session protocol are separate
                 // observations. Preserve executable evidence and classify this
@@ -220,7 +208,7 @@ impl AgentManager {
             let status: Result<Value, String> = async {
                 // These ACP providers may snapshot login at process startup.
                 // A rejected preview can be retired without interrupting a session.
-                let auth_preview = matches!(backend, "cursor" | "copilot" | "qwenwork") && scoped.is_none();
+                let auth_preview = matches!(backend, "cursor" | "copilot" | "qodercn") && scoped.is_none();
                 // Acquire the preview under the catalog lock as well: a queued
                 // probe must not retain a process retired by an earlier probe.
                 let mut preview_catalog = if auth_preview {
@@ -341,7 +329,7 @@ impl AgentManager {
                             Err(error) => {
                                 if auth_preview
                                     && (error == "Native RPC rejected: Authentication required"
-                                        || (backend == "qwenwork"
+                                        || (backend == "qodercn"
                                             && error.starts_with("Native RPC rejected: Authentication required: ")))
                                 {
                                     // Do not replay this request or start browser
@@ -421,9 +409,6 @@ impl AgentManager {
         let backend = input["backend"].as_str().unwrap_or("codex");
         let spec = definition(backend).ok_or("Unsupported agent backend")?;
         let account = codex_accounts::account_id(backend, input.get("accountId"))?;
-        if backend == "qwenwork" {
-            return Err(QWEN_WORK_AUTH_UNAVAILABLE.into());
-        }
         if backend == "trae" {
             return Ok(
                 json!({"command":"trae-cli --help","message":"Configure your provider API key and model in Trae Agent’s native trae_config.yaml or environment, then reconnect. Trae Agent has no account login command."}),
@@ -479,9 +464,6 @@ impl AgentManager {
         let backend = backend.as_str();
         let spec = definition(backend).ok_or("Unsupported agent backend")?;
         let account = codex_accounts::account_id(backend, input.get("accountId"))?;
-        if backend == "qwenwork" {
-            return Err(QWEN_WORK_AUTH_UNAVAILABLE.into());
-        }
         let codex_home = account.map(|id| self.codex_home(owner, id)).transpose()?;
         let requested_model = optional_text(input, "model", 1024)?;
         if optional_text(input, "effort", 256)?.is_some() {
@@ -1144,8 +1126,10 @@ impl AgentManager {
                 );
             }
         }
-        if data["backend"] == "qwenwork" {
-            return Err(QWEN_WORK_AUTH_UNAVAILABLE.into());
+        if let Some(name) = data["backend"].as_str().and_then(retired_backend_label) {
+            return Err(format!(
+                "UNSUPPORTED_FEATURE: {name} sessions are read-only."
+            ));
         }
         match input.get("contextVersion") {
             Some(value) if *value != 1 => {

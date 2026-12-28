@@ -32,7 +32,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
-use discovery::{definition, discover, Protocol, BACKENDS, QWEN_WORK_AUTH_UNAVAILABLE};
+use discovery::{definition, discover, retired_backend_label, Protocol, BACKENDS};
 use harness::{Harness, HarnessEvent};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

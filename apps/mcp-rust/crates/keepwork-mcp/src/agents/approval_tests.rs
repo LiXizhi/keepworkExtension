@@ -449,10 +449,10 @@ async fn dedicated_approval_routes_require_semantics_and_support_image_limits() 
 
 #[tokio::test]
 async fn every_interactive_backend_app_selection_waits_for_the_owned_decision() {
-    // The Qwen Work authorization contract rejects new sessions before tool approval.
-    for backend in BACKENDS.iter().filter(|backend| {
-        approval::scope(backend) == "tool" && !matches!(**backend, "codex" | "qwenwork")
-    }) {
+    for backend in BACKENDS
+        .iter()
+        .filter(|backend| approval::scope(backend) == "tool" && **backend != "codex")
+    {
         let directory = std::env::temp_dir().join(format!("kp-app-tools-{backend}-{}", id()));
         std::fs::create_dir_all(&directory).unwrap();
         let root = canonical_root(&directory.to_string_lossy()).unwrap();

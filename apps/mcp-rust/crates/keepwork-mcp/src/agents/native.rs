@@ -12,15 +12,73 @@ fn codex_only(backend: &str) -> Result<(), String> {
     Ok(())
 }
 
+const AICHAT_CONTEXT_PREFIX: &str = "<aichat_context revision=\"";
+const AICHAT_USER_MARKER: &str = "\n</aichat_context>\n<aichat_user_message>\n";
+
+fn visible_user_text(text: &str) -> &str {
+    if !text.starts_with(AICHAT_CONTEXT_PREFIX) {
+        return text;
+    }
+    text.split_once(AICHAT_USER_MARKER)
+        .map(|(_, visible)| visible)
+        .unwrap_or_default()
+}
+
+pub(super) fn scrub_visible_item(item: &Value, budget: &mut usize) -> Value {
+    if item["type"] == "userMessage"
+        && item["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(AICHAT_CONTEXT_PREFIX))
+            })
+        })
+    {
+        // The context can exceed the display limit before the user's text begins.
+        let mut visible = item.clone();
+        if let Some(parts) = visible["content"].as_array_mut() {
+            for part in parts {
+                if let Some(text) = part["text"]
+                    .as_str()
+                    .filter(|text| text.starts_with(AICHAT_CONTEXT_PREFIX))
+                {
+                    part["text"] = json!(visible_user_text(text));
+                }
+            }
+        }
+        return scrub(&visible, 0, budget);
+    }
+    scrub(item, 0, budget)
+}
+
 fn title(thread: &Value) -> String {
-    thread["name"]
+    let preview = thread["name"]
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| thread["preview"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("Codex")
-        .chars()
-        .take(160)
-        .collect()
+        .unwrap_or("Codex");
+    let title = if preview.starts_with(AICHAT_CONTEXT_PREFIX) {
+        let visible = visible_user_text(preview).trim();
+        if visible.is_empty() {
+            // A clipped preview can still be recovered when opening its history.
+            thread["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+                .find(|item| item["type"] == "userMessage")
+                .and_then(|item| item["content"].as_array())
+                .and_then(|parts| parts.iter().find_map(|part| part["text"].as_str()))
+                .map(|text| visible_user_text(text).trim())
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Codex")
+        } else {
+            visible
+        }
+    } else {
+        preview
+    };
+    title.chars().take(160).collect()
 }
 
 fn timestamp(thread: &Value) -> i64 {
@@ -90,24 +148,8 @@ pub(super) fn thread_items(thread: &Value, thread_id: &str) -> Result<Vec<Value>
     Ok(items
         .into_iter()
         .map(|item| {
-            let mut item = scrub(item, 0, &mut budget);
+            let mut item = scrub_visible_item(item, &mut budget);
             super::item_stream::visible_reasoning(&mut item);
-            if item["type"] == "userMessage" {
-                if let Some(content) = item["content"].as_array_mut() {
-                    for part in content {
-                        if let Some(text) = part["text"]
-                            .as_str()
-                            .filter(|t| t.starts_with("<aichat_context "))
-                        {
-                            if let Some((_, visible)) =
-                                text.split_once("\n</aichat_context>\n<aichat_user_message>\n")
-                            {
-                                part["text"] = json!(visible);
-                            }
-                        }
-                    }
-                }
-            }
             item
         })
         .filter(|item| !item.is_null())
@@ -350,6 +392,12 @@ impl AgentManager {
         self.edit(session_id, |s| {
             // An explicit turn may claim the session while this read is pending.
             if !ACTIVE.contains(&s.data["status"].as_str().unwrap_or("")) {
+                if s.data["title"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(AICHAT_CONTEXT_PREFIX))
+                {
+                    s.data["title"] = json!(title(&thread));
+                }
                 s.data["items"] = json!(items);
                 s.data["externalBusy"] = json!(external_busy);
             }

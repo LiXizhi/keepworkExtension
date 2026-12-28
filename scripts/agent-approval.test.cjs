@@ -5,7 +5,7 @@ const decision={acceptWithExecpolicyAmendment:{execpolicy_amendment:['fixture','
 const request={method:'item/commandExecution/requestApproval',params:{availableDecisions:['accept',decision,'cancel']}};
 test('native decision forwarding never grants persistent permission to other protocols or missing proposals',()=>{
     assert.deepEqual(approvalDecision('codex',request,decision),decision);
-    for(const backend of ['claude','copilot','workbuddy','cursor','trae','qwen','qwenwork','gemini','kimi','codebuddy','opencode']){
+    for(const backend of ['claude','copilot','workbuddy','cursor','trae','qwen','qodercn','gemini','kimi','codebuddy','opencode']){
         assert.deepEqual(execpolicyDecisions(backend,request),[]);
         assert.throws(()=>approvalDecision(backend,request,decision));
     }

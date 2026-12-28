@@ -94,6 +94,60 @@ fn sidecar(fixture: &Fixture, index: usize) -> PathBuf {
         .join(format!("native-{index}.json"))
 }
 
+#[tokio::test]
+async fn retired_qoder_and_qwen_work_history_is_not_replayed_in_qoder_cn() {
+    for backend in ["qoder", "qwenwork"] {
+        check_retired_qoder_history(backend).await;
+    }
+}
+
+async fn check_retired_qoder_history(backend: &str) {
+    let fixture = fixture(1, 0);
+    let file = &fixture.manager.file;
+    let mut rows: Vec<Value> = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let legacy = &mut rows[0];
+    legacy["backend"] = json!(backend);
+    legacy["submissions"]["old"] = json!({"state":"accepted"});
+    legacy.as_object_mut().unwrap().remove("items");
+    let history = fixture
+        .directory
+        .join(format!("sessions.json.{backend}/native-0.json"));
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    let bytes = serde_json::to_vec(&json!({
+        "id":"native-0","cwd":fixture.directory,
+        "turns":[{"items":[{"id":"reply","type":"agentMessage","text":"original reply"}]}]
+    }))
+    .unwrap();
+    std::fs::write(&history, &bytes).unwrap();
+    std::fs::write(file, serde_json::to_vec(&rows).unwrap()).unwrap();
+
+    let manager = AgentManager::open(file.clone(), 0);
+    let owner = "a".repeat(64);
+    let view = manager.view("session-0", &owner).unwrap();
+    assert_eq!(view["backend"], backend);
+    assert_eq!(view["items"][0]["text"], "original reply");
+    let old = manager
+        .turn("session-0", &owner, &json!({"requestId":"old"}))
+        .await
+        .unwrap();
+    assert_eq!(old["submission"]["state"], "accepted");
+    let error = manager
+        .turn(
+            "session-0",
+            &owner,
+            &json!({"requestId":"new","text":"blocked"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("UNSUPPORTED_FEATURE"));
+    assert!(manager.harnesses.lock().await.is_empty());
+    manager
+        .persist(&mut manager.sessions.lock().unwrap())
+        .unwrap();
+    assert_eq!(std::fs::read(history).unwrap(), bytes);
+    assert!(!fixture.directory.join("sessions.json.qodercn").exists());
+}
+
 #[test]
 fn named_native_codex_wrappers_preserve_the_legacy_profile_record_format() {
     let fixture = fixture(1, 0);

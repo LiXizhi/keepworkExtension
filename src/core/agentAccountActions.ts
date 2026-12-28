@@ -1,9 +1,9 @@
-import { AGENT_BACKENDS, AGENT_CLI, AgentCliBackend, QWEN_WORK_AUTH_UNAVAILABLE } from './agentCliBackends';
+import { AGENT_BACKENDS, AGENT_CLI, AgentCliBackend } from './agentCliBackends';
 import { CliLaunch, resolveAgentCli } from './agentCliProcess';
 
 // Reviewed native flows, matching AIChat's accountInstructions. Slash inputs
 // require the native interactive CLI; they are never sent to a system shell.
-const flows: Record<Exclude<AgentCliBackend, 'qwenwork'>, { login: string[]; logout?: string[]; input?: string }> = {
+const flows: Record<AgentCliBackend, { login: string[]; logout?: string[]; input?: string }> = {
     deepseek: { login: ['web'] },
     codex: { login: ['login'], logout: ['logout'] },
     claude: { login: ['auth', 'login'], logout: ['auth', 'logout'] },
@@ -11,6 +11,7 @@ const flows: Record<Exclude<AgentCliBackend, 'qwenwork'>, { login: string[]; log
     trae: { login: ['--help'] },
     opencode: { login: ['auth', 'login'], logout: ['auth', 'logout'] },
     gemini: { login: [], logout: [], input: '/logout' },
+    qodercn: { login: ['login'], logout: [], input: '/logout' },
     qwen: { login: [], input: '/auth' },
     kimi: { login: ['login'], logout: [], input: '/logout' },
     copilot: { login: ['login'], logout: [], input: '/logout' },
@@ -26,7 +27,6 @@ export function accountShellCommand(launch: CliLaunch, platform = process.platfo
 export function agentAccountCatalog(resolve = resolveAgentCli, platform = process.platform) {
     return Object.fromEntries(AGENT_BACKENDS.map(backend => {
         const spec = AGENT_CLI[backend];
-        if (backend === 'qwenwork') return [backend, { name: spec.name, available: false, actions: {}, error: QWEN_WORK_AUTH_UNAVAILABLE }];
         const flow = flows[backend];
         try {
             const launch = resolve(backend, flow.login);
