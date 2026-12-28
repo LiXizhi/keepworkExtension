@@ -135,11 +135,13 @@ function Invoke-WindowChat($packet) {
     $handle=Resolve-Grant $grant
     if (!$handle) { throw 'gone' }
     $foreground=[WxWindow]::GetForegroundWindow()
-    $visible=[WxWindow]::IsWindowVisible($handle)
-    $minimized=[WxWindow]::IsIconic($handle)
     try {
-        if ($packet.rowKey) { Assert-WxTarget $packet $true }
         if ($packet.action -eq 'read-chat') { return Read-ChatWindow $packet }
+        if ($packet.action -eq 'directory') {
+            Restore-WxReadWindow $grant $handle $true
+            return Read-WxDirectory $grant $null
+        }
+        if ($packet.rowKey) { Assert-WxTarget $packet $true }
         try { return Send-WindowMessage $packet }
         catch {
             if ($null -ne $request.typingEvent -and [WxTyping]::Deferred) { throw }
@@ -211,7 +213,7 @@ function Open-SendRecipient($grant,[string]$recipient,$rowKey=$null) {
     if ($row.Current.IsOffscreen -or $row.Current.ProcessId -ne $grant.pid -or
         $row.Current.ControlType -ne [Windows.Automation.ControlType]::ListItem -or
         ![string]::Equals((Read-Row $row).name,$recipient,[StringComparison]::Ordinal)) { throw 'send-target' }
-    if ($rowKey -and ($row.GetRuntimeId() -join '.') -cne $rowKey) { throw 'send-target' }
+    if ($rowKey -and (Get-WxRowKey $row) -cne $rowKey) { throw 'send-target' }
     try { Click-SendElement $grant $row } catch { throw 'send-target' }
     $readyBy=[DateTime]::UtcNow.AddSeconds(3)
     do {

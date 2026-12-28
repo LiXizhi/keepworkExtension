@@ -24,6 +24,25 @@ impl Default for Directory {
 }
 
 impl Directory {
+    // Only the original full scan can supply neighbors for a recycled Qt
+    // row. A partial merge may have appended rows from another viewport.
+    fn read_context(&self, key: &str) -> Option<Vec<&str>> {
+        if !self.complete {
+            return None;
+        }
+        let index = self.rows.iter().position(|r| r.key == key)?;
+        Some(
+            (-2..=2)
+                .map(|offset| {
+                    index
+                        .checked_add_signed(offset)
+                        .and_then(|i| self.rows.get(i))
+                        .map_or("", |r| r.key.as_str())
+                })
+                .collect(),
+        )
+    }
+
     // A routine window check covers one viewport. Keep previously scanned rows.
     pub(super) fn refresh_visible(&mut self, visible: &[Row]) {
         if self.rows.is_empty() {
@@ -164,6 +183,13 @@ impl PersonaWechat {
                             ));
                         }
                         packet["action"] = json!("read-chat");
+                        let key = input["rowKey"].as_str().unwrap_or_default();
+                        if let Some(context) = binding.directory.read_context(key) {
+                            packet["rowContext"] = json!(context);
+                        }
+                        if binding.window.image_preview && input["imagePreviewVersion"] == 1 {
+                            packet["includeImagePreviews"] = json!(true);
+                        }
                     }
                     "directory-send" => {
                         if uuid::Uuid::parse_str(request_id).is_err() {
@@ -244,13 +270,19 @@ impl PersonaWechat {
             let rows: Vec<Row> = serde_json::from_value(value["rows"].clone())
                 .map_err(|_| PersonaError::bad("微信返回的列表不可读取"))?;
             let mut keys = HashSet::new();
-            if rows.is_empty()
-                || rows
-                    .iter()
-                    .any(|r| r.name.trim().is_empty() || r.key.is_empty() || !keys.insert(&r.key))
+            if rows.is_empty() {
+                let reason = value["notice"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("微信列表没有可验证的会话。");
+                return Err(PersonaError::bad(format!("{reason}已保留上次结果。")));
+            }
+            if rows
+                .iter()
+                .any(|r| r.name.trim().is_empty() || r.key.is_empty() || !keys.insert(&r.key))
             {
                 return Err(PersonaError::bad(
-                    "微信列表没有可验证的会话，已保留上次结果",
+                    "微信会话名称或标识缺失，或标识重复。已保留上次结果。",
                 ));
             }
             b.directory.complete = value["complete"] == true && value["restored"] == true;

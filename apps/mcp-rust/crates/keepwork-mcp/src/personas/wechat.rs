@@ -43,6 +43,8 @@ struct Window {
     send_mode: Option<String>,
     #[serde(rename = "chatReadVersion", skip_serializing_if = "Option::is_none")]
     chat_read_version: Option<u8>,
+    #[serde(rename = "imagePreview", default)]
+    image_preview: bool,
 }
 
 impl Window {
@@ -880,6 +882,7 @@ impl PersonaWechat {
         view["windowsDirectoryVersion"] = json!(1);
         view["windowsSendGrantVersion"] = json!(1);
         view["windowsChatReadVersion"] = json!(1);
+        view["windowsImagePreviewVersion"] = json!(1);
         view["windowsAutoReplySettingsVersion"] = json!(1);
         #[cfg(all(windows, not(target_vendor = "win7")))]
         {
@@ -914,6 +917,9 @@ impl PersonaWechat {
             if !snapshot.expired {
                 if binding.window.chat_read_version == Some(1) {
                     view["windowsChatReadGranted"] = json!(true);
+                    if binding.window.image_preview {
+                        view["windowsImagePreviewGranted"] = json!(true);
+                    }
                 }
                 view["windowsSendMode"] = json!(binding.window.send_mode);
                 if snapshot.status == "已连接" {
@@ -2300,13 +2306,17 @@ impl PersonaWechat {
         let mut window = if select {
             let offered = input["sendGrantVersion"].as_u64() == Some(1);
             let offer_read = input["chatReadVersion"].as_u64() == Some(1);
+            let offer_images = offer_read && input["imagePreviewVersion"] == 1;
             let result = op
                 .call(
-                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read}),
+                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,
+                        "offerImagePreview":offer_images}),
                     CHANGED,
                 )
                 .await?;
-            Window::from_selection(result, offered, offer_read)?
+            let mut selected = Window::from_selection(result, offered, offer_read)?;
+            selected.image_preview &= offer_images && selected.chat_read_version == Some(1);
+            selected
         } else {
             current_window.expect("checked above")
         };
@@ -2328,6 +2338,7 @@ impl PersonaWechat {
         if snapshot.expired {
             window.confirm();
             window.chat_read_version = None;
+            window.image_preview = false;
         }
         let mut state = self.lock();
         if state

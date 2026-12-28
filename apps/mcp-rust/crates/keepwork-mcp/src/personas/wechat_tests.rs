@@ -812,6 +812,101 @@ async fn directory_stop_only_cancels_a_scan_and_releases_the_window() {
 }
 
 #[tokio::test]
+async fn directory_preserves_interruption_reason_and_rejects_duplicate_keys() {
+    let f = Fixture::new();
+    let row = json!({"key":"8.2","name":"测试","time":"","preview":"","pinned":false});
+    f.mock.lock().unwrap().snapshot = json!({"status":"已连接","rows":[row]});
+    let view = f.connect().await;
+    let scan =
+        json!({"action":"directory-sync","confirmed":true,"directoryId":view["directoryId"]});
+    f.mock.lock().unwrap().snapshot = json!({"rows":[],"notice":"检测到键鼠操作。"});
+    let error = f.action(scan.clone()).await.unwrap_err();
+    assert!(error.message.contains("键鼠操作"));
+    f.mock.lock().unwrap().snapshot = json!({"rows":[row,row],"complete":true,"restored":true});
+    assert!(f.action(scan).await.unwrap_err().message.contains("重复"));
+    let current = f.service.view("owner", "persona");
+    assert_eq!(current["directoryRows"], json!([row]));
+    assert_eq!(current["directoryComplete"], false);
+}
+
+#[tokio::test]
+async fn directory_read_uses_only_trusted_neighbors_from_a_complete_scan() {
+    let f = Fixture::new();
+    let rows: Vec<_> = (0..6)
+        .map(|i| json!({"key":format!("8.{i}"),"name":format!("Chat{i}"),"time":"","preview":"","pinned":false}))
+        .collect();
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.selection["chatReadVersion"] = json!(1);
+        m.snapshot = json!({"status":"已连接","rows":rows,"complete":true,"restored":true});
+        m.receipt = Some(json!({"verified":true,"recipient":"Chat1","messages":[]}));
+    }
+    let view = f
+        .action(json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1}))
+        .await
+        .unwrap();
+    let id = &view["directoryId"];
+    let scan = json!({"action":"directory-sync","confirmed":true,"directoryId":id});
+    let read = json!({"action":"directory-read","rowKey":"8.1","recipient":"Chat1",
+        "directoryId":id,"rowContext":["forged"]});
+    for complete in [true, false] {
+        f.mock.lock().unwrap().snapshot["complete"] = json!(complete);
+        f.action(scan.clone()).await.unwrap();
+        f.action(read.clone()).await.unwrap();
+        let m = f.mock.lock().unwrap();
+        let context = &m.calls.last().unwrap()["rowContext"];
+        if complete {
+            assert_eq!(context, &json!(["", "8.0", "8.1", "8.2", "8.3"]));
+        } else {
+            assert!(context.is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn directory_image_previews_require_matching_offer_grant_and_read_request() {
+    for (offer, grant, request) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let f = Fixture::new();
+        {
+            let mut mock = f.mock.lock().unwrap();
+            mock.selection["chatReadVersion"] = json!(1);
+            mock.selection["imagePreview"] = json!(grant);
+            mock.snapshot["rows"][0]["key"] = json!("8.2");
+            mock.receipt = Some(
+                json!({"recipient":"合成会话","verified":true,"messages":[{"text":"[图片]"}]}),
+            );
+        }
+        let view = f
+            .action(
+                json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1,
+                "imagePreviewVersion":if offer { 1 } else { 0 }}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(view["windowsImagePreviewVersion"], 1);
+        assert_eq!(view["windowsImagePreviewGranted"] == true, offer && grant);
+        let result = f
+            .action(json!({"action":"directory-read","directoryId":view["directoryId"],
+                "recipient":"合成会话","rowKey":"8.2","imagePreviewVersion":if request { 1 } else { 0 }}))
+            .await
+            .unwrap();
+        assert_eq!(result["messages"][0]["text"], "[图片]");
+        let mock = f.mock.lock().unwrap();
+        let read = mock.calls.last().unwrap();
+        assert_eq!(read["action"], "read-chat");
+        assert_eq!(
+            read["includeImagePreviews"] == true,
+            offer && grant && request
+        );
+    }
+}
+
+#[tokio::test]
 async fn directory_respects_grant_scope_ambiguity_pause_and_delivery_identity() {
     let f = Fixture::new();
     let row = json!({"key":"8.2","name":"合成会话","time":"16:02","preview":"摘要","pinned":false});
