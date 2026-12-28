@@ -13,7 +13,7 @@ $env:TMP = $wxTemp
 # A daemon launched from pwsh can inherit the PowerShell 7 module search path.
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-Add-Type -ReferencedAssemblies System.dll,System.Core.dll,Accessibility.dll -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.dll,System.Core.dll,Accessibility.dll,System.Drawing.dll -TypeDefinition @'
 using System;
 using System.Text;
 using System.Collections.Generic;
@@ -33,6 +33,19 @@ public static class WxTyping {
   }
 }
 public static class WxWindow {
+  [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint size, time; }
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
+  [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW")] static extern IntPtr SendWheel(IntPtr hwnd,uint msg,IntPtr w,IntPtr l,uint flags,uint ms,out IntPtr result);
+  public static uint InputTick() {
+    LastInput info = new LastInput { size = 8 };
+    if (!GetLastInputInfo(ref info)) throw new InvalidOperationException();
+    return info.time;
+  }
+  public static bool UserChanged(uint tick) { return InputTick() != tick; }
+  public static bool WheelList(IntPtr hwnd,int x,int y,int direction) {
+    IntPtr result;
+    return SendWheel(hwnd,0x020a,new IntPtr((-120*direction)<<16),new IntPtr((y<<16)|(x&0xffff)),2,600,out result)!=IntPtr.Zero;
+  }
   [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
   [StructLayout(LayoutKind.Sequential)] struct KeyInput {
@@ -233,6 +246,44 @@ public static class WxWindow {
     return ClickPhysical(main,pid,x,y,false,menu);
   }
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  // Qt exposes the entire message row as one UIA item. As in wechat_observe.rs,
+  // inspect only the two avatar slots and never return pixels or infer alternation.
+  static bool SlotVisible(IntPtr main,int x,int y,int width,int height) {
+    for (int i=0;i<width;i+=2) for (int j=0;j<height;j+=2) {
+      IntPtr hit=WindowFromPhysicalPoint(new Point { X=x+i, Y=y+j });
+      if (hit!=main && GetAncestor(hit,2)!=main) return false;
+    }
+    return true;
+  }
+  static int SlotColors(int x,int y,int width,int height) {
+    using (var bitmap=new System.Drawing.Bitmap(width,height)) {
+      using (var dc=System.Drawing.Graphics.FromImage(bitmap)) {
+        dc.CopyFromScreen(x,y,0,0,bitmap.Size,System.Drawing.CopyPixelOperation.SourceCopy);
+      }
+      var colors=new HashSet<int>();
+      for (int i=0;i<width;i+=2) for (int j=0;j<height;j+=2) {
+        colors.Add(bitmap.GetPixel(i,j).ToArgb());
+        if (colors.Count>=20) return 20;
+      }
+      return colors.Count;
+    }
+  }
+  public static string BubbleDirection(IntPtr main,int left,int top,int right,int bottom) {
+    try {
+      int dpi=(int)GetDpiForWindow(main);
+      if (dpi<96 || dpi>240) return null;
+      Func<int,int> scale=n=>(n*dpi+48)/96;
+      if (right-left<scale(180) || bottom-top<scale(38)) return null;
+      int x1=left+scale(20), x2=right-scale(52), y=top+scale(6);
+      int w=scale(52)-scale(20), h=scale(38)-scale(6);
+      if (!SlotVisible(main,x1,y,w,h) || !SlotVisible(main,x2,y,w,h)) return "covered";
+      int a=SlotColors(x1,y,w,h), b=SlotColors(x2,y,w,h);
+      if (!SlotVisible(main,x1,y,w,h) || !SlotVisible(main,x2,y,w,h)) return "covered";
+      if (a>=20 && b>=1 && b<=4) return "incoming";
+      if (b>=20 && a>=1 && a<=4) return "outgoing";
+    } catch (Exception) { /* Missing DPI support or an unavailable display. */ }
+    return null;
+  }
   public static int RightClickBubble(IntPtr main,int pid,int physicalX,int physicalY) {
     return ClickPhysical(main,pid,physicalX,physicalY,true,IntPtr.Zero);
   }
@@ -565,7 +616,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
                     [void]$box.Items.Add(('微信  ·  进程 {0}  ·  窗口 {1}' -f $choice.pid,$choice.hwnd))
                 }
                 if ($selection.choices.Count -eq 1) { $box.SelectedIndex=0 }
-                $label.Text = '分身「' + $persona + '」申请在连接或手动检查时读取所选微信主窗口中可见的会话名称、摘要和时间。最小化的窗口会还原。断开连接、微信窗口关闭或助手重启后授权失效。请选择要授权的窗口。'
+                $label.Text = '分身「' + $persona + '」申请在连接或手动检查时读取所选微信主窗口中可见的会话名称、摘要和时间。点击同步全部会话或定位会话时会滚动列表。最小化的窗口会还原。断开连接、微信窗口关闭或助手重启后授权失效。请选择要授权的窗口。'
             } catch {
                 $selection.failure = $_.Exception.Message
                 $form.Close()
@@ -626,7 +677,175 @@ function Read-Row($item) {
     if (!$name) { return }
     return @{name=$name.Substring(0,[Math]::Min(200,$name.Length));preview=$preview.Substring(0,[Math]::Min(500,$preview.Length));time=$time;pinned=$pinned}
 }
-function Read-Window($grant) {
+# Directory scans are always explicit. Qt's XTableView often has no ScrollPattern.
+# Send wheel messages to the granted HWND at the list bounds, never to the desktop.
+function Get-WxPage($grant) {
+    $handle=Resolve-Grant $grant
+    if (!$handle -or ![WxWindow]::IsWindowVisible($handle) -or [WxWindow]::IsIconic($handle)) { throw 'gone' }
+    $root=[Windows.Automation.AutomationElement]::FromHandle($handle)
+    $list=Find-SessionList $root
+    if (!$list -or $list.Current.ProcessId -ne $grant.pid) { throw 'chat-list' }
+    $area=$list.Current.BoundingRectangle
+    if ($area.IsEmpty -or $area.Height -lt 36 -or $area.Width -lt 32) { throw 'chat-list' }
+    $rows=@()
+    foreach ($item in $list.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) {
+        $current=$item.Current
+        if ($current.ProcessId -ne $grant.pid -or $current.IsOffscreen -or
+            ($current.ControlType -ne [Windows.Automation.ControlType]::ListItem -and
+            $current.ClassName -notin 'mmui::ChatSessionCell','mmui::ChatSessionItem','mmui::ChatSessionItemView')) { continue }
+        $rect=$current.BoundingRectangle
+        if ($rect.IsEmpty -or $rect.Height -lt 1 -or !$area.IntersectsWith($rect)) { continue }
+        $row=Read-Row $item
+        if (!$row) { continue }
+        $row.key=($item.GetRuntimeId() -join '.')
+        $row.top=[int]($rect.Top-$area.Top)
+        $row.cut=$rect.Top -lt ($area.Top-1) -or $rect.Bottom -gt ($area.Bottom+1)
+        $rows+=$row
+    }
+    $rows=@($rows | Sort-Object top)
+    if (!$rows.Count -or !(Resolve-Grant $grant)) { throw 'chat-list' }
+    $scroll=$null
+    $percent=-1
+    if ($list.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern,[ref]$scroll)) { $percent=$scroll.Current.VerticalScrollPercent }
+    $mark=($rows | ForEach-Object { $_.key+':'+$_.top+':'+$_.name }) -join '|'
+    return @{rows=$rows;mark=$mark;handle=$handle;area=$area;scroll=$scroll;percent=$percent}
+}
+function Move-WxPage($grant,$page,[int]$direction,$guard) {
+    if ([DateTime]::UtcNow -ge $guard.until) { throw 'scan-timeout' }
+    if ([WxWindow]::UserChanged($guard.input)) { throw 'scan-user' }
+    if ((Resolve-Grant $grant) -ne $page.handle) { throw 'gone' }
+    if ($page.scroll -and $page.percent -ge 0) {
+        $step=[Math]::Max(0.5,$page.scroll.Current.VerticalViewSize * 0.58)
+        $next=[Math]::Max(0.0,[Math]::Min(100.0,($page.percent+$direction*$step)))
+        $page.scroll.SetScrollPercent(-1,$next)
+    } else {
+        $area=$page.area
+        if (![WxWindow]::WheelList($page.handle,[int]($area.Left+$area.Width*0.5),[int]($area.Top+$area.Height*0.5),$direction)) { throw 'scan-scroll' }
+    }
+    Start-Sleep -Milliseconds 110
+    $nextPage=Get-WxPage $grant
+    if ($nextPage.mark -ceq $page.mark) {
+        Start-Sleep -Milliseconds 110
+        $nextPage=Get-WxPage $grant
+    }
+    if ([WxWindow]::UserChanged($guard.input)) { throw 'scan-user' }
+    return $nextPage
+}
+function Read-WxDirectory($grant,$target) {
+    $guard=@{until=[DateTime]::UtcNow.AddSeconds(80);input=[WxWindow]::InputTick()}
+    $saved=Get-WxPage $grant
+    $page=$saved
+    $result=@{rows=@();complete=$false;restored=$false}
+    $seen=@{}
+    $moved=$false
+    $found=$false
+    $steps=0
+    $at=0
+    try {
+        # Establish the top without opening a chat. A blocked wheel alone cannot prove completeness.
+        for ($edge=0;$edge -lt 2;) {
+            if ($page.percent -eq 0) { break }
+            $next=Move-WxPage $grant $page -1 $guard
+            if ($next.mark -ceq $page.mark) { $edge++;continue }
+            $edge=0;$steps++;$moved=$true;$page=$next
+        }
+        $edge=0
+        while ($true) {
+            foreach ($row in $page.rows) {
+                $key=$row.key
+                if (!$key) { throw 'scan-scroll' }
+                if ($seen.ContainsKey($key)) {
+                    if ($seen[$key] -cne $row.name) { throw 'scan-order' }
+                    continue
+                }
+                $seen[$key]=$row.name
+                $result.rows+=$row
+                if ($target -and $target.key -ceq $key -and $target.name -ceq $row.name) {
+                    $found=$true
+                    return $row
+                }
+            }
+            if ($page.percent -ge 99.999) { $result.complete=$true; break }
+            $next=Move-WxPage $grant $page 1 $guard
+            if ($next.mark -ceq $page.mark) {
+                $edge++
+                if ($edge -lt 3) { continue }
+                if (!$moved -or $page.percent -ge 0 -or $page.rows[-1].cut) { throw 'scan-scroll' }
+                $result.complete=$true;break
+            }
+            $edge=0;$moved=$true;$at++
+            $previous=$page;$page=$next
+            # Require an ordered overlap. A jump or a reused row id cannot prove full coverage.
+            $offset=[Array]::IndexOf(@($previous.rows.key),$page.rows[0].key)
+            if ($offset -lt 0) { throw 'scan-order' }
+            for ($i=0;$i -lt $page.rows.Count;$i++) {
+                if ($i+$offset -lt $previous.rows.Count) {
+                    if ($page.rows[$i].key -cne $previous.rows[$i+$offset].key) { throw 'scan-order' }
+                } elseif ($seen.ContainsKey($page.rows[$i].key)) { throw 'scan-order' }
+            }
+            if ($result.rows.Count -gt 3000) { throw 'scan-timeout' }
+        }
+    } catch {
+        if ($_.Exception.Message -eq 'gone') { throw }
+        $result.notice='同步未完成，列表有变化、窗口不支持滚动或已超时，请检查微信后重试。'
+        if ($_.Exception.Message -eq 'scan-user') { $result.notice='检测到用户操作，已停止滚动。同步未完成。' }
+    } finally {
+        if (!$found -and ![WxWindow]::UserChanged($guard.input)) {
+            try {
+                $guard.until=[DateTime]::UtcNow.AddSeconds(35)
+                if ($saved.percent -ge 0) {
+                    if ((Resolve-Grant $grant) -eq $saved.handle) { $saved.scroll.SetScrollPercent(-1,$saved.percent); Start-Sleep -Milliseconds 140 }
+                } else {
+                    $delta=$steps-$at
+                    for ($i=0; $i -lt [Math]::Abs($delta)+2 -and $page.mark -cne $saved.mark; $i++) {
+                        $direction=if ($page.rows[0].key -ceq $saved.rows[0].key) { [Math]::Sign($page.rows[0].top-$saved.rows[0].top) } else { [Math]::Sign($delta) }
+                        if (!$direction) { break }
+                        $page=Move-WxPage $grant $page $direction $guard
+                    }
+                }
+                $result.restored=(Get-WxPage $grant).mark -ceq $saved.mark
+            } catch { $result.restored=$false }
+        }
+    }
+    if ($target) { throw 'chat-target' }
+    if (!$result.restored) {
+        $result.complete=$false
+        $result.notice=([string]$result.notice+' 未能确认已恢复原列表位置。').Trim()
+    }
+    if (!(Resolve-Grant $grant)) { throw 'gone' }
+    return $result
+}
+function Assert-WxSelected($packet) {
+    $grant=$packet.window
+    $root=Get-SendRoot $grant
+    if (!(Test-RecipientTitle $root $grant.pid $packet.recipient)) { throw 'chat-target' }
+    $sessions=Find-SessionList $root
+    if (!$sessions -or $sessions.Current.ProcessId -ne $grant.pid) { throw 'chat-target' }
+    $matches=0
+    foreach ($row in $sessions.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) {
+        if (($row.GetRuntimeId() -join '.') -cne $packet.rowKey) { continue }
+        $selection=$null
+        if ($row.Current.ProcessId -ne $grant.pid -or $row.Current.IsOffscreen -or
+            (Read-Row $row).name -cne $packet.recipient -or
+            !$row.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection) -or
+            !$selection.Current.IsSelected) { throw 'chat-target' }
+        $matches++
+    }
+    if ($matches -ne 1) { throw 'chat-target' }
+}
+function Assert-WxTarget($packet,[bool]$locate) {
+    if (!$packet.rowKey) { return }
+    $grant=$packet.window
+    $rows=(Get-WxPage $grant).rows
+    $match=@($rows | Where-Object { $_.name -ceq $packet.recipient })
+    if (!$match.Count -and $locate) {
+        $null=Read-WxDirectory $grant @{name=$packet.recipient;key=$packet.rowKey}
+        $rows=(Get-WxPage $grant).rows
+        $match=@($rows | Where-Object { $_.name -ceq $packet.recipient })
+    }
+    if ($match.Count -ne 1 -or $match[0].key -cne $packet.rowKey) { throw 'chat-target' }
+}
+function Read-Window($grant,[bool]$directory=$false) {
     $handle=Resolve-Grant $grant
     if (!$handle) { return @{status='微信窗口已关闭或更换，请重新选择窗口';expired=$true} }
     if ([WxWindow]::IsIconic($handle)) {
@@ -649,6 +868,10 @@ function Read-Window($grant) {
     } while ([DateTime]::UtcNow -lt $readyBy)
     if (!$list -or $list.Current.ProcessId -ne $grant.pid) {
         return @{status='未能读取会话列表，请在微信主窗口打开聊天页；当前版本可能未提供无障碍会话信息'}
+    }
+    if ($directory) {
+        try { return @{status='已连接';rows=@((Get-WxPage $grant).rows | Where-Object { !$_.cut })} }
+        catch { return @{status='已连接';notice='当前会话列表不可读取，请在微信中打开聊天页。'} }
     }
     $scroll=$null
     if ($list.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern,[ref]$scroll) -and $scroll.Current.VerticalScrollPercent -gt 0.1) {
@@ -733,7 +956,7 @@ function Get-ChatBubbles($list,$processId) {
         $id=$item.GetRuntimeId() -join '.'
         if (!$id) { throw 'chat-changed' }
         # Do not access the previous conversation's text when collecting IDs before a switch.
-        @{id=$id; element=$item; isImage=($row.ClassName -ceq 'mmui::ChatImageItemView')}
+        @{id=$id; element=$item; rect=$rect; isImage=($row.ClassName -ceq 'mmui::ChatImageItemView')}
     }
 }
 function Read-ChatWindow($packet) {
@@ -750,9 +973,10 @@ function Read-ChatWindow($packet) {
     try { $root=Get-SendRoot $grant } catch { throw 'chat-foreground' }
     $search=$false
     try { $name=Get-ChatRecipient $root $grant.pid $recipient $true } catch {
-        if ($_.Exception.Message -ne 'chat-target' -or $recipient -cnotin '文件传输助手','传输助手') { throw }
+        if ($packet.rowKey -or $_.Exception.Message -ne 'chat-target' -or $recipient -cnotin '文件传输助手','传输助手') { throw }
         $search=$true
     }
+    if ($packet.rowKey -and $name -cne $recipient) { throw 'chat-target' }
     $oldIds=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     if ($search -or !(Test-RecipientTitle $root $grant.pid $name)) {
         $oldList=Find-ChatTranscript $root $grant.pid
@@ -764,11 +988,12 @@ function Read-ChatWindow($packet) {
             try { $name=Open-SendRecipientFromSearch $grant $recipient $null } catch { throw 'chat-target' }
         } else {
             if (![string]::Equals((Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $recipient $true),$name,[StringComparison]::Ordinal)) { throw 'chat-changed' }
-            try { Open-SendRecipient $grant $name } catch { throw 'chat-target' }
+            try { Open-SendRecipient $grant $name $packet.rowKey } catch { throw 'chat-target' }
         }
     }
     $deadline=[DateTime]::UtcNow.AddSeconds(3)
-    $previous=$null; $previousList=$null
+    if ($packet.rowKey) { Assert-WxSelected $packet }
+    $previous=$null; $previousList=$null; $triedFocus=$false
     do {
         $root=Get-SendRoot $grant
         if (!(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
@@ -789,8 +1014,22 @@ function Read-ChatWindow($packet) {
                 if ([char]::IsHighSurrogate($text[$end-1])) { $end-- }
                 $text=$text.Substring(0,$end)
             }
-            # This provider exposes the text, but does not identify its sender.
-            $messages=@(@{text=$text}) + $messages; $ids=@($rows[$i].id) + $ids; $length+=$text.Length
+            $message=@{text=$text}
+            if ($packet.rowKey) {
+                $rect=$rows[$i].rect
+                $side=[WxWindow]::BubbleDirection($handle,$rect.Left,$rect.Top,$rect.Right,$rect.Bottom)
+                if ($side -ceq 'covered' -and !$triedFocus -and [WxWindow]::GetForegroundWindow() -ne $handle) {
+                    # A refresh can start with Keepwork covering the current conversation.
+                    # Focus only the verified transcript. The outer scope restores foreground.
+                    Assert-WxSelected $packet
+                    $triedFocus=$true
+                    try { $list.SetFocus() } catch {}
+                    $stale=$true
+                    break
+                }
+                if ($side -cin 'incoming','outgoing') { $message.direction=$side }
+            }
+            $messages=@($message) + $messages; $ids=@($rows[$i].id) + $ids; $length+=$text.Length
         }
         $root=Get-SendRoot $grant
         if (!(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
@@ -805,6 +1044,7 @@ function Read-ChatWindow($packet) {
                 if (![string]::Equals((Get-ChatRecipient $root $grant.pid $verifiedRecipient $true),$name,[StringComparison]::Ordinal) -or
                     !(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
                 if (!(Resolve-Grant $grant)) { throw 'gone' }
+                if ($packet.rowKey) { Assert-WxSelected $packet }
                 return $result
             }
             $previous=$signature; $previousList=$list
@@ -915,7 +1155,13 @@ try {
         Assert-WechatKeyboardIdle
     }
     if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
-    elseif ($request.action -eq 'read') { $value=Read-Window $request.window }
+    elseif ($request.action -eq 'read') { $value=Read-Window $request.window ($request.directory -eq $true) }
+    elseif ($request.action -eq 'directory') { $value=Read-WxDirectory $request.window $null }
+    elseif ($request.action -eq 'verify-row') {
+        Assert-WxTarget $request $false
+        Assert-WxSelected $request
+        $value=@{verified=$true;recipient=$request.recipient}
+    }
     elseif ($request.action -eq 'observe-window') {
         $handle=Resolve-Grant $request.window
         if (!$handle) { throw 'gone' }

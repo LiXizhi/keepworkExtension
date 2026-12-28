@@ -8,6 +8,14 @@ class FixtureUia {
 class WxWindow {
     static [bool] IsIconic([IntPtr]$handle) { return $false }
     static [bool] IsWindowVisible([IntPtr]$handle) { return $true }
+    static [IntPtr] GetForegroundWindow() {return [IntPtr]9}
+    static [bool] $covered
+    static [string] BubbleDirection([IntPtr]$handle,[int]$left,[int]$top,[int]$right,[int]$bottom) {
+        if([WxWindow]::covered){return 'covered'}
+        if($top -eq 80){return 'outgoing'}
+        if($top -eq 140){return 'incoming'}
+        return ''
+    }
 }
 function New-Row($title) {
     [pscustomobject]@{Current=@{Name=$title;IsOffscreen=$false;ProcessId=12;
@@ -20,6 +28,7 @@ function New-Bubble($id,$text) {
     return $item
 }
 function Property-Is($property,$value) { return $value }
+function Assert-WxSelected($packet) { if ($packet.rowKey -cne 'sample') {throw 'wrong selection'} }
 function Find-SendElement($root,$property,$id,$processId) {
     if ($processId -ne 12 -or $id -ne 'chat_message_list') { throw 'unexpected access' }
     if ($case -ne 'no-list') { return $list }
@@ -45,6 +54,7 @@ function Start-Sleep($Milliseconds) { [FixtureUia]::now=[FixtureUia]::now.AddSec
 $root=[pscustomobject]@{id='window'}
 $list=[pscustomobject]@{id='list';Current=@{ClassName='mmui::RecyclerListView';ControlType=[Windows.Automation.ControlType]::List;
     BoundingRectangle=[Windows.Rect]::new(250,50,450,370)}}
+$list | Add-Member ScriptMethod SetFocus { [WxWindow]::covered=$false }
 $list | Add-Member ScriptMethod FindAll { param($scope,$condition)
     if ($scope -ne 'Children' -or $condition -ne [Windows.Automation.ControlType]::ListItem) { throw 'unexpected transcript query' }
     return $script:rows
@@ -59,7 +69,7 @@ $stranger=New-Bubble 25 'wrong PID'; $stranger.Current.ProcessId=13
 $nonText=New-Bubble 26 'quote metadata'; $nonText.Current.ClassName='mmui::ChatQuoteItemView'
 $targetRows+=@($hidden,$clipped,$stranger,$nonText)
 $out=foreach ($case in 'exact','suffix','ambiguous','duplicate-exact','exact-preferred','one-letter','stale-rows','changed-title',
-        'no-list','empty','long','no-grant','string-grant','bool-grant','forged-grant','wrong-id') {
+        'no-list','empty','long','no-grant','string-grant','bool-grant','forged-grant','wrong-id','directions') {
     $script:reads=0; $script:lookups=0; $script:switches=0
     [FixtureUia]::now=[DateTime]::UtcNow
     $script:names=@((New-Row '叶定邦'),(New-Row 'Other'))
@@ -79,6 +89,13 @@ $out=foreach ($case in 'exact','suffix','ambiguous','duplicate-exact','exact-pre
         'empty' { $script:rows=@() }
         'long' { $script:rows=@(New-Bubble 30 ('x'*18000)) }
         'wrong-id' { $packet.recipient='定邦'; $script:names[0].Current.AutomationId='session_item_Other' }
+        'directions' {
+            $packet.rowKey='sample'
+            [WxWindow]::covered=$true
+            $targetRows[0].Current.BoundingRectangle=[Windows.Rect]::new(250,80,450,56)
+            $targetRows[1].Current.BoundingRectangle=[Windows.Rect]::new(250,140,450,56)
+            $targetRows[2].Current.BoundingRectangle=[Windows.Rect]::new(250,200,450,56)
+        }
     }
     try { $result=Read-ChatWindow $packet; $errorText=$null }
     catch { $errorText=$_.Exception.Message; $result=$null }

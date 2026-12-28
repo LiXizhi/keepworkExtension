@@ -161,7 +161,9 @@ function confirmLocalUnbind(personaId:string):Promise<boolean>{
 export class PersonaWechat {
     private binding?:Binding;
     // A native window grant belongs to this process and never becomes a browser login.
-    private desktop?:{owner:string;id:string;window:WechatWindowIdentity;state:WechatWindowSnapshot;checked:number;recentRecipient?:string};
+    private scan?:AbortController;
+    private receipts=new Map<string,{state:string;error?:string}>();
+    private desktop?:{directoryId:string;directory?:import('./wechatWindow').WechatDirectory;owner:string;id:string;window:WechatWindowIdentity;state:WechatWindowSnapshot;checked:number;recentRecipient?:string};
     private checkingWindow?:{owner:string;id:string};
     private sessionSend?:AbortController;
     private readingChat?:AbortController;
@@ -192,19 +194,25 @@ export class PersonaWechat {
         if(binding && (binding.owner!==owner || binding.id!==id))
             return {...web,enabled:false,status:'本机微信已绑定其他分身',localUnbindVersion:this.approveUnbind ? 1 : undefined};
         const windowsConnectVersion=this.windows && !b?.account && !b?.enabled ? 1 : undefined;
+        const windowsDirectoryVersion=windowsConnectVersion && this.windows?.directory ? 1 : undefined;
         const windowsSendGrantVersion=windowsConnectVersion && this.windows?.send && this.windows.sendGrantVersion===1 ? 1 : undefined;
         const windowsChatReadVersion=windowsConnectVersion && this.windows?.readChat && this.windows.chatReadVersion===1 ? 1 : undefined;
         if(this.desktop){
             const {state,checked,window}=this.desktop;
             return {machine:web.machine,enabled:false,connectionMode:'windows',windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,
+                windowsDirectoryVersion,
+                directoryId:!state.expired ? this.desktop.directoryId : undefined,
+                directoryRows:!state.expired ? this.desktop.directory?.rows??state.rows : undefined,
+                directoryNotice:this.desktop.directory?.notice,
+                directoryComplete:this.desktop.directory?.complete===true && this.desktop.directory?.restored===true,
                 windowsChatReadGranted:windowsChatReadVersion && window.chatReadVersion===1 && !state.expired ? true : undefined,
                 windowsSendMode:windowsSendGrantVersion && !state.expired ? window.sendMode ?? 'confirm' : undefined,
                 windowsSendVersion:this.windows?.send && state.status==='已连接' && !state.expired ? 1 : undefined,
                 status:state.status,rows:state.status==='已连接' ? state.rows : undefined,windowsNotice:state.notice,last:state.rows ? checked : undefined};
         }
-        if(!b)return {...web,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,enabled:false,status:'未绑定'};
+        if(!b)return {...web,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,windowsDirectoryVersion,enabled:false,status:'未绑定'};
         const {owner:_,id:__,profileId:___,...state}=b;
-        return {...web,...state,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion};
+        return {...web,...state,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,windowsDirectoryVersion};
     }
     private save() {
         if(!this.binding)return;
@@ -323,7 +331,74 @@ export class PersonaWechat {
             },b.profileId);
         }finally{this.busy=false;}
     }
-    private async windowsRequest(owner:string,id:string,select:boolean,sendGrantVersion?:number,chatReadVersion?:number) {
+    private mergeVisible(directory:import('./wechatWindow').WechatDirectory, visible:NonNullable<WechatWindowSnapshot['rows']>) {
+        const rows=directory.rows.slice();
+        let complete=directory.complete;
+        for(const row of visible){
+            if(!row.key)continue;
+            const index=rows.findIndex(r=>r.key===row.key);
+            if(index<0 || rows[index].name!==row.name)complete=false;
+            if(index<0)rows.push(row);
+            else rows[index]=row;
+        }
+        return {...directory,rows,complete};
+    }
+    async directoryRequest(owner:string,id:string,input:Record<string,unknown>) {
+        const b=this.desktop,adapter=this.windows;
+        if(!adapter?.directory||!b||b.owner!==owner||b.id!==id||b.state.expired||b.state.status!=='已连接'||input.directoryId!==b.directoryId)
+            throw Error('微信授权已更改，请重新检查连接');
+        if(input.action==='directory-stop'){this.scan?.abort();return {stopped:true};}
+        if(this.busy)throw Error('微信正在处理其他请求，请稍后重试');
+        const controller=new AbortController();
+        if(input.action==='directory-sync'){
+            if(input.confirmed!==true)throw Error('请先确认滚动微信列表');
+            this.busy=true;this.scan=this.readingChat=controller;
+            try{
+                const page=await adapter.directory(b.window,controller.signal);
+                controller.signal.throwIfAborted();
+                if(this.desktop!==b||!page.rows?.length||page.rows.some(r=>!r.name||!r.key)||new Set(page.rows.map(r=>r.key)).size!==page.rows.length)
+                    throw Error('未能核对微信列表，请重试');
+                b.directory=(!page.complete||!page.restored) && b.directory
+                    ? {...page,rows:this.mergeVisible(b.directory,page.rows).rows} : page;
+                b.checked=Date.now();
+                return this.view(owner,id);
+            }finally{this.busy=false;this.scan=this.readingChat=undefined;}
+        }
+        const rows=b.directory?.rows??b.state.rows??[];
+        const target=rows.find(r=>r.key && r.key===input.rowKey && r.name===input.recipient);
+        if(!target?.key||rows.filter(r=>r.name===target.name||r.key===target.key).length!==1)
+            throw Error('无法唯一确认微信会话，请刷新后重新选择');
+        if(input.action==='directory-read'){
+            if(!adapter.readChat||adapter.chatReadVersion!==1||b.window.chatReadVersion!==1)throw Error('请重新授权读取微信正文');
+            this.busy=true;this.readingChat=controller;
+            try{
+                const snap=await adapter.readChat(b.window,target.name,controller.signal,target.key);
+                if(this.desktop!==b||!snap.verified||snap.recipient!==target.name)throw Error('无法确认微信会话');
+                return snap;
+            } finally {this.busy=false;this.readingChat=undefined;}
+        }
+        const {text,requestId}=input;
+        if(input.action!=='directory-send'||!adapter.send||typeof text!=='string'||!text.trim()||text.length>12000||
+            typeof requestId!=='string'||!/^[-a-f0-9]{36}$/i.test(requestId))throw Error('无效的微信发送请求');
+        if(this.receipts.has(requestId))return this.receipts.get(requestId);
+        this.busy=true;
+        this.readingChat=this.sessionSend=controller;
+        this.receipts.set(requestId,{state:'unknown'});
+        try{
+            const receipt=await adapter.send(b.window,target.name,text,controller.signal,target.key);
+            if(this.desktop===b&&receipt==='微信「'+target.name+'」中已核实本次发出的消息：'+text){
+                this.receipts.set(requestId,{state:'sent'});
+                const next=rows.filter(row=>row!==target);
+                const pos=target.pinned?0:next.findIndex(row=>!row.pinned);
+                next.splice(pos<0?next.length:pos,0,{...target,preview:Array.from(text).slice(0,160).join(''),time:new Date().toTimeString().slice(0,5)});
+                b.directory={complete:false,restored:true,...b.directory,rows:next};
+            }
+        }catch(error){
+            if(error instanceof Error && /未发送|未点击发送|取消本条|无法精确确认/.test(error.message))this.receipts.set(requestId,{state:'failed',error:error.message});
+        }finally{this.busy=false;this.readingChat=this.sessionSend=undefined;}
+        return this.receipts.get(requestId);
+    }
+    private async windowsRequest(owner:string,id:string,select:boolean,sendGrantVersion?:number,chatReadVersion?:number,directoryVersion?:number) {
         const adapter=this.windows;
         const current=this.desktop;
         if(!adapter || this.view(owner,id).windowsConnectVersion!==1 || (!select && !current))
@@ -343,7 +418,7 @@ export class PersonaWechat {
             }else window=current!.window;
             if(this.checkingWindow!==operation)throw Error('分身已更改，请重新连接');
             let state:WechatWindowSnapshot;
-            try{state=await adapter.read(window);}
+            try{state=await adapter.read(window,directoryVersion===1);}
             catch{state={status:'暂时无法读取所选 Windows 微信窗口，请打开微信主窗口后重新检查'};}
             if(this.checkingWindow!==operation)throw Error('分身已更改，请重新连接');
             if(this.binding){
@@ -352,12 +427,15 @@ export class PersonaWechat {
                 this.binding=undefined;
             }
             if(state.expired && window.sendMode==='session')window={...window,sendMode:'confirm'};
-            this.desktop={owner,id,window,state,checked:Date.now(),recentRecipient:!select && !state.expired ? current?.recentRecipient : undefined};
+            if(select)this.receipts.clear();
+            let directory=!select&&!state.expired?current?.directory:undefined;
+            if(directory&&directoryVersion===1&&state.rows)directory=this.mergeVisible(directory,state.rows);
+            this.desktop={owner,id,window,state,directory,directoryId:select?randomBytes(16).toString('hex'):current!.directoryId,checked:Date.now(),recentRecipient:!select && !state.expired ? current?.recentRecipient : undefined};
             this.change(owner);
             return this.view(owner,id);
         }finally{this.busy=false;this.checkingWindow=undefined;}
     }
-    async request(owner:string,id:string,action:string,code?:string,conversation?:string,includeQr=false,sendGrantVersion?:number,chatReadVersion?:number) {
+    async request(owner:string,id:string,action:string,code?:string,conversation?:string,includeQr=false,sendGrantVersion?:number,chatReadVersion?:number,directoryVersion?:number) {
         if(action==='unbind' && this.readingChat && this.desktop?.owner===owner && this.desktop.id===id){
             this.remove(owner,id);this.change(owner);return this.view(owner,id);
         }
@@ -387,7 +465,7 @@ export class PersonaWechat {
                 return this.view(owner,id);
             }finally{this.awaitingLocalApproval=false;}
         }
-        if(action==='connect-windows' || action==='check-windows')return this.windowsRequest(owner,id,action==='connect-windows',sendGrantVersion,chatReadVersion);
+        if(action==='connect-windows' || action==='check-windows')return this.windowsRequest(owner,id,action==='connect-windows',sendGrantVersion,chatReadVersion,directoryVersion);
         if(this.desktop){
             if(this.desktop.owner!==owner || this.desktop.id!==id)throw Error('当前分身未绑定本机微信');
             if(action==='unbind'){

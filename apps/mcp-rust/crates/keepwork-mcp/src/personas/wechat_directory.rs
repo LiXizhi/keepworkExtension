@@ -1,0 +1,345 @@
+//! User-initiated actions in the WeChat conversation directory.
+//! A row key is valid only inside a single window grant and is rechecked natively.
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+pub(super) struct Directory {
+    pub(super) id: String,
+    rows: Vec<Row>,
+    complete: bool,
+    notice: Option<String>,
+    receipts: HashMap<String, Value>,
+}
+
+impl Default for Directory {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            rows: Vec::new(),
+            complete: false,
+            notice: None,
+            receipts: HashMap::new(),
+        }
+    }
+}
+
+impl Directory {
+    // A routine window check covers one viewport. Keep previously scanned rows.
+    pub(super) fn refresh_visible(&mut self, visible: &[Row]) {
+        if self.rows.is_empty() {
+            return;
+        }
+        for row in visible.iter().filter(|row| !row.key.is_empty()) {
+            if let Some(old) = self.rows.iter_mut().find(|old| old.key == row.key) {
+                if old.name != row.name {
+                    self.complete = false;
+                }
+                *old = row.clone();
+            } else {
+                self.complete = false;
+                self.rows.push(row.clone());
+            }
+        }
+    }
+}
+
+impl Binding {
+    fn directory_rows(&self) -> &[Row] {
+        if self.directory.rows.is_empty() {
+            self.snapshot.rows.as_deref().unwrap_or_default()
+        } else {
+            &self.directory.rows
+        }
+    }
+
+    fn recipient_for(&self, input: &Value) -> Result<String, PersonaError> {
+        let key = input["rowKey"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PersonaError::bad(CHANGED))?;
+        let rows = self.directory_rows();
+        let row = rows
+            .iter()
+            .find(|r| r.key == key && input["recipient"] == r.name)
+            .ok_or_else(|| PersonaError::bad("会话列表已变化，请刷新后重新选择"))?;
+        if rows
+            .iter()
+            .filter(|r| r.name == row.name || r.key == key)
+            .count()
+            != 1
+        {
+            return Err(PersonaError::bad(
+                "存在重名微信会话，无法确认目标，请在微信中核对",
+            ));
+        }
+        Ok(row.name.clone())
+    }
+}
+
+impl PersonaWechat {
+    // A marker only blocks automation. It can never authorize a window or recipient.
+    fn pause_path(&self, owner: &str, id: &str, name: &str) -> PathBuf {
+        let hash = super::super::util::sha256_hex(&[
+            owner.as_bytes(),
+            b"\0",
+            id.as_bytes(),
+            b"\0",
+            name.as_bytes(),
+        ]);
+        self.legacy.with_file_name(format!("wechat-pause-{hash}"))
+    }
+
+    pub(super) fn paused(&self, owner: &str, id: &str, name: &str) -> bool {
+        self.pause_path(owner, id, name)
+            .try_exists()
+            .unwrap_or(true)
+    }
+
+    pub(super) fn directory_view(&self, b: &Binding, view: &mut Value) {
+        view["directoryId"] = json!(b.directory.id);
+        view["directoryRows"] = json!(b.directory_rows());
+        view["directoryComplete"] = json!(b.directory.complete);
+        view["directoryNotice"] = json!(b.directory.notice);
+        let paused: Vec<_> = b
+            .auto_reply
+            .contacts
+            .iter()
+            .chain(&b.auto_reply.groups)
+            .filter(|name| self.paused(&b.owner, &b.id, name))
+            .collect();
+        view["pausedConversations"] = json!(paused);
+    }
+
+    pub(super) async fn directory_request(
+        &self,
+        owner: &str,
+        id: &str,
+        input: &Value,
+    ) -> Result<Value, PersonaError> {
+        let action = input["action"].as_str().unwrap_or_default();
+        let sync = action == "directory-sync";
+        let send = action == "directory-send";
+        let request_id = input["requestId"].as_str().unwrap_or_default();
+        let resume = action == "directory-resume";
+        let mut new_pause = false;
+        let (mut op, packet, recipient) = {
+            let mut state = self.lock();
+            let binding = Self::authorized_window(&state, owner, id)?;
+            if input["directoryId"] != binding.directory.id {
+                return Err(PersonaError::bad(CHANGED));
+            }
+            if action == "directory-stop" {
+                if state.pending.as_ref().is_some_and(|p| p.directory_scan) {
+                    state.cancel(owner, id, false);
+                }
+                return Ok(json!({"stopped":true}));
+            }
+            state.check_idle()?;
+            let binding = state.binding.as_mut().expect("checked window");
+            let mut packet = json!({"window":binding.window});
+            let mut recipient = String::new();
+            if sync {
+                if input["confirmed"] != true {
+                    return Err(PersonaError::bad("请先确认滚动已授权的微信会话列表"));
+                }
+                binding.directory.complete = false;
+                packet["action"] = json!("directory");
+            } else {
+                recipient = binding.recipient_for(input)?;
+                packet["recipient"] = json!(recipient);
+                packet["rowKey"] = input["rowKey"].clone();
+                match action {
+                    "directory-resume" => {
+                        if !self.paused(owner, id, &recipient)
+                            || binding.window.chat_read_version != Some(1)
+                        {
+                            return Err(PersonaError::bad("请检查暂停状态及微信读取授权"));
+                        }
+                        packet["action"] = json!("verify-row");
+                    }
+                    "directory-read" => {
+                        if binding.window.chat_read_version != Some(1) {
+                            return Err(PersonaError::bad(
+                                "请重新选择微信窗口并授权读取指定会话的可见消息",
+                            ));
+                        }
+                        packet["action"] = json!("read-chat");
+                    }
+                    "directory-send" => {
+                        if uuid::Uuid::parse_str(request_id).is_err() {
+                            return Err(PersonaError::bad("缺少有效的发送标识"));
+                        }
+                        if let Some(receipt) = binding.directory.receipts.get(request_id) {
+                            return Ok(receipt.clone());
+                        }
+                        let text = input["text"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 12000)
+                            .ok_or_else(|| PersonaError::bad("请填写 1 到 12000 字的微信消息"))?;
+                        if binding.auto_reply.enabled
+                            && binding
+                                .auto_reply
+                                .contacts
+                                .iter()
+                                .chain(&binding.auto_reply.groups)
+                                .any(|n| n == &recipient)
+                        {
+                            let path = self.pause_path(owner, id, &recipient);
+                            match std::fs::create_dir_all(path.parent().unwrap())
+                                .and_then(|_| std::fs::File::create_new(path))
+                            {
+                                Ok(_) => new_pause = true,
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                                Err(_) => {
+                                    return Err(PersonaError::bad("无法暂停当前会话，未发送"))
+                                }
+                            }
+                        }
+                        binding
+                            .directory
+                            .receipts
+                            .insert(request_id.into(), json!({"state":"unknown"}));
+                        packet["action"] = json!("send");
+                        packet["text"] = json!(text);
+                    }
+                    _ => return Err(PersonaError::bad("未知的微信会话操作")),
+                }
+            }
+            let operation = self.begin(&mut state, owner, id, true);
+            state.pending.as_mut().expect("reserved").directory_scan = sync;
+            (operation, packet, recipient)
+        };
+        // Resume only on the exact selected chat. Reset the message cursor while
+        // the window is reserved, so paused messages cannot trigger a late reply.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let baseline = if resume {
+            let verified = op.call(packet.clone(), CHANGED).await?;
+            if verified["verified"] != true || verified["recipient"] != recipient {
+                return Err(PersonaError::bad(CHANGED));
+            }
+            let observed=op.call(json!({"action":"observe-chat","window":packet["window"],"recipient":recipient}),CHANGED).await?;
+            if observed["verified"] != true || observed["recipient"] != recipient {
+                return Err(PersonaError::bad(CHANGED));
+            }
+            let snap: ReplySnapshot =
+                serde_json::from_value(observed).map_err(|_| PersonaError::bad(CHANGED))?;
+            if !snap.is_consistent() {
+                return Err(PersonaError::bad(CHANGED));
+            }
+            Some(snap)
+        } else {
+            None
+        };
+        let result = op
+            .call(packet, if send { UNKNOWN_SEND } else { CHANGED })
+            .await;
+        let mut state = self.lock();
+        let b = state
+            .binding
+            .as_mut()
+            .filter(|b| b.belongs_to(owner, id) && input["directoryId"] == b.directory.id)
+            .ok_or_else(|| PersonaError::bad(if send { UNKNOWN_SEND } else { CHANGED }))?;
+        if sync {
+            let value = result?;
+            let rows: Vec<Row> = serde_json::from_value(value["rows"].clone())
+                .map_err(|_| PersonaError::bad("微信返回的列表不可读取"))?;
+            let mut keys = HashSet::new();
+            if rows.is_empty()
+                || rows
+                    .iter()
+                    .any(|r| r.name.trim().is_empty() || r.key.is_empty() || !keys.insert(&r.key))
+            {
+                return Err(PersonaError::bad(
+                    "微信列表没有可验证的会话，已保留上次结果",
+                ));
+            }
+            b.directory.complete = value["complete"] == true && value["restored"] == true;
+            if !b.directory.complete && !b.directory.rows.is_empty() {
+                b.directory.refresh_visible(&rows);
+            } else {
+                b.directory.rows = rows;
+            }
+            b.directory.notice = value["notice"].as_str().map(String::from);
+            b.checked = now_ms();
+            return Ok(self.view_locked(&mut state, owner, id));
+        }
+        if resume {
+            let verified = result?;
+            if verified["verified"] != true || verified["recipient"] != recipient {
+                return Err(PersonaError::bad(CHANGED));
+            }
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if let Some(snap) = baseline {
+                if snap.is_group != b.auto_reply.groups.contains(&recipient) {
+                    return Err(PersonaError::bad("当前会话类型已变化，请重新检查微信"));
+                }
+                b.auto_reply_snapshots.insert(recipient.clone(), snap);
+                b.private_pending.remove(&recipient);
+                b.reply_questions.remove(&recipient);
+                b.group_previews.remove(&recipient);
+                if let Some(old) = b.group_notice_baselines.get_mut(&recipient) {
+                    old.pending = None;
+                }
+            }
+            std::fs::remove_file(self.pause_path(owner, id, &recipient))
+                .map_err(|_| PersonaError::bad("无法恢复自动回复"))?;
+            return Ok(self.view_locked(&mut state, owner, id));
+        }
+        if send {
+            let mut receipt = match result {
+                Ok(v)
+                    if v["verified"] == true
+                        && v["recipient"] == recipient
+                        && v["text"] == input["text"] =>
+                {
+                    json!({"state":"sent"})
+                }
+                Err(err)
+                    if err.message.contains("未发送")
+                        || err.message.contains("未点击发送")
+                        || err.message.contains("取消本条")
+                        || err.message.contains("无法精确确认") =>
+                {
+                    json!({"state":"failed","error":err.message})
+                }
+                _ => json!({"state":"unknown"}),
+            };
+            if receipt["state"] == "failed" && new_pause {
+                let _ = std::fs::remove_file(self.pause_path(owner, id, &recipient));
+            }
+            if receipt["state"] == "sent" {
+                let mut rows = b.directory_rows().to_vec();
+                if let Some(index) = rows.iter().position(|r| input["rowKey"] == r.key) {
+                    let mut row = rows.remove(index);
+                    row.preview = input["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(160)
+                        .collect();
+                    row.time = chrono::Local::now().format("%H:%M").to_string();
+                    let position = if row.pinned {
+                        0
+                    } else {
+                        rows.iter().take_while(|r| r.pinned).count()
+                    };
+                    rows.insert(position, row);
+                    b.directory.rows = rows;
+                }
+            }
+            receipt["paused"] = json!(self.paused(owner, id, &recipient));
+            b.directory
+                .receipts
+                .insert(request_id.into(), receipt.clone());
+            return Ok(receipt);
+        }
+        let value = result?;
+        if value["verified"] != true
+            || value["recipient"] != recipient
+            || !value["messages"].is_array()
+        {
+            return Err(PersonaError::bad("无法确认微信会话，未显示正文"));
+        }
+        Ok(value)
+    }
+}

@@ -25,6 +25,9 @@ mod typing;
 
 const LEGACY: &str =
     "本机已有网页版微信绑定，请使用原 Keepwork 助手管理或解除后再连接 Windows 微信";
+#[path = "wechat_directory.rs"]
+mod directory;
+
 const OTHER: &str = "本机微信已绑定其他分身";
 const UNKNOWN_SEND: &str = "无法确认微信发送结果，请先查看会话，避免重复发送";
 const CHANGED: &str = "微信授权已更改，请重新检查连接";
@@ -77,6 +80,8 @@ struct Snapshot {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Row {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    key: String,
     name: String,
     preview: String,
     time: String,
@@ -533,6 +538,7 @@ pub(super) struct DraftInputs {
 }
 
 struct Binding {
+    directory: directory::Directory,
     owner: String,
     id: String,
     window: Window,
@@ -579,6 +585,7 @@ struct Pending {
     id: String,
     cancel: Option<oneshot::Sender<()>>,
     cancel_on_revoke: bool,
+    directory_scan: bool,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     waiting_for_keyboard: bool,
 }
@@ -799,6 +806,7 @@ impl PersonaWechat {
             id: id.into(),
             cancel: Some(sender),
             cancel_on_revoke,
+            directory_scan: false,
             #[cfg(all(windows, not(target_vendor = "win7")))]
             waiting_for_keyboard: false,
         });
@@ -869,6 +877,7 @@ impl PersonaWechat {
             return view;
         }
         view["windowsConnectVersion"] = json!(1);
+        view["windowsDirectoryVersion"] = json!(1);
         view["windowsSendGrantVersion"] = json!(1);
         view["windowsChatReadVersion"] = json!(1);
         view["windowsAutoReplySettingsVersion"] = json!(1);
@@ -909,6 +918,7 @@ impl PersonaWechat {
                 view["windowsSendMode"] = json!(binding.window.send_mode);
                 if snapshot.status == "已连接" {
                     view["windowsSendVersion"] = json!(1);
+                    self.directory_view(binding, &mut view);
                     if let Some(rows) = &snapshot.rows {
                         view["rows"] = json!(rows);
                         view["last"] = json!(binding.checked);
@@ -954,6 +964,7 @@ impl PersonaWechat {
                 .contacts
                 .iter()
                 .chain(&rules.groups)
+                .filter(|name| !self.paused(&binding.owner, &binding.id, name))
                 .cloned()
                 .collect(),
         ))
@@ -1029,6 +1040,9 @@ impl PersonaWechat {
     where
         F: std::future::Future<Output = Result<Value, PersonaError>>,
     {
+        if self.paused(owner, id, recipient) {
+            return false;
+        }
         let group = {
             let state = self.lock();
             state.binding.as_ref().is_some_and(|binding| {
@@ -2213,6 +2227,15 @@ impl PersonaWechat {
                 state.cancel(owner, id, true);
                 return Ok(self.view_locked(&mut state, owner, id));
             }
+            Some(
+                "directory-sync" | "directory-stop" | "directory-read" | "directory-resume"
+                | "directory-send",
+            ) => {
+                if !still_exists() {
+                    return Err(PersonaError::bad(CHANGED));
+                }
+                return self.directory_request(owner, id, input).await;
+            }
             Some("connect-windows") => true,
             Some("check-windows") => false,
             Some("unbind" | "revoke-windows-send") => {
@@ -2288,7 +2311,10 @@ impl PersonaWechat {
             current_window.expect("checked above")
         };
         let read = op
-            .call(json!({"action":"read","window":window}), CHANGED)
+            .call(
+                json!({"action":"read","window":window,"directory":input["directoryVersion"]==1}),
+                CHANGED,
+            )
             .await;
         let snapshot: Snapshot = read
             .ok()
@@ -2318,11 +2344,17 @@ impl PersonaWechat {
             .as_mut()
             .filter(|binding| !select && binding.belongs_to(owner, id) && !snapshot.expired)
         {
+            if input["directoryVersion"] == 1 {
+                if let Some(rows) = &snapshot.rows {
+                    binding.directory.refresh_visible(rows);
+                }
+            }
             binding.snapshot = snapshot;
             binding.checked = now_ms();
             return Ok(self.view_locked(&mut state, owner, id));
         }
         state.binding = Some(Binding {
+            directory: Default::default(),
             owner: owner.into(),
             id: id.into(),
             window,
@@ -2465,6 +2497,7 @@ impl PersonaWechat {
             if !rules.enabled
                 || !rules.background_drafts
                 || !rules.background_send
+                || self.paused(owner, id, recipient)
                 || binding.window.send_mode.as_deref() != Some("session")
                 || binding.window.chat_read_version != Some(1)
                 || !rules

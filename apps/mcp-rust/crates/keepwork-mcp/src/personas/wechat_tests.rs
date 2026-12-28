@@ -252,7 +252,8 @@ impl Mock {
         }
         match packet["action"].as_str().unwrap() {
             "select" => self.selection.clone(),
-            "read" => self.snapshot.clone(),
+            "read" | "directory" => self.snapshot.clone(),
+            "verify-row" => json!({"verified":true,"recipient":packet["recipient"]}),
             "observe-private-state" => self.private_state.clone().unwrap_or_else(|| {
                 let name = &packet["contacts"][0];
                 let snap = self.receipt.clone().unwrap_or_else(|| json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":[[1,2,3]],"directions":["incoming"],"questions":["旧问题"]}));
@@ -356,6 +357,9 @@ impl Fixture {
                         let _ = gate.started.send(());
                         // When the operation is canceled, the receiver is dropped.
                         gate.release.await.unwrap();
+                    }
+                    if reply["cancelled"] == true {
+                        return Err(PersonaError::bad("已取消本条消息，未发送"));
                     }
                     Ok(reply)
                 })
@@ -773,6 +777,144 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
         .all(|send| send["window"]["sendMode"] == "session"));
     assert_eq!(sends[1]["text"], "开会的内容是智能体大赛");
     assert_eq!(sends[3]["recipient"], "Alex Chen");
+}
+
+#[tokio::test]
+async fn directory_stop_only_cancels_a_scan_and_releases_the_window() {
+    let f = Arc::new(Fixture::new());
+    let view = f.connect().await;
+    let stop = json!({"action":"directory-stop","directoryId":view["directoryId"]});
+    let scan =
+        json!({"action":"directory-sync","confirmed":true,"directoryId":view["directoryId"]});
+    let (entered, release) = f.gate("directory");
+    let worker = f.clone();
+    let pending = tokio::spawn(async move { worker.action(scan).await });
+    entered.await.unwrap();
+    assert!(f
+        .action(json!({"action":"directory-stop","directoryId":"stale"}))
+        .await
+        .is_err());
+    f.action(stop.clone()).await.unwrap();
+    assert!(pending.await.unwrap().is_err());
+    assert!(release.send(()).is_err());
+    assert_eq!(
+        f.service.view("owner", "persona")["directoryRows"],
+        view["directoryRows"]
+    );
+    let (entered, release) = f.gate("read");
+    let worker = f.clone();
+    let pending =
+        tokio::spawn(async move { worker.action(json!({"action":"check-windows"})).await });
+    entered.await.unwrap();
+    f.action(stop).await.unwrap();
+    release.send(()).unwrap();
+    assert!(pending.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn directory_respects_grant_scope_ambiguity_pause_and_delivery_identity() {
+    let f = Fixture::new();
+    let row = json!({"key":"8.2","name":"合成会话","time":"16:02","preview":"摘要","pinned":false});
+    f.mock.lock().unwrap().snapshot =
+        json!({"status":"已连接","rows":[row],"complete":true,"restored":true});
+    let view = f.connect().await;
+    let grant = &view["directoryId"];
+    let target = json!({"action":"directory-read","directoryId":grant,"rowKey":"8.2","recipient":"合成会话"});
+    assert!(f.action(target.clone()).await.is_err());
+    assert!(f
+        .action(json!({"action":"directory-sync","directoryId":grant}))
+        .await
+        .is_err());
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    let current = f
+        .action(json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1}))
+        .await
+        .unwrap();
+    assert_ne!(current["directoryId"], *grant);
+    assert!(f.action(target.clone()).await.is_err());
+    let mut target = target;
+    target["directoryId"] = current["directoryId"].clone();
+    let sync =
+        json!({"action":"directory-sync","directoryId":current["directoryId"],"confirmed":true});
+    assert_eq!(
+        f.action(sync.clone()).await.unwrap()["directoryComplete"],
+        true
+    );
+    f.mock.lock().unwrap().receipt =
+        Some(json!({"recipient":"合成会话","verified":true,"messages":[{"text":"你好"}]}));
+    assert_eq!(
+        f.action(target.clone()).await.unwrap()["messages"][0]["text"],
+        "你好"
+    );
+    f.mock.lock().unwrap().receipt = None;
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["合成会话"],"groups":[]}})).await.unwrap();
+    let mut message = target.clone();
+    message["action"] = json!("directory-send");
+    message["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    message["text"] = json!("回复");
+    assert_eq!(f.action(message.clone()).await.unwrap()["state"], "sent");
+    assert_eq!(f.action(message.clone()).await.unwrap()["paused"], true);
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|v| v["action"] == "send")
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.service.view("owner", "persona")["pausedConversations"],
+        json!(["合成会话"])
+    );
+    assert_eq!(
+        f.service.view("owner", "persona")["directoryRows"][0]["preview"],
+        "回复"
+    );
+    let mut resume = target.clone();
+    resume["action"] = json!("directory-resume");
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    {
+        f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"其他会话"}));
+        assert!(f.action(resume.clone()).await.is_err());
+        assert_eq!(
+            f.service.view("owner", "persona")["pausedConversations"],
+            json!(["合成会话"])
+        );
+        f.mock.lock().unwrap().receipt = None;
+    }
+    assert_eq!(
+        f.action(resume).await.unwrap()["pausedConversations"],
+        json!([])
+    );
+    f.mock.lock().unwrap().send_receipt = Some(json!({"cancelled":true}));
+    message["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    let cancelled = f.action(message.clone()).await.unwrap();
+    assert_eq!(cancelled["state"], "failed");
+    assert_eq!(cancelled["paused"], false);
+    let mut same_name = row.clone();
+    same_name["key"] = json!("9.3");
+    f.mock.lock().unwrap().snapshot["rows"] = json!([row, same_name]);
+    assert_eq!(
+        f.action(sync).await.unwrap()["directoryRows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(f.action(target).await.is_err());
+    assert!(f.action(message).await.is_err());
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|v| v["action"] == "send")
+            .count(),
+        2 // one verified send and one cancelled native confirmation
+    );
 }
 
 #[tokio::test]

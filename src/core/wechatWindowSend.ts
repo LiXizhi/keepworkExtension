@@ -138,6 +138,7 @@ function Invoke-WindowChat($packet) {
     $visible=[WxWindow]::IsWindowVisible($handle)
     $minimized=[WxWindow]::IsIconic($handle)
     try {
+        if ($packet.rowKey) { Assert-WxTarget $packet $true }
         if ($packet.action -eq 'read-chat') { return Read-ChatWindow $packet }
         try { return Send-WindowMessage $packet }
         catch {
@@ -199,7 +200,7 @@ function Test-RecipientTitle($root,$processId,[string]$recipient) {
         [String]::Equals($header.Current.Name,$recipient,[StringComparison]::Ordinal)
 }
 
-function Open-SendRecipient($grant,[string]$recipient) {
+function Open-SendRecipient($grant,[string]$recipient,$rowKey=$null) {
     $root=Get-SendRoot $grant
     if (Test-RecipientTitle $root $grant.pid $recipient) { return }
     $sessions=Find-SessionList $root
@@ -210,6 +211,7 @@ function Open-SendRecipient($grant,[string]$recipient) {
     if ($row.Current.IsOffscreen -or $row.Current.ProcessId -ne $grant.pid -or
         $row.Current.ControlType -ne [Windows.Automation.ControlType]::ListItem -or
         ![string]::Equals((Read-Row $row).name,$recipient,[StringComparison]::Ordinal)) { throw 'send-target' }
+    if ($rowKey -and ($row.GetRuntimeId() -join '.') -cne $rowKey) { throw 'send-target' }
     try { Click-SendElement $grant $row } catch { throw 'send-target' }
     $readyBy=[DateTime]::UtcNow.AddSeconds(3)
     do {
@@ -650,7 +652,7 @@ function Send-WindowMessage($packet) {
                 $recipient=Get-ChatRecipient (Get-SendRoot $grant) $grant.pid $requested
                 break
             } catch {
-                if ($_.Exception.Message -notin 'chat-target','send-target','chat-ambiguous') { throw }
+                if ($packet.rowKey -or $_.Exception.Message -notin 'chat-target','send-target','chat-ambiguous') { throw }
                 if ($_.Exception.Message -eq 'chat-ambiguous' -or [DateTime]::UtcNow -ge $readyBy) {
                     $recipient=Open-SendRecipientFromSearch $grant $requested $message
                     $confirmedSearch=$true
@@ -660,11 +662,13 @@ function Send-WindowMessage($packet) {
             Start-Sleep -Milliseconds 150
         }
         $matchedAlias=![string]::Equals($recipient,$requested,[StringComparison]::Ordinal)
+        if ($packet.rowKey -and $matchedAlias) { throw 'send-target' }
         if (!$confirmedSearch -and ($matchedAlias -or $grant.sendMode -isnot [string] -or $grant.sendMode -cne 'session')) {
             Confirm-WindowMessage $recipient $message $grant
             Enter-SendWindow $grant
         }
-        if (!$confirmedSearch) { Open-SendRecipient $grant $recipient }
+        if ($packet.rowKey) { Assert-WxTarget $packet $false }
+        if (!$confirmedSearch) { Open-SendRecipient $grant $recipient $packet.rowKey }
     }
     $view=Get-SendView $grant $recipient
     $previewId=$null; $quoted=$null
@@ -677,6 +681,7 @@ function Send-WindowMessage($packet) {
     if ($draft.Length -ne 0 -and ![string]::Equals($draft,$message,[StringComparison]::Ordinal)) { throw 'send-draft' }
     $before=Get-MessageEvidence $view $message $quoted
     Assert-WechatKeyboardIdle
+    if ($packet.rowKey) { Assert-WxSelected $packet }
     if ($draft.Length -eq 0) { Set-SendEditorText $view.editor $message }
     if ($null -ne $request.typingEvent) { [WxTyping]::ManualReview=$true }
     Assert-WechatKeyboardIdle
@@ -691,6 +696,7 @@ function Send-WindowMessage($packet) {
         if (!(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $recipient) -or
             ![string]::Equals((Get-SendEditorText $checked.editor),$message,[StringComparison]::Ordinal)) { throw 'send-review' }
     }
+    if ($packet.rowKey) { Assert-WxSelected $packet }
     Click-SendElement $grant $checked.send
     # After button-down, a lost receipt must never result in another click.
     try {

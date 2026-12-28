@@ -355,7 +355,12 @@ async fn post_action_inner(
                 .wechat
                 .request(owner, id, input, || store.contains_persona(owner, id))
                 .await?;
-            store.notify(owner);
+            if !input["action"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("directory-"))
+            {
+                store.notify(owner);
+            }
             Ok(result)
         }
         "sales" => Err(PersonaError::unsupported("本机 Rust 服务尚未提供自主销售")),
