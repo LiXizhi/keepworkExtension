@@ -1,5 +1,13 @@
 # Long-lived AIChat Agents
 
+### WeCom CLI
+
+Choose WeCom in the persona sidebar. The primary persona advertises `wecomCliVersion: 1`. If the CLI is missing and GET advertises `installVersion: 1`, the user's click triggers POST with `{version:1,action:"install",installVersion:1}` before a session exists. The helper verifies the pinned npm archive and binary version before activating it under its private tools folder. No global Node installation is required. Older clients can continue using an existing CLI.
+
+The Rust helper invokes the executable directly with `WECOM_CLI_CONFIG_DIR` scoped to the origin and owner. QR authorization uses `auth init --noninteractive --no-browser --output-qrcode` and requires an intelligent bot binding. It runs only on a separate user action. Disconnect removes the dedicated profile's local credentials. The user's global CLI profile is unchanged.
+
+GET `/agents/personas/default-persona/wecom-cli` returns status and an opaque session. POST requires `version: 1`, the session and an action. Use `login` or `disconnect` for authorization. The actions `groups`, `search` with query and `history` with conversation invoke `chat groups list`, `contact users search` and `chat messages list`. Pass `more: true` for the next page of the same time range. Group discovery and history cover up to seven days. The enterprise may restrict these APIs independently of login. For `send`, provide conversation, requestId and text. Only handles returned in this session are valid. The helper calls `message send` once and never retries ambiguous results.
+
 ### Visible WeChat messages on Windows and Mac
 
 Click a preview and choose **读取可见消息** to switch chats and inspect up to 20 complete text bubbles from the current window. Switching may mark a chat read. Text recognition can be inaccurate. No image, file, voice or full history import is provided. The model can use this text when you explicitly request a draft.

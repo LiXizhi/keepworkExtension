@@ -81,6 +81,10 @@ pub(crate) async fn handle_inner(
                 .unwrap_or(i64::MAX);
             Ok(ok_json(&store.read(&owner, id, before)?))
         }
+        ("GET", Some(id), Some("wecom-cli")) => {
+            store.require(&store.lock(), &owner, id)?;
+            Ok(ok_json(&store.wecom.action(store, &owner, id, &Value::Null).await?))
+        }
         ("GET", Some(id), Some("wechat")) => {
             store.read(&owner, id, i64::MAX)?;
             let mut view = store.wechat.view(&owner, id);
@@ -110,7 +114,7 @@ pub(crate) async fn handle_inner(
                 .map_err(|error| error.into_persona_error())
         }
         ("POST", Some(id), Some(action)) => {
-            if matches!(action, "feishu-preview" | "feishu-settings") {
+            if matches!(action, "feishu-preview" | "feishu-settings" | "wecom-cli") {
                 // Neither action needs the persona chat, receipts or inbox.
                 store.require(&store.lock(), &owner, id)?;
             } else {
@@ -152,6 +156,7 @@ async fn post_action_inner(
     let agent_root = || store.agent_root(owner, id).unwrap_or_default();
     let agent_prompt = || store.persona_prompt(owner, id).unwrap_or_default();
     match action {
+        "wecom-cli" => store.wecom.action(store, owner, id, input).await,
         "messages" => store.submit(&state.presence, owner, id, input),
         "clear" => store.clear(owner, id),
         "read" => store.mark_read(owner, id),
