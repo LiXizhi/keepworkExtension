@@ -3,6 +3,15 @@
 use super::*;
 use super::{cli::*, dingtalk::*, feishu::*, inbox::*, policy::*, service::*};
 
+const DINGTALK_LISTENER_OCCUPIED: &str = "DINGTALK_LISTENER_OCCUPIED";
+
+fn dingtalk_listener_occupied() -> MessageError {
+    MessageError {
+        code: Some(DINGTALK_LISTENER_OCCUPIED),
+        ..MessageError::bad("已有个人消息桥正在监听此身份，或存在个人事件订阅。请确认其他监听已停止，再点击“启动自动回复”。")
+    }
+}
+
 struct DingStart<'a> {
     owner: &'a str,
     agent: &'a str,
@@ -1210,7 +1219,10 @@ impl MessagingService {
             }
             let (channel, root) = match inner.runs.get(id) {
                 Some(run) => {
-                    if expected.is_some_and(|generation| generation != run.generation) {
+                    // A queued resume must respect a stop while another account was starting.
+                    if (!clear_stale_subscriptions && !run.binding.enabled)
+                        || expected.is_some_and(|generation| generation != run.generation)
+                    {
                         return Ok(());
                     }
                     if let (Some(actor), Some((root, _))) = (&responder, &identity) {
@@ -1323,6 +1335,7 @@ impl MessagingService {
         }
         if let Err(error) = result {
             let closed = inner.closed;
+            let occupied = error.code == Some(DINGTALK_LISTENER_OCCUPIED);
             let needs_repair = error.message == FEISHU_MONTH_LIMIT
                 || needs_repair_text(&error.message)
                 || inner.runs.get(id).is_some_and(|run| {
@@ -1338,15 +1351,20 @@ impl MessagingService {
                 }
                 run.identity = String::new();
                 run.owns_identity = false;
-                run.error = error.message.clone();
-                if needs_repair {
+                if occupied {
+                    // Passive retries cannot clear subscriptions. Leave only this
+                    // binding off until the user explicitly starts it again.
+                    run.binding.enabled = false;
+                    halt_runtime(run);
+                } else if needs_repair {
                     run.status = "error".into();
                 }
+                run.error = error.message.clone();
             }
             if let Some(identity) = released {
                 inner.identities.remove(&identity);
             }
-            if !needs_repair {
+            if !occupied && !needs_repair {
                 drop(inner);
                 self.schedule_reconnect(id);
                 return Err(error);
@@ -1524,9 +1542,7 @@ impl MessagingService {
                 }
             }
             if dingtalk_has_local_bus_conflict(&status) {
-                return Err(MessageError::bad(
-                    "已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅",
-                ));
+                return Err(dingtalk_listener_occupied());
             }
             if clear_stale_subscriptions && dingtalk_has_blocking_subscriptions(&status) {
                 const SETTLE_DELAYS_MS: [u64; 3] = [0, 600, 1000];
@@ -1572,9 +1588,7 @@ impl MessagingService {
             if dingtalk_has_local_bus_conflict(&status)
                 || dingtalk_has_blocking_subscriptions(&status)
             {
-                return Err(MessageError::bad(
-                    "已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅",
-                ));
+                return Err(dingtalk_listener_occupied());
             }
             // Some DWS versions only expose the organization's user ID.
             // Direct messages also need a verified open ID before the first event.

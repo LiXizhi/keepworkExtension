@@ -14,6 +14,245 @@ const firstWindow = {hwnd:'2033', pid:1234, started:'1'};
 const replacementWindow = {hwnd:'2033', pid:1234, started:'2'};
 const sampleRows = [{name:'Fixture contact', preview:'Fixture preview', time:'12:30', pinned:false}];
 
+test('Windows directory uses grant-scoped row IDs, explicit sync and idempotent sends',async t=>{
+    const home=fs.mkdtempSync(path.join(os.tmpdir(),'wechat-directory-'));
+    t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+    let sends=0,reads=0,scan;
+    const rows=[{...sampleRows[0],key:'8.1'}];
+    const instance=new PersonaWechat(home,()=>{},undefined,undefined,{
+        sendGrantVersion:1,chatReadVersion:1,
+        select:async()=>({...firstWindow,chatReadVersion:1}),
+        read:async()=>({status:'已连接',rows}),
+        directory:async()=>scan??({rows:[...rows,{...rows[0],key:'8.2',name:'Group'}],complete:true,restored:true}),
+        readChat:async(w,recipient,sig,key,images,context)=>{
+            reads++;assert.equal(key,'8.2');
+            assert.deepEqual(context,reads===1?['','8.1','8.2','','']:undefined);
+            return {verified:true,recipient,messages:[{text:'Hello'}]};
+        },
+        send:async(w,name,value,sig,key)=>{
+            sends++;assert.equal(key,'8.2');
+            return '微信「'+name+'」中已核实本次发出的消息：'+value;
+        }
+    });
+    const state=await instance.request('owner','me','connect-windows',undefined,undefined,false,1,1,1);
+    const ask=(action,extra={})=>instance.directoryRequest('owner','me',{action:'directory-'+action,directoryId:state.directoryId,...extra});
+    assert.equal(state.windowsDirectoryVersion,1);
+    await assert.rejects(ask('sync'),/确认/);
+    const next=await ask('sync',{confirmed:true});
+    assert.equal(next.directoryRows.length,2);
+    const target={rowKey:'8.2',recipient:'Group'};
+    await ask('read',{...target,rowContext:['forged']});
+    scan={rows:[],complete:false,restored:false,notice:'检测到键鼠操作。'};
+    await assert.rejects(ask('sync',{confirmed:true}),/键鼠操作。已保留上次结果/);
+    scan={rows:[rows[0],rows[0]],complete:true,restored:true};
+    await assert.rejects(ask('sync',{confirmed:true}),/标识重复/);
+    scan={rows,complete:false,restored:false,notice:'中途停止'};
+    const partial=await ask('sync',{confirmed:true});
+    assert.equal(partial.directoryComplete,false);
+    assert.equal(partial.directoryNotice,'中途停止');
+    assert.deepEqual(partial.directoryRows,next.directoryRows);
+    await assert.rejects(ask('read',{...target,rowKey:'8.1'}));
+    await assert.rejects(ask('read',{...target,directoryId:'expired'}));
+    assert.equal((await ask('read',target)).messages[0].text,'Hello');
+    assert.equal(reads,2);
+    const msg={...target,requestId:require('node:crypto').randomUUID(),text:'Reply'};
+    for(let i=0;i<2;i++)assert.equal((await ask('send',msg)).state,'sent');
+    assert.equal(sends,1);
+    const checked=await instance.request('owner','me','check-windows',undefined,undefined,false,1,1,1);
+    assert.equal(checked.directoryRows.length,2);
+    assert.equal(checked.directoryRows.find(row=>row.key==='8.2').preview,'Reply');
+    await instance.request('owner','me','unbind');
+    await assert.rejects(ask('read',target));
+});
+
+test('Windows directory requires the selected row id as well as the title',{skip:process.platform!=='win32'},()=>{
+    const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
+    const script=source.slice(source.indexOf('function Get-WxRowKey('),source.indexOf('function Get-WxPage('))+
+        source.slice(source.indexOf('function Assert-WxSelected('),source.indexOf('function Assert-WxTarget('));
+    const fixture=`
+        $ErrorActionPreference='Stop'
+        Add-Type -AssemblyName UIAutomationClient
+        function Get-SendRoot($grant){return 1}
+        function Test-RecipientTitle($root,$processId,$name){return $true}
+        function Read-Row($item){return @{name='Test'}}
+        function Find-SessionList($root){return $script:list}
+        $script:row=[pscustomobject]@{Current=@{ProcessId=7;IsOffscreen=$false}}
+        $script:row | Add-Member ScriptMethod GetRuntimeId {return @(4,2)}
+        $script:row | Add-Member ScriptMethod TryGetCurrentPattern {
+            param($pattern,[ref]$selection)
+            $selection.Value=@{Current=@{IsSelected=$script:selected}}
+            return $true
+        }
+        $script:list=[pscustomobject]@{Current=@{ProcessId=7}}
+        $script:list | Add-Member ScriptMethod FindAll {return @($script:row)}
+        ${script}
+        $packet=@{window=@{pid=7};rowKey='4.2';recipient='Test'}
+        $script:selected=$true
+        Assert-WxSelected $packet
+        $script:selected=$false
+        try {Assert-WxSelected $packet;throw 'unselected row accepted'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
+        $script:selected=$true
+        $packet.rowKey='4.3'
+        try {Assert-WxSelected $packet;throw 'wrong id accepted'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
+        $script:row.Current.ClassName='mmui::ChatSessionCell'
+        $script:row.Current.AutomationId='session_item_Test'
+        $packet.rowKey=Get-WxRowKey $script:row
+        Assert-WxSelected $packet
+        $script:row.Current.AutomationId='session_item_Next'
+        try {Assert-WxSelected $packet;throw 'recycled cell accepted'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
+        'ok'
+    `;
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const out=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:fixture,windowsHide:true,encoding:'utf8',timeout:15000});
+    assert.equal(out.trim(),'ok');
+});
+
+test('Windows directory scans overlapping screens without opening chats and restores a middle viewport',{skip:process.platform!=='win32'},()=>{
+    const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
+    const script=source.slice(source.indexOf('function Get-WxPageOffset('),source.indexOf('function Assert-WxTarget('));
+    const fixture=`
+        $ErrorActionPreference='Stop'
+        class WxWindow {
+            static [uint32] InputTick(){return 0}
+            static [bool] $interrupted
+            static [IntPtr] GetForegroundWindow(){return [IntPtr]1}
+            static [bool] UserChanged([uint32]$value,[IntPtr]$handle){return [WxWindow]::interrupted}
+        }
+        function Resolve-Grant($grant){ return 1 }
+        function Get-WxPage($grant){
+            $rows=@(0..3|ForEach-Object{ $i=$_+$script:pos; @{name="Chat$i";key="3.$i";cut=$false;top=30*$_} })
+            if($script:shuffled -and $script:pos -eq 2){$rows[1].key='3.8'}
+            return @{rows=$rows;percent=-1;mark="page$script:pos";handle=[IntPtr]1}
+        }
+        function Move-WxPage($grant,$page,[int]$direction,$guard){
+            if($script:interrupt -and $script:pos -eq 2 -and $direction -lt 0){
+                [WxWindow]::interrupted=$true
+                throw 'scan-user'
+            }
+            if(!$script:blocked){$script:pos=[Math]::Max(0,[Math]::Min(8,($script:pos+$script:step*$direction)))}
+            Get-WxPage $grant
+        }
+        ${script}
+        $script:step=2
+        $script:pos=4
+        $script:interrupt=$true
+        $partial=Read-WxDirectory @{} $null
+        if($partial.complete -or $partial.restored -or $script:pos -ne 2 -or $partial.notice -notmatch '操作' -or
+           ($partial.rows.key -join ',') -ne '3.2,3.3,3.4,3.5,3.6,3.7'){throw "Lost rows on interruption: $($partial|ConvertTo-Json -Compress -Depth 3)"}
+        [WxWindow]::interrupted=$false
+        $script:interrupt=$false
+        $script:pos=4
+        $result=Read-WxDirectory @{} $null
+        if(!$result.complete -or !$result.restored -or $script:pos -ne 4 -or $result.rows.Count -ne 12){throw "Unexpected scan: $($result|ConvertTo-Json -Compress -Depth 3)"}
+        $script:blocked=$true
+        if((Read-WxDirectory @{} $null).complete){throw 'Blocked window was reported as complete'}
+        $script:blocked=$false
+        $script:shuffled=$true
+        if((Read-WxDirectory @{} $null).complete){throw 'Reordered rows were reported as complete'}
+        $script:shuffled=$false
+        $script:pos=3
+        $partial=Read-WxDirectory @{} $null
+        if($partial.complete -or $partial.restored -or $script:pos -ne 2 -or $partial.rows.Count -ne 12){throw 'Overshot initial position'}
+        $script:step=4
+        $script:pos=0
+        $partial=Read-WxDirectory @{} $null
+        if($partial.complete -or $partial.rows.Count -ne 4 -or $partial.notice -notmatch '跳行'){throw 'Unverified gap'}
+        $script:step=2
+        $target=Read-WxDirectory @{} @{key='3.11';name='Chat11'}
+        if($target.name -ne 'Chat11' -or $script:pos -ne 8){throw 'Target was not located'}
+        'ok'
+    `;
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const out=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:fixture,windowsHide:true,encoding:'utf8',timeout:15000});
+    assert.equal(out.trim(),'ok');
+});
+
+test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores a clipped viewport',{skip:process.platform!=='win32'},()=>{
+    const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
+    const scan=source.slice(source.indexOf('function Read-Row('),source.indexOf('function Restore-WxReadWindow('))
+        .replace('[Windows.Automation.AutomationElement]::FromHandle($handle)','$script:list');
+    const fixture=`
+        $ErrorActionPreference='Stop'
+        Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+        class WxWindow {
+            static [int] $position=143
+            static [int] $generation
+            static [bool] IsWindowVisible([IntPtr]$h){return $true}
+            static [bool] IsIconic([IntPtr]$h){return $false}
+            static [IntPtr] GetForegroundWindow(){return [IntPtr]7}
+            static [uint32] InputTick(){return 0}
+            static [bool] UserChanged([uint32]$tick,[IntPtr]$h){return $false}
+            static [bool] WheelList([IntPtr]$h,[int]$x,[int]$y,[int]$units){
+                if($h -ne [IntPtr]7){throw 'wrong window'}
+                if([WxWindow]::position -eq 3475 -and $units -lt 0){[WxWindow]::generation=1}
+                [WxWindow]::position=[Math]::Max(0,[Math]::Min(3475,[int]([WxWindow]::position+$units/2)))
+                return $true
+            }
+        }
+        function Resolve-Grant($grant){return [IntPtr]7}
+        function Find-SessionList($root){return $root}
+        function Start-Sleep($Milliseconds){}
+        $script:list=[pscustomobject]@{Current=@{ProcessId=12;ClassName='mmui::XTableView';BoundingRectangle=[Windows.Rect]::new(0,0,240,555)}}
+        $script:list | Add-Member ScriptMethod TryGetCurrentPattern {return $false}
+        $script:list | Add-Member ScriptMethod FindAll {
+            foreach($index in 61..0){
+                $y=$index*65-[WxWindow]::position
+                if($y -gt 555 -or $y -lt -65){continue}
+                $title=if($index -eq 51){'Chat2'}else{"Chat$index"}
+                $item=[pscustomobject]@{slot=($index%10);Current=@{ProcessId=12;ClassName='mmui::ChatSessionCell'
+                    Name=$title;AutomationId='session_item_'+$title;IsOffscreen=$false
+                    BoundingRectangle=[Windows.Rect]::new(0,$y,240,65)}}
+                $item | Add-Member ScriptMethod GetRuntimeId {return @(4,[WxWindow]::generation,$this.slot)}
+                $item
+            }
+        }
+        ${scan}
+        $grant=@{pid=12}
+        $result=Read-WxDirectory $grant $null
+        if(!$result.complete -or !$result.restored -or [WxWindow]::position -ne 143){throw "Incomplete scan: $($result.notice)"}
+        if($result.rows.Count -ne 62 -or @($result.rows.key|Sort-Object -Unique).Count -ne 62){throw 'lost recycled cells'}
+        if($result.rows[0].name -ne 'Chat0' -or $result.rows[61].name -ne 'Chat61'){throw 'wrong order'}
+        if(@($result.rows|Where-Object {$_.name -eq 'Chat2'}).Count -ne 2){throw 'merged duplicate names'}
+        if($result.rows[2].key -cne (Get-WxPage $grant).rows[0].key){throw 'stale restored row key'}
+        function Request-Row([int]$n){
+            $keys=@(-2..2 | ForEach-Object { $i=$n+$_; if($i -ge 0 -and $i -lt 62){$result.rows[$i].key}else{''} })
+            return @{action='read-chat';window=$grant;recipient=$result.rows[$n].name;rowKey=$result.rows[$n].key;rowContext=$keys}
+        }
+        foreach($n in 12,17,48,61,0){
+            $packet=Request-Row $n
+            Assert-WxTarget $packet $true
+            $current=@((Get-WxPage $grant).rows | Where-Object {$_.name -ceq $packet.recipient})
+            if($current.Count -ne 1 -or $current[0].cut -or $packet.rowKey -cne $current[0].key){throw 'stale or clipped locator'}
+        }
+        [WxWindow]::position=910
+        $packet=Request-Row 17
+        Assert-WxTarget $packet $true
+        if($packet.rowKey -ceq $result.rows[17].key){throw 'visible recycled row not pinned'}
+        foreach($case in 'forged','moved','missing','send','resume','wrong-name'){
+            $packet=Request-Row 17
+            switch($case){
+                'forged' { $packet.rowKey=$result.rows[18].key }
+                'moved' { $packet.rowContext[1]=$result.rows[12].key }
+                'missing' { $packet.Remove('rowContext') }
+                'send' { $packet.action='send' }
+                'resume' { $packet.action='verify-row' }
+                'wrong-name' { $packet.recipient='Chat18' }
+            }
+            try {Assert-WxTarget $packet $true; throw "unsafe rebind: $case"}catch{if($_.Exception.Message -notin 'chat-target','chat-row-changed'){throw}}
+        }
+        'ok'
+    `;
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const out=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:fixture,windowsHide:true,encoding:'utf8',timeout:15000});
+    assert.equal(out.trim(),'ok');
+});
+
 test('hidden WeChat notifications only attribute complete names from a balloon caption', {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
     const start = wechatWindowScript.indexOf('function Get-WechatNoticeKey(');
@@ -716,6 +955,16 @@ test('native chat receipts require an offered and granted read permission and a 
     response = good;
     assert.deepEqual(await windowsWechat.readChat(grant,'定邦'),good);
     assert.deepEqual(seen.at(-1),{action:'read-chat',window:grant,recipient:'定邦'});
+    response = {...firstWindow,chatReadVersion:1,imagePreview:true};
+    assert.equal((await windowsWechat.select('fixture',false,true)).imagePreview,undefined);
+    const imageGrant=await windowsWechat.select('fixture',false,true,true);
+    assert.equal(seen.at(-1).offerImagePreview,true);
+    assert.equal(imageGrant.imagePreview,true);
+    response=good;
+    await windowsWechat.readChat(imageGrant,'叶定邦',undefined,undefined,true);
+    assert.equal(seen.at(-1).includeImagePreviews,undefined);
+    await windowsWechat.readChat(imageGrant,'叶定邦',undefined,'sample',true);
+    assert.equal(seen.at(-1).includeImagePreviews,true);
 });
 
 test('keyboard activity defers WeChat before activation or dispatch, never after button-down',
@@ -839,6 +1088,16 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(row.attempts, 1);
         assert.equal(row.writes, name === 'same-draft' ? 0 : 1);
     }
+    for (const name of ['lost-click-ack','offscreen-tail','separator-tail','transient-view','hidden-button']) {
+        const row = cases[name];
+        assert.equal(row.verified, true, name + ' ' + row.error);
+        assert.equal(row.recipient, 'Fixture contact');
+        assert.equal(row.text, 'same literal');
+        assert.equal(row.draft, '');
+        assert.equal(row.writes, 1, name);
+        assert.equal(row.clicks, 1, name);
+        assert.equal(row.attempts, 1, name);
+    }
     assert.equal(cases.alias.recipient, 'Full Fixture contact');
     assert.equal(cases['search-contact'].recipient, 'Full Fixture contact');
     assert.equal(cases['search-contact'].clicks, 1);
@@ -900,7 +1159,8 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(cases[name].attempts, 1, name);
     }
     assert.equal(cases['wrong-draft'].writes, 0);
-    for (const name of ['unknown-after-down','no-new-message','recycled-id']) {
+    for (const name of ['unknown-after-down','no-new-message','recycled-id','failed-tail','pending-tail',
+        'editor-not-cleared','chat-changed','list-changed','different-tail']) {
         const row = cases[name];
         assert.equal(row.verified, false, name);
         assert.equal(row.error, 'send-unverified', name);
@@ -909,15 +1169,59 @@ test('Qt send clicks only the verified button once and requires a new matching m
     }
 });
 
+test('WeChat preview crop excludes group labels, rejects clipped or unaligned rows and bounds HiDPI thumbnails',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript}=require('../src/core/wechatWindowScript.ts');
+    const crop=wechatWindowScript.match(/^  public static string CropPreview\(.*?^  \}/ms)?.[0];
+    assert.ok(crop);
+    const script=`
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -ReferencedAssemblies System.Drawing.dll -TypeDefinition @'
+using System;
+public static class PreviewFixture {
+${crop}
+}
+'@
+foreach($mode in 'incoming','outgoing','clipped','wrong-side','empty','hidpi') {
+    $out=$mode -in 'outgoing','hidpi'
+    $scale=if($mode -eq 'hidpi'){2}else{1}
+    $bitmap=[Drawing.Bitmap]::new((320*$scale),(170*$scale))
+    $g=[Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $g.ScaleTransform($scale,$scale)
+        $g.Clear($(if($out){[Drawing.Color]::Black}else{[Drawing.Color]::White}))
+        if($mode -ne 'empty'){
+            $x=if($mode -eq 'clipped'){0}elseif($out -or $mode -eq 'wrong-side'){112}else{8}
+            $g.FillRectangle([Drawing.Brushes]::Red,$x,5,72,15)
+            $g.FillRectangle([Drawing.Brushes]::RoyalBlue,$x,30,200,125)
+        }
+    } finally { $g.Dispose() }
+    try { $url=[PreviewFixture]::CropPreview($bitmap,$out,(96*$scale)) } finally { $bitmap.Dispose() }
+    if(!$url) { "$mode none"; continue }
+    $stream=[IO.MemoryStream]::new([Convert]::FromBase64String($url.Split(',')[1]))
+    $image=[Drawing.Bitmap]::FromStream($stream)
+    try { "$mode $($image.Width)x$($image.Height)" } finally { $image.Dispose(); $stream.Dispose() }
+}`;
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const {execFileSync}=require('node:child_process');
+    const result=execFileSync(shell,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],
+        {encoding:'utf8',timeout:15000,windowsHide:true});
+    assert.deepEqual(result.trim().split(/\r?\n/),['incoming 200x125','outgoing 200x125','clipped none',
+        'wrong-side none','empty none','hidpi 320x200']);
+});
+
 test('native chat read requires separate consent and returns stable visible text and image markers from a single matching chat',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
-    const functions = ['Read-Row','Get-ChatRecipient','Find-ChatTranscript','Get-ChatBubbles','Read-ChatWindow'];
+    const functions = ['Read-Row','Get-ChatRecipient','Find-ChatTranscript','Get-ChatBubbles','Read-ChatWindow','Add-ChatImagePreviews',
+        'Find-WxTargetRow','Assert-WxTarget','Invoke-WindowChat','Restore-WxReadWindow','Assert-WechatKeyboardIdle','Enter-SendWindow','Open-WechatTrayWindow'];
     const selected = functions.map(name => {
         const match = wechatWindowScript.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'));
         assert.ok(match, name);
         return match[0];
     }).join('\n').replaceAll('[Windows.Automation.Automation]::Compare', '[FixtureUia]::Compare')
+        .replaceAll('[Environment]::OSVersion.Version.Build','19045')
         .replaceAll('[DateTime]::UtcNow','[FixtureUia]::now');
     const fixture = fs.readFileSync(path.join(__dirname,'fixtures/wechat-qt-read-chat.ps1'),'utf8');
     const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
@@ -932,6 +1236,41 @@ test('native chat read requires separate consent and returns stable visible text
             JSON.stringify(cases[name]));
     }
     assert.doesNotMatch(output, /Unrelated private text|off-screen|wrong PID|quote metadata/);
+    assert.deepEqual(cases.directions.value?.messages,[
+        {text:'第一条',direction:'outgoing'}, {text:'第二条',direction:'incoming'}, {text:'[图片]'}
+    ],JSON.stringify(cases.directions));
+    assert.equal(cases.directions.switches,0);
+    const preview=cases['image-ok'];
+    assert.equal(preview.captures,1,JSON.stringify(preview));
+    assert.deepEqual(preview.value.messages,[
+        {text:'[图片]',direction:'outgoing'},
+        {text:'[图片]',direction:'incoming',imagePreview:'data:image/jpeg;base64,/9j/fixture'}
+    ]);
+    for(const name of ['image-denied','image-legacy','image-tool','image-unknown']){
+        assert.equal(cases[name].captures,0,name);
+        assert.equal(cases[name].value.messages[1].imagePreview,undefined);
+    }
+    assert.equal(cases['image-out'].value.messages[1].imagePreview,undefined);
+    assert.equal(cases['image-moved'].error,'chat-changed');
+    assert.equal(cases['image-moved'].value,null);
+    assert.equal(cases['image-limit'].captures,6);
+    for (const name of ['minimized','tray']) {
+        const row=cases[name];
+        assert.equal(row.error,null,JSON.stringify(row));
+        assert.equal(row.wakes,1);
+        assert.equal(row.foreground,9);
+        assert.ok(row.pages>0);
+        assert.deepEqual(row.value.messages,cases.directions.value.messages);
+    }
+    assert.equal(cases.directory.wakes,1);
+    assert.equal(cases.directory.value.rows[0].key,'sample');
+    assert.equal(cases['hidden-no-grant'].wakes,0);
+    for(const [name,error] of Object.entries({'hidden-no-grant':'chat-permission','blocked-tray':'window-in-tray',
+            'stale-key':'chat-target',replaced:'gone'})) {
+        assert.equal(cases[name].error,error,name);
+        assert.equal(cases[name].reads,0,name);
+        assert.equal(cases[name].value,null,name);
+    }
     assert.equal(cases.suffix.switches,1);
     assert.equal(cases.exact.switches,0);
     for (const name of ['no-grant','string-grant','bool-grant','forged-grant']) {
@@ -1112,6 +1451,7 @@ function Resolve-Grant($grant) {
     $grant.hwnd
 }
 function Get-ShellTrayRoot { @{Current=@{NativeWindowHandle=10;ProcessId=8}} }
+function Assert-WechatKeyboardIdle {}
 function Open-WechatTrayWindow { $script:usedUIA=$true; return $false }
 function Start-Sleep([int]$Milliseconds) { [WxWindow]::Wait() }
 ${open}
@@ -1207,7 +1547,14 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
         $chat=$form.Controls['AllowChatRead']
         $script:hasChat=$null -ne $chat
         $script:initialChat=$script:hasChat -and $chat.Checked
+        $images=$form.Controls['AllowImagePreview']
+        $script:hasImages=$null -ne $images
+        if ($images) {
+            if (!$images.Checked -or !$chat.Checked) { throw 'both read options should start checked' }
+            if ($scenario -eq 'grant-chat') { $images.Checked=$false }
+        }
         if ($chat -and $scenario -eq 'grant-default') { $chat.Checked=$false }
+        if ($images -and !$chat.Checked -and $images.Enabled) { throw 'preview must follow chat read consent' }
         $script:hasOption=$null -ne $option
         $script:initiallyChecked=$script:hasOption -and $option.Checked
         if ($scenario -eq 'grant-target') {
@@ -1226,6 +1573,7 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
     if ($scenario -in 'grant-default','grant-session') { $request.offerSessionSend=$true }
     if ($scenario -eq 'grant-target') { $request.offerSessionSend=$true;$request.offerTargetDraft=$true }
     if ($scenario -in 'grant-default','grant-session','grant-chat') { $request.offerChatRead=$true }
+    if ($scenario -in 'grant-default','grant-session','grant-invalid','grant-chat') { $request.offerImagePreview=$true }
     if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session'; $request.offerChatRead='true'; $request.chatReadVersion=1 }
     $script:scans=0; $script:activations=0; $script:wakeAttempts=0
     $script:canApprove=$false
@@ -1239,7 +1587,7 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
       waitingText=$script:waitingText; waitingForWindow=$script:waitingForWindow; available=$script:available;
       needsSelection=$script:needsSelection; canApprove=$script:canApprove; hasOption=$script:hasOption;
       initiallyChecked=$script:initiallyChecked; sendMode=$packet.value.sendMode; hasChat=$script:hasChat; initialChat=$script:initialChat;
-      chatVersion=$packet.value.chatReadVersion; targetVersion=$packet.value.targetDraftVersion}
+      chatVersion=$packet.value.chatReadVersion; targetVersion=$packet.value.targetDraftVersion; hasImages=$script:hasImages; images=$packet.value.imagePreview}
 }
 ConvertTo-Json -InputObject @($cases) -Compress
 `;
@@ -1291,6 +1639,8 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.deepEqual(selections.map(row => row.hasChat), [false,true,true,false,true]);
     assert.deepEqual(selections.map(row => row.initialChat), [false,true,true,false,true]);
     assert.deepEqual(selections.map(row => row.chatVersion), [null,null,1,null,1]);
+    assert.deepEqual(selections.map(row => row.hasImages), [false,true,true,false,true]);
+    assert.deepEqual(selections.map(row => row.images), [null,null,true,null,null]);
     for (const [index, response] of result.entries()) {
         assert.equal(response.ok, index >= 6, response.error);
         assert.equal(response.wakeAttempts, ['late','missing','woken'].includes(response.name) ? 1 : 0, response.name);

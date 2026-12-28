@@ -2447,7 +2447,7 @@ async fn start_failures_classify_occupied_and_invalid_identities_without_live_cl
         (
             "occupied",
             json!({"identity":{"corp_id":"corp","user_id":"user"},"bus":{"live":{"consumers":[{"id":"other-listener"}]}}}),
-            "reconnecting",
+            "stopped",
         ),
         (
             "invalid-identity",
@@ -2496,7 +2496,7 @@ async fn start_failures_classify_occupied_and_invalid_identities_without_live_cl
         assert!(!error.message.is_empty());
         let view = f.service.view("binding").unwrap();
         assert_eq!(view["status"], expected, "{name}: {view}");
-        assert_eq!(view["autoReply"], true);
+        assert_eq!(view["autoReply"], expected != "stopped");
         assert_eq!(view["needsRepair"], expected == "error");
         assert_eq!(view["nextRetryAt"].is_number(), expected == "reconnecting");
         assert!(!view["error"].as_str().unwrap().is_empty());
@@ -2605,7 +2605,7 @@ fn dingtalk_stale_subscription_classification_guards_local_and_non_im_entries() 
 }
 
 #[tokio::test]
-async fn dingtalk_explicit_start_clears_stale_im_subscriptions_while_passive_resume_waits() {
+async fn dingtalk_blocked_resume_stops_until_one_explicit_start_clears_stale_im_subscriptions() {
     let _env_lock = ENV_LOCK.lock().await;
     struct CliOverride(Option<std::ffi::OsString>);
     impl Drop for CliOverride {
@@ -2706,7 +2706,21 @@ exit /b 1\r\n";
         !stopped_log.exists(),
         "passive resume must not call event stop"
     );
-    assert_eq!(f.service.view("binding").unwrap()["status"], "reconnecting");
+    let paused = f.service.view("binding").unwrap();
+    assert_eq!(paused["status"], "stopped", "{paused}");
+    assert_eq!(paused["autoReply"], false);
+    assert_eq!(paused["listening"], false);
+    assert_eq!(paused["transitioning"], false);
+    assert!(paused["nextRetryAt"].is_null());
+    assert!(!f.service.lock().runs["binding"].retrying);
+    assert!(f.service.lock().identities.is_empty());
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(f.service.home.join("bindings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved[0]["enabled"], false);
+    let generation = f.service.lock().runs["binding"].generation;
+    f.service.resume().await;
+    assert_eq!(f.service.lock().runs["binding"].generation, generation);
 
     // Explicit connect clears stale IM subscriptions and enters listening.
     f.service.start("binding").await.unwrap();
@@ -2714,7 +2728,10 @@ exit /b 1\r\n";
     let stopped = std::fs::read_to_string(&stopped_log).unwrap();
     let stopped_ids: Vec<&str> = stopped.lines().map(str::trim).collect();
     assert_eq!(stopped_ids, vec!["subId-at", "subId-o2o"]);
-    assert_eq!(f.service.view("binding").unwrap()["status"], "listening");
+    let listening = f.service.view("binding").unwrap();
+    assert_eq!(listening["status"], "listening");
+    assert_eq!(listening["autoReply"], true);
+    assert_eq!(listening["error"], "");
     f.service.close().await;
 }
 
@@ -4042,7 +4059,23 @@ exit /b 2
                 )
                 .await;
         } else {
-            pump_after_wait(&f.service).await;
+            // Date replies with a quoted message can also consult the model.
+            // Keep the delivery/recheck cases independent of a live endpoint.
+            crate::personas::MODEL_FIXTURE
+                .scope(
+                    |request| {
+                        let data: Value = serde_json::from_str(
+                            request["messages"][1]["content"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(data["question"], "今天几号？");
+                        let clock = data["clock"].as_str().unwrap();
+                        let date = clock.split_whitespace().next().unwrap();
+                        useful(&format!("今天是{date}。"))
+                    },
+                    pump_after_wait(&f.service),
+                )
+                .await;
         }
         {
             let mut inner = f.service.lock();

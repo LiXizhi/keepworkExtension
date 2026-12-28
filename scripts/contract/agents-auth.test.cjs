@@ -10,7 +10,7 @@ const h = require('./harness.cjs');
 const cli = path.join(__dirname, 'fixtures', 'cursor-auth.cjs');
 const owner = 'c'.repeat(32);
 
-async function fixture(t, initialState = '') {
+async function fixture(t, initialState = '', { engine = 'rust', enableQwen = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-cursor-auth-'));
   let daemon;
   t.after(async () => {
@@ -29,28 +29,35 @@ async function fixture(t, initialState = '') {
   fs.mkdirSync(workspace);
   fs.writeFileSync(state, initialState);
   const absent = path.join(directory, 'absent-cli');
-  const env = { KEEPWORK_CURSOR_PATH: cli, KEEPWORK_QWENWORK_PATH: cli, KEEPWORK_NODE_PATH: process.execPath,
+  const qoderCnCli = path.join(directory, 'qoderclicn.cjs');
+  fs.copyFileSync(cli, qoderCnCli);
+  const env = { KEEPWORK_CURSOR_PATH: cli, KEEPWORK_QODERCN_PATH: qoderCnCli, KEEPWORK_QODER_PATH: absent, KEEPWORK_NODE_PATH: process.execPath,
     KEEPWORK_CURSOR_AUTH_FIXTURE_STATE: state, KEEPWORK_CURSOR_AUTH_FIXTURE_FAILURE: failure,
     KEEPWORK_CURSOR_AUTH_FIXTURE_LOG: log, KEEPWORK_MCP_ROOT: workspace, KEEPWORK_MCP_REQUIRE_AUTH: '0' };
   for (const backend of ['CODEX', 'WORKBUDDY', 'COPILOT', 'CLAUDE', 'TRAE', 'QWEN', 'GEMINI', 'ANTIGRAVITY', 'KIMI', 'CODEBUDDY', 'OPENCODE', 'DEEPSEEK']) {
     env['KEEPWORK_' + backend + '_PATH'] = absent;
   }
-  daemon = await h.startRust({ env });
+  if (enableQwen) {
+    env.KEEPWORK_QWEN_PATH = path.join(directory, 'qwen-code.cjs');
+    fs.copyFileSync(cli, env.KEEPWORK_QWEN_PATH);
+  }
+  daemon = await (engine === 'node' ? h.startNode : h.startRust)({ env });
   const headers = { origin: daemon.base, 'x-agent-owner': owner, 'content-type': 'application/json' };
-  const request = async (route, body) => {
+  const request = async (route, body, { rejected = false } = {}) => {
     const response = await fetch(daemon.base + '/agents' + route, {
       headers, method: body === undefined ? 'GET' : 'POST',
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
     });
     const result = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(result));
+    if (rejected) assert.ok(response.status >= 400 && response.status < 500, JSON.stringify(result));
+    else assert.equal(response.status, 200, JSON.stringify(result));
     return result;
   };
   const status = async (extra = {}) => (await request('/backends?' + new URLSearchParams({
     backend: 'cursor', cwd: workspace, ...extra,
   }))).cursor;
   const rows = () => { try { return fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse); } catch { return []; } };
-  return { workspace, state, failure, request, status, rows };
+  return { workspace, state, failure, request, status, rows, qoderCnCli, qwenCli: env.KEEPWORK_QWEN_PATH };
 }
 
 function assertNoAuthorization(rows) {
@@ -90,35 +97,64 @@ async function waitOwnedPrompt(f, session) {
   assert.fail(`Native fixture did not receive the owned prompt: ${JSON.stringify({ threadId: session.threadId, rows: f.rows() })}`);
 }
 
-test('千问办公 probes the bundled ACP login independently from legacy Qwen Code', async t => {
-  const f = await fixture(t);
-  const inventory = await f.request('/backends?probe=executable');
-  assert.equal(inventory.qwen.available, false);
-  assert.equal(inventory.qwenwork.available, true);
-  assert.equal(inventory.qwenwork.cli.path, cli);
-  const { actions } = (await f.request('/accounts')).qwenwork;
-  assert.ok(actions.login.command.includes(cli));
-  assert.ok(actions.login.command.endsWith(" 'login'"));
-  assert.equal(actions.login.input, undefined);
-  assert.equal(actions.logout, undefined);
-  assert.equal(f.rows().length, 0);
-  const probe = async () => (await f.request('/backends?' + new URLSearchParams({
-    backend: 'qwenwork', cwd: f.workspace, conversationId: 'qwenwork-setup', refresh: '1',
-  }))).qwenwork;
-  const signedOut = await probe();
-  assert.equal(signedOut.name, '千问办公');
-  assert.equal(signedOut.protocol, 'acp');
-  assert.equal(signedOut.available, true);
-  assert.equal(signedOut.authenticated, false);
-  assert.equal(signedOut.authState, 'required');
-  assert.deepEqual(f.rows().find(row => row.event === 'start').args, ['--acp']);
-  fs.writeFileSync(f.state, 'signed-in');
-  const ready = await probe();
-  assert.equal(ready.modelsError, undefined);
-  assert.equal(ready.authenticated, null);
-  assert.equal(ready.models[0].id, 'fixture-qwenwork');
-  assertNoAuthorization(f.rows());
-});
+for (const engine of ['rust', 'node']) test(`${engine}: Qoder CN detects login and refreshes independently of international Qoder, Qwen Code and Qwen Work`,
+  engine === 'node' ? h.nodeReferenceTestOptions() : {}, async t => {
+    const f = await fixture(t, '', { engine, enableQwen: true });
+    const inventory = await f.request('/backends?probe=executable');
+    assert.equal(inventory.qwen.available, true);
+    assert.equal(inventory.qwen.cli.path, f.qwenCli);
+    assert.equal(inventory.qwenwork, undefined);
+    assert.equal(inventory.qoder, undefined);
+    assert.equal(inventory.qodercn.available, true);
+    assert.equal(inventory.qodercn.cli.path, f.qoderCnCli);
+    const accounts = await f.request('/accounts');
+    assert.equal(accounts.qwenwork, undefined);
+    assert.equal(accounts.qoder, undefined);
+    assert.equal(accounts.qodercn.name, 'Qoder CN');
+    assert.ok(accounts.qodercn.actions.login.command.includes(f.qoderCnCli));
+    assert.ok(accounts.qodercn.actions.login.command.endsWith(" 'login'"));
+    assert.equal(accounts.qodercn.actions.logout.input, '/logout');
+    assert.equal(accounts.qwen.actions.login.input, '/auth');
+    for (const backend of ['qoder', 'qwenwork']) {
+      await f.request('/login', { backend }, { rejected: true });
+      await f.request('/sessions', { backend, conversationId: 'retired-session', roots: [f.workspace] }, { rejected: true });
+    }
+    assert.deepEqual(f.rows(), [], 'inventory and legacy requests do not start a provider');
+
+    const probe = async backend => (await f.request('/backends?' + new URLSearchParams({
+      backend, cwd: f.workspace, refresh: '1', ...(backend === 'qwen' ? { conversationId: 'legacy' } : {}),
+    })))[backend];
+    const signedOut = await probe('qodercn');
+    assert.equal(signedOut.available, true);
+    assert.equal(signedOut.authenticated, false);
+    assert.equal(signedOut.authState, 'required');
+    assert.deepEqual(signedOut.models, []);
+    fs.writeFileSync(f.state, 'signed-in');
+    const ready = await probe('qodercn');
+    assert.equal(ready.modelsError, undefined);
+    assert.equal(ready.authenticated, null);
+    assert.equal(ready.models[0].id, 'fixture-qodercn');
+    const qwen = await probe('qwen');
+    assert.equal(qwen.available, true);
+    assert.equal(qwen.cli.path, f.qwenCli);
+    assert.equal(qwen.models[0].id, 'fixture-qwen');
+    assert.deepEqual(f.rows().find(row => row.event === 'start').args, ['--acp']);
+    assertNoAuthorization(f.rows());
+
+    const session = await f.request('/sessions', {
+      backend: 'qodercn', conversationId: 'fresh-qodercn', roots: [f.workspace], model: 'fixture-qodercn',
+    });
+    assert.equal(session.backend, 'qodercn');
+    for (const requestId of ['first', 'second']) {
+      const turn = { requestId, text: 'Qoder ' + requestId };
+      await f.request(`/sessions/${session.id}/turns`, turn);
+      await waitSession(f, session.id, 'completed');
+      await f.request(`/sessions/${session.id}/turns`, turn);
+    }
+    const prompts = f.rows().filter(row => row.method === 'session/prompt');
+    assert.deepEqual(prompts.map(row => row.params.sessionId), [session.threadId, session.threadId]);
+    assert.equal(f.rows().some(row => row.method === 'authenticate'), false);
+  });
 
 test('Cursor auth rejection preserves installed availability without starting authorization', async t => {
   const f = await fixture(t);

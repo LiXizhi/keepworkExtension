@@ -212,8 +212,8 @@
       ]
     },
     {
-      "id": "qwenwork",
-      "name": "千问办公",
+      "id": "qodercn",
+      "name": "Qoder CN",
       "protocol": "acp",
       "commands": [
         "qoderclicn"
@@ -222,22 +222,27 @@
         "--acp"
       ],
       "login": "qoderclicn login",
-      "source": "https://qwenwork.cn/download",
-      "reviewedAt": "2026-12-27",
+      "npm": "@qodercn-ai/qoderclicn",
+      "source": "https://docs.qoder.cn/cli/installation",
+      "reviewedAt": "2026-12-28",
       "windows": {
-        "kind": "desktop",
-        "url": "https://qwenwork.cn/download",
-        "evidence": "official download"
+        "kind": "powershell-script",
+        "url": "https://static.qoder.com.cn/qoder-cli-cn/install.ps1",
+        "evidence": "documented"
       },
       "macos": {
-        "kind": "desktop",
-        "url": "https://qwenwork.cn/download",
-        "evidence": "official download"
+        "kind": "shell-script",
+        "url": "https://static.qoder.com.cn/qoder-cli-cn/install.sh",
+        "shell": "bash",
+        "evidence": "documented"
       },
       "notes": [
-        "使用千问办公桌面版随附的 Qoder CLI CN。使用检测到的完整路径执行登录命令，桌面端登录和 CLI 授权可能不同，实际额度以 CLI 账号为准。",
-        "请勿安装 Qwen Code 或执行 qwen /auth。若找不到随附的 CLI，可在 MCP 进程环境中设置 KEEPWORK_QWENWORK_PATH 指向 qoderclicn 可执行文件。"
-      ]
+        "中国站官方脚本安装原生 Qoder CLI CN，无需 Node.js 或 npm。macOS 提供 arm64 和 x64。Windows 由官方脚本按系统选择适用的 x64 或 ARM64 原生包。",
+        "macOS 常见入口为 ~/.local/bin/qoderclicn。Windows 用户目录为 %USERPROFILE%\\.qoder-cn\\bin\\qoderclicn\\qoderclicn.exe。可用 KEEPWORK_QODERCN_PATH 指定独立 qoderclicn。",
+        "在中国站完成 Qoder CN 账号授权，再检测 ACP 连接和模型。用量和额度可在交互终端用 /usage 查看，退出用 /logout。",
+        "国际站 Qoder 和原千问办公的聊天记录可在原会话查看。使用 Qoder CN 请新建会话。"
+      ],
+      "update": "qoderclicn update"
     },
     {
       "id": "gemini",
@@ -299,7 +304,7 @@
         "evidence": "documented"
       },
       "notes": [
-        "当前 TypeScript/npm Kimi Code 与旧 Python kimi-cli 分开，当前 npm 路径要求 Node >=22.19.0；Windows 需要 Git Bash。核对迁移说明，不能误升级到另一种实现。"
+        "当前 TypeScript/npm Kimi Code 与旧 Python kimi-cli 分开，当前 npm 包要求 Node >=24.15.0；Windows 需要 Git Bash。核对迁移说明，不能误升级到另一种实现。"
       ]
     },
     {

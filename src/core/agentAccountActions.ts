@@ -11,8 +11,8 @@ const flows: Record<AgentCliBackend, { login: string[]; logout?: string[]; input
     trae: { login: ['--help'] },
     opencode: { login: ['auth', 'login'], logout: ['auth', 'logout'] },
     gemini: { login: [], logout: [], input: '/logout' },
+    qodercn: { login: ['login'], logout: [], input: '/logout' },
     qwen: { login: [], input: '/auth' },
-    qwenwork: { login: ['login'] },
     kimi: { login: ['login'], logout: [], input: '/logout' },
     copilot: { login: ['login'], logout: [], input: '/logout' },
     workbuddy: { login: ['/login'], logout: [], input: '/logout' },
@@ -26,7 +26,8 @@ export function accountShellCommand(launch: CliLaunch, platform = process.platfo
 }
 export function agentAccountCatalog(resolve = resolveAgentCli, platform = process.platform) {
     return Object.fromEntries(AGENT_BACKENDS.map(backend => {
-        const spec = AGENT_CLI[backend], flow = flows[backend];
+        const spec = AGENT_CLI[backend];
+        const flow = flows[backend];
         try {
             const launch = resolve(backend, flow.login);
             const actions: Record<string, { label: string; command: string; input?: string }> = {

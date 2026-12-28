@@ -253,11 +253,12 @@ impl Mock {
         match packet["action"].as_str().unwrap() {
             "discover" => json!({"windows":self.selection}),
             "select" => self.selection.clone(),
-            "read" => self.snapshot.clone(),
             "read-visual-chat" => self.receipt.clone().unwrap_or_else(||json!({
                 "stamp":"s".repeat(44),"group":false,"atTail":true,"empty":true,
                 "messages":[{"id":"i".repeat(44),"text":"历史消息","direction":"in"}]
             })),
+            "read" | "directory" => self.snapshot.clone(),
+            "verify-row" => json!({"verified":true,"recipient":packet["recipient"]}),
             "observe-private-state" => self.private_state.clone().unwrap_or_else(|| {
                 let name = &packet["contacts"][0];
                 let snap = self.receipt.clone().unwrap_or_else(|| json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":[[1,2,3]],"directions":["incoming"],"questions":["旧问题"]}));
@@ -605,6 +606,9 @@ impl Fixture {
                         let _ = gate.started.send(());
                         // When the operation is canceled, the receiver is dropped.
                         gate.release.await.unwrap();
+                    }
+                    if reply["cancelled"] == true {
+                        return Err(PersonaError::bad("已取消本条消息，未发送"));
                     }
                     Ok(reply)
                 })
@@ -1022,6 +1026,239 @@ async fn semantic_wechat_switches_contacts_and_reuses_verified_recipient() {
         .all(|send| send["window"]["sendMode"] == "session"));
     assert_eq!(sends[1]["text"], "开会的内容是智能体大赛");
     assert_eq!(sends[3]["recipient"], "Alex Chen");
+}
+
+#[tokio::test]
+async fn directory_stop_only_cancels_a_scan_and_releases_the_window() {
+    let f = Arc::new(Fixture::new());
+    let view = f.connect().await;
+    let stop = json!({"action":"directory-stop","directoryId":view["directoryId"]});
+    let scan =
+        json!({"action":"directory-sync","confirmed":true,"directoryId":view["directoryId"]});
+    let (entered, release) = f.gate("directory");
+    let worker = f.clone();
+    let pending = tokio::spawn(async move { worker.action(scan).await });
+    entered.await.unwrap();
+    assert!(f
+        .action(json!({"action":"directory-stop","directoryId":"stale"}))
+        .await
+        .is_err());
+    f.action(stop.clone()).await.unwrap();
+    assert!(pending.await.unwrap().is_err());
+    assert!(release.send(()).is_err());
+    assert_eq!(
+        f.service.view("owner", "persona")["directoryRows"],
+        view["directoryRows"]
+    );
+    let (entered, release) = f.gate("read");
+    let worker = f.clone();
+    let pending =
+        tokio::spawn(async move { worker.action(json!({"action":"check-windows"})).await });
+    entered.await.unwrap();
+    f.action(stop).await.unwrap();
+    release.send(()).unwrap();
+    assert!(pending.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn directory_preserves_interruption_reason_and_rejects_duplicate_keys() {
+    let f = Fixture::new();
+    let row = json!({"key":"8.2","name":"测试","time":"","preview":"","pinned":false});
+    f.mock.lock().unwrap().snapshot = json!({"status":"已连接","rows":[row]});
+    let view = f.connect().await;
+    let scan =
+        json!({"action":"directory-sync","confirmed":true,"directoryId":view["directoryId"]});
+    f.mock.lock().unwrap().snapshot = json!({"rows":[],"notice":"检测到键鼠操作。"});
+    let error = f.action(scan.clone()).await.unwrap_err();
+    assert!(error.message.contains("键鼠操作"));
+    f.mock.lock().unwrap().snapshot = json!({"rows":[row,row],"complete":true,"restored":true});
+    assert!(f.action(scan).await.unwrap_err().message.contains("重复"));
+    let current = f.service.view("owner", "persona");
+    assert_eq!(current["directoryRows"], json!([row]));
+    assert_eq!(current["directoryComplete"], false);
+}
+
+#[tokio::test]
+async fn directory_read_uses_only_trusted_neighbors_from_a_complete_scan() {
+    let f = Fixture::new();
+    let rows: Vec<_> = (0..6)
+        .map(|i| json!({"key":format!("8.{i}"),"name":format!("Chat{i}"),"time":"","preview":"","pinned":false}))
+        .collect();
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.selection["chatReadVersion"] = json!(1);
+        m.snapshot = json!({"status":"已连接","rows":rows,"complete":true,"restored":true});
+        m.receipt = Some(json!({"verified":true,"recipient":"Chat1","messages":[]}));
+    }
+    let view = f
+        .action(json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1}))
+        .await
+        .unwrap();
+    let id = &view["directoryId"];
+    let scan = json!({"action":"directory-sync","confirmed":true,"directoryId":id});
+    let read = json!({"action":"directory-read","rowKey":"8.1","recipient":"Chat1",
+        "directoryId":id,"rowContext":["forged"]});
+    for complete in [true, false] {
+        f.mock.lock().unwrap().snapshot["complete"] = json!(complete);
+        f.action(scan.clone()).await.unwrap();
+        f.action(read.clone()).await.unwrap();
+        let m = f.mock.lock().unwrap();
+        let context = &m.calls.last().unwrap()["rowContext"];
+        if complete {
+            assert_eq!(context, &json!(["", "8.0", "8.1", "8.2", "8.3"]));
+        } else {
+            assert!(context.is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn directory_image_previews_require_matching_offer_grant_and_read_request() {
+    for (offer, grant, request) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let f = Fixture::new();
+        {
+            let mut mock = f.mock.lock().unwrap();
+            mock.selection["chatReadVersion"] = json!(1);
+            mock.selection["imagePreview"] = json!(grant);
+            mock.snapshot["rows"][0]["key"] = json!("8.2");
+            mock.receipt = Some(
+                json!({"recipient":"合成会话","verified":true,"messages":[{"text":"[图片]"}]}),
+            );
+        }
+        let view = f
+            .action(
+                json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1,
+                "imagePreviewVersion":if offer { 1 } else { 0 }}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(view["windowsImagePreviewVersion"], 1);
+        assert_eq!(view["windowsImagePreviewGranted"] == true, offer && grant);
+        let result = f
+            .action(json!({"action":"directory-read","directoryId":view["directoryId"],
+                "recipient":"合成会话","rowKey":"8.2","imagePreviewVersion":if request { 1 } else { 0 }}))
+            .await
+            .unwrap();
+        assert_eq!(result["messages"][0]["text"], "[图片]");
+        let mock = f.mock.lock().unwrap();
+        let read = mock.calls.last().unwrap();
+        assert_eq!(read["action"], "read-chat");
+        assert_eq!(
+            read["includeImagePreviews"] == true,
+            offer && grant && request
+        );
+    }
+}
+
+#[tokio::test]
+async fn directory_respects_grant_scope_ambiguity_pause_and_delivery_identity() {
+    let f = Fixture::new();
+    let row = json!({"key":"8.2","name":"合成会话","time":"16:02","preview":"摘要","pinned":false});
+    f.mock.lock().unwrap().snapshot =
+        json!({"status":"已连接","rows":[row],"complete":true,"restored":true});
+    let view = f.connect().await;
+    let grant = &view["directoryId"];
+    let target = json!({"action":"directory-read","directoryId":grant,"rowKey":"8.2","recipient":"合成会话"});
+    assert!(f.action(target.clone()).await.is_err());
+    assert!(f
+        .action(json!({"action":"directory-sync","directoryId":grant}))
+        .await
+        .is_err());
+    f.mock.lock().unwrap().selection["chatReadVersion"] = json!(1);
+    let current = f
+        .action(json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1}))
+        .await
+        .unwrap();
+    assert_ne!(current["directoryId"], *grant);
+    assert!(f.action(target.clone()).await.is_err());
+    let mut target = target;
+    target["directoryId"] = current["directoryId"].clone();
+    let sync =
+        json!({"action":"directory-sync","directoryId":current["directoryId"],"confirmed":true});
+    assert_eq!(
+        f.action(sync.clone()).await.unwrap()["directoryComplete"],
+        true
+    );
+    f.mock.lock().unwrap().receipt =
+        Some(json!({"recipient":"合成会话","verified":true,"messages":[{"text":"你好"}]}));
+    assert_eq!(
+        f.action(target.clone()).await.unwrap()["messages"][0]["text"],
+        "你好"
+    );
+    f.mock.lock().unwrap().receipt = None;
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["合成会话"],"groups":[]}})).await.unwrap();
+    let mut message = target.clone();
+    message["action"] = json!("directory-send");
+    message["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    message["text"] = json!("回复");
+    assert_eq!(f.action(message.clone()).await.unwrap()["state"], "sent");
+    assert_eq!(f.action(message.clone()).await.unwrap()["paused"], true);
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|v| v["action"] == "send")
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.service.view("owner", "persona")["pausedConversations"],
+        json!(["合成会话"])
+    );
+    assert_eq!(
+        f.service.view("owner", "persona")["directoryRows"][0]["preview"],
+        "回复"
+    );
+    let mut resume = target.clone();
+    resume["action"] = json!("directory-resume");
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    {
+        f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"其他会话"}));
+        assert!(f.action(resume.clone()).await.is_err());
+        assert_eq!(
+            f.service.view("owner", "persona")["pausedConversations"],
+            json!(["合成会话"])
+        );
+        f.mock.lock().unwrap().receipt = None;
+    }
+    assert_eq!(
+        f.action(resume).await.unwrap()["pausedConversations"],
+        json!([])
+    );
+    f.mock.lock().unwrap().send_receipt = Some(json!({"cancelled":true}));
+    message["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    let cancelled = f.action(message.clone()).await.unwrap();
+    assert_eq!(cancelled["state"], "failed");
+    assert_eq!(cancelled["paused"], false);
+    let mut same_name = row.clone();
+    same_name["key"] = json!("9.3");
+    f.mock.lock().unwrap().snapshot["rows"] = json!([row, same_name]);
+    assert_eq!(
+        f.action(sync).await.unwrap()["directoryRows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(f.action(target).await.is_err());
+    assert!(f.action(message).await.is_err());
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|v| v["action"] == "send")
+            .count(),
+        2 // one verified send and one cancelled native confirmation
+    );
 }
 
 #[tokio::test]

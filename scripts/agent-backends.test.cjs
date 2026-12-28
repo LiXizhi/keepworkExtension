@@ -41,7 +41,7 @@ for (const backend of AGENT_BACKENDS.filter(backend=>backend!=='trae')) test(`${
  const capability = backend === 'codex' ? descriptor.env.KEEPWORK_AICHAT_CAPABILITY : descriptor.env.find(e=>e.name==='KEEPWORK_AICHAT_CAPABILITY').value;
  manager.close();
  for(const name of fs.readdirSync(dir,{recursive:true}).filter(n=>n.endsWith('.json'))) assert.ok(!fs.readFileSync(path.join(dir,name),'utf8').includes(capability),name);
- const replacement=backend==='codex'?new CodexHarness(process.execPath,[codexFixture]):backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture]):new AcpHarness(backend,path.join(dir,backend),process.execPath,[fixture]);
+ const replacement=backend==='codex'?new CodexHarness(process.execPath,[codexFixture]):backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture]):makeAcpFixture(backend,dir);
  const restarted=new AgentSessions(file,undefined,{[backend]:replacement});t.after(()=>restarted.close());
  await restarted.read(session.id,owner);
  await assert.rejects(restarted.turn(session.id,owner,{requestId:'expired',text:'cannot run before reconnection'}),/Reconnect/);
@@ -107,10 +107,17 @@ async function done(manager,id,owner) {
  }
  throw new Error('turn did not finish');
 }
+function makeAcpFixture(backend, dir, args = []) {
+ const directory = path.join(dir, backend);
+ if (backend !== 'qodercn') return new AcpHarness(backend, directory, process.execPath, [fixture, ...args]);
+ const program = path.join(dir, 'qoderclicn.cjs');
+ fs.copyFileSync(fixture, program);
+ return new AcpHarness(backend, directory, program, args);
+}
 function setup(t,args=[]) {
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'keepwork-backends-'));
  const file=path.join(dir,'registry.json');
- const adapters=Object.fromEntries(AGENT_BACKENDS.map(backend=>[backend,backend==='codex'?new CodexHarness(process.execPath,[codexFixture,...args]):backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture,...args]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture,...args]):backend==='trae'?new TraeHarness(path.join(dir,backend),process.execPath,[traeFixture,...args]):new AcpHarness(backend,path.join(dir,backend),process.execPath,[fixture,...args])]));
+ const adapters=Object.fromEntries(AGENT_BACKENDS.map(backend=>[backend,backend==='codex'?new CodexHarness(process.execPath,[codexFixture,...args]):backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture,...args]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture,...args]):backend==='trae'?new TraeHarness(path.join(dir,backend),process.execPath,[traeFixture,...args]):makeAcpFixture(backend,dir,args)]));
  const manager=new AgentSessions(file,undefined,adapters);
  t.after(()=>{manager.close();});
  return {dir,file,manager,adapters,owner:'fixture-owner'};
@@ -152,7 +159,7 @@ for(const backend of AGENT_BACKENDS.filter(b=>b!=='codex'&&b!=='gemini'&&b!=='tr
  assert.equal(completed.pending.length,0);assert.ok(states.every(s=>s.status!=='waiting'),'Full access must not wait for tool permission');
  const result=await done(manager,s.id,owner);assert.ok(result.items.some(i=>i.text?.includes(backend==='claude'?'"behavior":"allow"':'"optionId":"yes"')));
  manager.close();
- const adapter=backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture]):new AcpHarness(backend,path.join(dir,backend),process.execPath,[fixture]);
+ const adapter=backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture]):makeAcpFixture(backend,dir);
  const restarted=new AgentSessions(file,undefined,{[backend]:adapter});t.after(()=>restarted.close());
  const restored=await restarted.read(s.id,owner);assert.deepEqual(restored.items,result.items);
  await restarted.turn(s.id,owner,{requestId:'after-restart',text:'hello'});assert.equal((await done(restarted,s.id,owner)).status,'completed');
@@ -174,14 +181,36 @@ test('Windows npm launcher resolves to argument-only Node execution, preserving 
  const args=['--acp','text with $() & spaces'];const command=cliCommand(path.join(dir,'copilot.cmd'),args,'win32');
  assert.deepEqual(command,{executable:process.execPath,args:[script,...args]});
 });
-test('HTTP backends and creation select all providers; login is explicit and unsupported providers rejected',async t=>{
+test('HTTP lists every provider and creates sessions only for enabled backends',async t=>{
  const {manager,dir}=setup(t);
  const http=require('node:http');const server=http.createServer((req,res)=>handleAgentHttp(req,res,new URL(req.url,'http://localhost'),manager));
  await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
  const url=`http://127.0.0.1:${server.address().port}/agents/`,headers={Origin:'http://localhost:3000','X-Agent-Owner':'a'.repeat(32),'Content-Type':'application/json'};
  const statuses=await fetch(url+'backends',{headers}).then(r=>r.json());assert.deepEqual(Object.keys(statuses),[...AGENT_BACKENDS]);
+ assert.equal(statuses.qwenwork,undefined);
+ assert.equal(statuses.qoder,undefined);
+ assert.equal(statuses.qodercn.name,'Qoder CN');
  for(const backend of AGENT_BACKENDS){const s=await fetch(url+'sessions',{method:'POST',headers,body:JSON.stringify({backend,conversationId:backend,roots:[dir]})}).then(r=>r.json());assert.equal(s.backend,backend);}
+ const blocked=await fetch(url+'sessions',{method:'POST',headers,body:JSON.stringify({backend:'qwenwork',conversationId:'qwenwork',roots:[dir]})});
+ assert.equal(blocked.status,400);
+ assert.match((await blocked.json()).error,/Unsupported agent backend/);
  assert.equal((await fetch(url+'login',{method:'POST',headers,body:JSON.stringify({backend:'workbuddy'})}).then(r=>r.json())).command,'codebuddy /login');
+});
+for (const retired of ['qwenwork','qoder']) test(`retired ${retired} keeps owner-bound history and receipts without dispatching to Qoder CN`, async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'kp-retired-')), file=path.join(dir,'sessions.json');
+ const row={id:'old',owner:'owner',backend:retired,conversationId:'old',threadId:'native-0',status:'idle',roots:[dir],submissions:{sent:{state:'accepted',turnId:'turn'}}};
+ fs.writeFileSync(file,JSON.stringify([row]));
+ fs.mkdirSync(file+'.'+retired);
+ fs.writeFileSync(path.join(file+'.'+retired,'native-0.json'),JSON.stringify({turns:[{items:[{id:'msg',type:'agentMessage',text:'saved'}]}]}));
+ const manager=new AgentSessions(file,undefined,{});
+ t.after(()=>{manager.close();fs.rmSync(dir,{recursive:true,force:true});});
+ await assert.rejects(manager.read('old','another'),/not found/);
+ const saved=await manager.read('old','owner');
+ assert.equal(saved.backend,retired);
+ assert.equal(saved.items[0].text,'saved');
+ assert.deepEqual((await manager.turn('old','owner',{requestId:'sent'})).submission,row.submissions.sent);
+ await assert.rejects(manager.turn('old','owner',{requestId:'new',text:'no'}),/read-only/);
+ assert.equal(fs.existsSync(file+'.qodercn'),false);
 });
 test('verification reports every provider and never counts probe-only availability as real success',async t=>{
  const {verify}=require('../skills/agent-cli-verify/scripts/verify.cjs');
@@ -205,10 +234,10 @@ test('native model discovery requiring authentication marks the connected CLI as
  const result=await manager.status('cursor');assert.equal(result.available,true);assert.equal(result.authenticated,false);assert.equal(result.authState,'required');assert.equal(result.modelsError,'Authentication required');
 });
 
-for (const backend of ['cursor', 'copilot', 'qwenwork']) {
+for (const backend of ['cursor', 'copilot']) {
  test(`${backend}: refresh reads a login completed after the metadata process started`, async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),backend+'-login-refresh-')),marker=path.join(dir,'signed-in'),log=path.join(dir,'rpc.log');
-  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-marker='+marker,'--log='+log,...(backend==='qwenwork'?['--qoder-auth']:[])]);
+  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-marker='+marker,'--log='+log]);
   const manager=new AgentSessions(path.join(dir,'registry'),undefined,{[backend]:adapter});
   t.after(()=>{manager.close();fs.rmSync(dir,{recursive:true,force:true});});
   const scope={owner:'fixture-owner',cwd:dir,conversationId:'login-refresh'};
@@ -226,7 +255,7 @@ for (const backend of ['cursor', 'copilot', 'qwenwork']) {
 
  test(`${backend}: metadata authentication failures never recycle an owned running session`, async t => {
   const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),backend+'-login-owned-'))),rejected=path.join(dir,'metadata');fs.mkdirSync(rejected);
-  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-reject-cwd='+canonicalRoot(rejected),...(backend==='qwenwork'?['--qoder-auth']:[])]);
+  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-reject-cwd='+canonicalRoot(rejected)]);
   const manager=new AgentSessions(path.join(dir,'registry'),undefined,{[backend]:adapter});
   t.after(()=>{manager.close();fs.rmSync(dir,{recursive:true,force:true});});
   const session=await manager.create('fixture-owner',{backend:backend,conversationId:'owned',roots:[dir]});

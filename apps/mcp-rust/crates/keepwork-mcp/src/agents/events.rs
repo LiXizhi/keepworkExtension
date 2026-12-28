@@ -205,20 +205,8 @@ impl AgentManager {
                     s.data["error"] = params["error"]["message"].clone();
                 }
                 "item/started" | "item/completed" => {
-                    let mut item = scrub(&params["item"], 0, &mut 1_500_000);
-                    if item["type"] == "userMessage" {
-                        if let Some(content) = item["content"].as_array_mut() {
-                            for part in content {
-                                if let Some(text) = part["text"].as_str() {
-                                    if let Some((_, visible)) = text
-                                        .split_once("\n</aichat_context>\n<aichat_user_message>\n")
-                                    {
-                                        part["text"] = json!(visible);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let mut item =
+                        super::native::scrub_visible_item(&params["item"], &mut 1_500_000);
                     if let Some(id) = item["id"].as_str() {
                         let item_id = id.to_string();
                         let items = s.data["items"].as_array_mut().unwrap();

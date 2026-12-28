@@ -10,7 +10,7 @@ import { AcpBackend, AGENT_CLI } from './agentCliBackends';
 
 export function acpLoginRequired(backend: string, message: string): boolean {
     return /^Authentication required[.!]?$/i.test(message.trim())
-        || (backend === 'qwenwork' && /^Authentication required: Authentication is required[.!]?$/i.test(message.trim()));
+        || (backend === 'qodercn' && /^Authentication required: Authentication is required[.!]?$/i.test(message.trim()));
 }
 
 type Thread = { id: string; cwd: string; turns: any[]; models?: any; modes?: any; normalMode?: string; configOptions?: any[]; loaded?: boolean; mcpServers?: any[] };
@@ -319,7 +319,7 @@ export class AcpHarness extends EventEmitter implements HarnessAdapter {
             if (shared) this.modelFlights.set(key, task);
             try { return await task; }
             catch (error) {
-                if (['cursor', 'copilot', 'qwenwork'].includes(this.backend) && !p.threadId && (error as any).rpcRejected
+                if (['cursor', 'copilot', 'qodercn'].includes(this.backend) && !p.threadId && (error as any).rpcRejected
                     && acpLoginRequired(this.backend, (error as Error).message)) this.authRequired = true;
                 throw error;
             } finally { if (this.modelFlights.get(key) === task) this.modelFlights.delete(key); }

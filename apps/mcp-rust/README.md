@@ -91,6 +91,10 @@ its native `app-server --stdio` protocol, and Claude Code uses its native
 bidirectional stream-json control protocol. These transports do not forward to a Node MCP
 daemon or treats installation detection as a successful model turn.
 
+Qoder CN uses the standalone `qoderclicn --acp` command under the `qodercn`
+backend ID. Its login and models use the China-site account. The previous
+`qoder` and `qwenwork` session records remain available as read-only history.
+
 - Native executable discovery is read-only and bounded. A targeted provider
   query starts only that provider. Provider credentials stay in its native CLI;
   an ACP handshake with no account query reports authentication as unknown.

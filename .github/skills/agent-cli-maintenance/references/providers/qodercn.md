@@ -1,7 +1,7 @@
-# 千问办公 CLI 维护参考
+# Qoder CN CLI 维护参考
 
-后端 ID：`qwenwork`。官方安装来源：[千问办公](https://qwenwork.cn/download)。
-安装说明最后人工核对：2026-12-27；该日期不代表所有系统的真实运行通过。
+后端 ID：`qodercn`。官方安装来源：[Qoder CN](https://docs.qoder.cn/cli/installation)。
+安装说明最后人工核对：2026-12-28；该日期不代表所有系统的真实运行通过。
 
 先读现有 CLI 路径和版本，复用可用安装。用户要求安装/更新本平台时，
 通过已提供的 Keepwork `run_terminal` 和现有确认流程操作本机；检查请求
@@ -9,15 +9,17 @@
 
 ## 安装与更新
 
-- Windows：从[官方下载页](https://qwenwork.cn/download)安装或更新桌面客户端，再重新检测随附的 CLI。证据：official download。
-- macOS：从[官方下载页](https://qwenwork.cn/download)安装或更新桌面客户端，再重新检测随附的 CLI。证据：official download。
+- Windows：从 `https://static.qoder.com.cn/qoder-cli-cn/install.ps1` 下载临时脚本，检查当前官方内容后用 PowerShell 执行。证据：documented。
+- macOS：从 `https://static.qoder.com.cn/qoder-cli-cn/install.sh` 下载临时脚本，检查当前官方内容后用 bash 执行。证据：documented。
 - 检查版本：`qoderclicn --version`；安装后旧 GUI PATH 可能尚未刷新，
   先检查常见安装目录，不为此重复安装。
 - 登录入口：`qoderclicn login`。在用户可见终端让用户完成授权，不复制凭据。
-- 更新：沿用原安装渠道核对官方稳定版，再执行对应包管理器更新；先记录旧版本与回退方法。
+- 更新：`qoderclicn update`，仍需确认当前官方方法与原有安装渠道一致。
 
-- 使用千问办公桌面版随附的 Qoder CLI CN。使用检测到的完整路径执行登录命令，桌面端登录和 CLI 授权可能不同，实际额度以 CLI 账号为准。
-- 请勿安装 Qwen Code 或执行 qwen /auth。若找不到随附的 CLI，可在 MCP 进程环境中设置 KEEPWORK_QWENWORK_PATH 指向 qoderclicn 可执行文件。
+- 中国站官方脚本安装原生 Qoder CLI CN，无需 Node.js 或 npm。macOS 提供 arm64 和 x64。Windows 由官方脚本按系统选择适用的 x64 或 ARM64 原生包。
+- macOS 常见入口为 ~/.local/bin/qoderclicn。Windows 用户目录为 %USERPROFILE%\.qoder-cn\bin\qoderclicn\qoderclicn.exe。可用 KEEPWORK_QODERCN_PATH 指定独立 qoderclicn。
+- 在中国站完成 Qoder CN 账号授权，再检测 ACP 连接和模型。用量和额度可在交互终端用 /usage 查看，退出用 /logout。
+- 国际站 Qoder 和原千问办公的聊天记录可在原会话查看。使用 Qoder CN 请新建会话。
 
 ## 维护验证
 

@@ -453,7 +453,7 @@ pub(crate) fn config_value(value: &Value) -> Result<MessageConfig, MessageError>
     }
     let executor = value["executor"].as_str().unwrap_or("auto");
     if !regex_is_match(
-        r"^(auto|keepwork|aichat|copilot|codex|claude|workbuddy|cursor|trae|qwen|qwenwork|gemini|kimi|codebuddy|opencode)$",
+        r"^(auto|keepwork|aichat|copilot|codex|claude|workbuddy|cursor|trae|qwen|qodercn|qoder|qwenwork|gemini|kimi|codebuddy|opencode)$",
         executor,
     ) {
         return Err(MessageError::bad("Invalid executor"));

@@ -27,9 +27,10 @@ impl AgentManager {
                             "workbuddy" | "codebuddy" => {
                                 (vec!["/login"], Some(vec![]), Some("/logout"))
                             }
-                            "kimi" | "copilot" => (vec!["login"], Some(vec![]), Some("/logout")),
+                            "kimi" | "copilot" | "qodercn" => {
+                                (vec!["login"], Some(vec![]), Some("/logout"))
+                            }
                             "qwen" => (vec![], None, Some("/auth")),
-                            "qwenwork" => (vec!["login"], None, None),
                             "deepseek" => (vec!["web"], None, None),
                             "trae" => (vec!["--help"], None, None),
                             _ => (vec![], Some(vec![]), Some("/logout")),
@@ -207,7 +208,7 @@ impl AgentManager {
             let status: Result<Value, String> = async {
                 // These ACP providers may snapshot login at process startup.
                 // A rejected preview can be retired without interrupting a session.
-                let auth_preview = matches!(backend, "cursor" | "copilot" | "qwenwork") && scoped.is_none();
+                let auth_preview = matches!(backend, "cursor" | "copilot" | "qodercn") && scoped.is_none();
                 // Acquire the preview under the catalog lock as well: a queued
                 // probe must not retain a process retired by an earlier probe.
                 let mut preview_catalog = if auth_preview {
@@ -328,7 +329,7 @@ impl AgentManager {
                             Err(error) => {
                                 if auth_preview
                                     && (error == "Native RPC rejected: Authentication required"
-                                        || (backend == "qwenwork"
+                                        || (backend == "qodercn"
                                             && error.starts_with("Native RPC rejected: Authentication required: ")))
                                 {
                                     // Do not replay this request or start browser
@@ -827,6 +828,14 @@ impl AgentManager {
         let mut items =
             native::thread_items(&response["thread"], data["threadId"].as_str().unwrap())
                 .map_err(|error| format!("{error}; original registry was preserved"))?;
+        let external_busy = if data["native"] == true {
+            Some(
+                self.native_codex_busy(owner, data["accountId"].as_str(), &response["thread"])
+                    .await,
+            )
+        } else {
+            None
+        };
         let restored = self.edit(session_id, |session| {
             // A native turn may emit while this read is in flight. Keep its
             // newer normalized items when merging the recovered transcript.
@@ -847,9 +856,8 @@ impl AgentManager {
                 }
             }
             session.data["items"] = json!(items);
-            if session.data["native"] == true || session.data["accountNative"] == true {
-                session.data["externalBusy"] =
-                    json!(response["thread"]["status"]["type"] == "active");
+            if let Some(busy) = external_busy {
+                session.data["externalBusy"] = json!(busy);
             }
             session.needs_native_history = false;
             Ok(())
@@ -1117,6 +1125,11 @@ impl AgentManager {
                     json!({"submission":receipt,"session":snapshot(&sessions[session_id].data)}),
                 );
             }
+        }
+        if let Some(name) = data["backend"].as_str().and_then(retired_backend_label) {
+            return Err(format!(
+                "UNSUPPORTED_FEATURE: {name} sessions are read-only."
+            ));
         }
         match input.get("contextVersion") {
             Some(value) if *value != 1 => {

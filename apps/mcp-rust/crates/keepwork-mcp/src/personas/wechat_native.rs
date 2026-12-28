@@ -120,7 +120,7 @@ try {
         }
     }
 
-    async fn exchange(packet: Vec<u8>) -> io::Result<Vec<u8>> {
+    async fn exchange(packet: Vec<u8>, limit: u64) -> io::Result<Vec<u8>> {
         let mut command = tokio::process::Command::from(command(BOOTSTRAP));
         let mut child = command
             .kill_on_drop(true)
@@ -137,8 +137,8 @@ try {
         };
         let read = async move {
             let mut bytes = Vec::new();
-            stdout.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
-            if bytes.len() > MAX_OUTPUT as usize {
+            stdout.take(limit + 1).read_to_end(&mut bytes).await?;
+            if bytes.len() > limit as usize {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "WeChat response too large",
@@ -294,7 +294,9 @@ try {
             "discover" => 10,
             "fill-draft" => 75,
             "fill-target-draft" | "submit-target-text" | "read-visual-chat" => 30,
-            "read" => 18,
+            "read" | "verify-row" => 18,
+            "directory" => 125,
+            "read-chat" if input["rowKey"].is_string() => 125,
             "read-chat" => 25,
             "observe-window" | "wake-window" | "open-group-chat" | "restore-group-chat"
             | "park-wechat-window" => 25,
@@ -310,7 +312,12 @@ try {
         };
         let packet = serde_json::to_vec(&json!({"script":SCRIPT,"request":input}))
             .map_err(|_| PersonaError::bad(failure))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(seconds), exchange(packet))
+        let limit = if action == "directory" {
+            8 * 1024 * 1024
+        } else {
+            MAX_OUTPUT
+        };
+        let bytes = tokio::time::timeout(Duration::from_secs(seconds), exchange(packet, limit))
             .await
             .map_err(|_| {
                 PersonaError::bad(if action == "select" {
@@ -367,7 +374,7 @@ try {
             let packet = json!({"script":script,"request":{"action":"select","offerSessionSend":true,"offerChatRead":true}});
             let output = tokio::time::timeout(
                 Duration::from_secs(20),
-                exchange(serde_json::to_vec(&packet).unwrap()),
+                exchange(serde_json::to_vec(&packet).unwrap(), MAX_OUTPUT),
             )
             .await
             .unwrap()
@@ -391,7 +398,7 @@ try {
                 } elseif ($request.action -eq 'select') {",
             );
             let packet = json!({"script":script,"request":{"action":"candidate"}});
-            let output = exchange(serde_json::to_vec(&packet).unwrap())
+            let output = exchange(serde_json::to_vec(&packet).unwrap(), MAX_OUTPUT)
                 .await
                 .unwrap();
             let mut response: Value = serde_json::from_slice(&output).unwrap();

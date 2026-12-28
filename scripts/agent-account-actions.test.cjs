@@ -9,10 +9,12 @@ test('account catalog keeps every provider and separates CLI input from shell co
  assert.equal(catalog.gemini.actions.logout.input,'/logout');
  assert.equal(catalog.qwen.actions.logout,undefined);
  assert.equal(catalog.qwen.actions.login.input,'/auth');
- assert.equal(catalog.qwenwork.name,'千问办公');
- assert.equal(catalog.qwenwork.actions.login.command,"'/fixture/qwenwork' 'login'");
- assert.equal(catalog.qwenwork.actions.login.input,undefined);
- assert.equal(catalog.qwenwork.actions.logout,undefined);
+ assert.equal(catalog.qwenwork,undefined);
+ assert.equal(catalog.qoder,undefined);
+ assert.equal(catalog.qodercn.name,'Qoder CN');
+ assert.equal(catalog.qodercn.actions.login.command,"'/fixture/qodercn' 'login'");
+ assert.equal(catalog.qodercn.actions.logout.command,"'/fixture/qodercn'");
+ assert.equal(catalog.qodercn.actions.logout.input,'/logout');
  assert.equal(catalog.codex.actions.logout.command,"'/fixture/codex' 'logout'");
  assert.equal(catalog.claude.actions.login.command,"'/fixture/claude' 'auth' 'login'");
  assert.equal(catalog.trae.actions.login.command,"'/fixture/trae' '--help'");

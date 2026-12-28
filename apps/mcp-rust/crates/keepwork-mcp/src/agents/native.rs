@@ -12,15 +12,73 @@ fn codex_only(backend: &str) -> Result<(), String> {
     Ok(())
 }
 
+const AICHAT_CONTEXT_PREFIX: &str = "<aichat_context revision=\"";
+const AICHAT_USER_MARKER: &str = "\n</aichat_context>\n<aichat_user_message>\n";
+
+fn visible_user_text(text: &str) -> &str {
+    if !text.starts_with(AICHAT_CONTEXT_PREFIX) {
+        return text;
+    }
+    text.split_once(AICHAT_USER_MARKER)
+        .map(|(_, visible)| visible)
+        .unwrap_or_default()
+}
+
+pub(super) fn scrub_visible_item(item: &Value, budget: &mut usize) -> Value {
+    if item["type"] == "userMessage"
+        && item["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(AICHAT_CONTEXT_PREFIX))
+            })
+        })
+    {
+        // The context can exceed the display limit before the user's text begins.
+        let mut visible = item.clone();
+        if let Some(parts) = visible["content"].as_array_mut() {
+            for part in parts {
+                if let Some(text) = part["text"]
+                    .as_str()
+                    .filter(|text| text.starts_with(AICHAT_CONTEXT_PREFIX))
+                {
+                    part["text"] = json!(visible_user_text(text));
+                }
+            }
+        }
+        return scrub(&visible, 0, budget);
+    }
+    scrub(item, 0, budget)
+}
+
 fn title(thread: &Value) -> String {
-    thread["name"]
+    let preview = thread["name"]
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| thread["preview"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("Codex")
-        .chars()
-        .take(160)
-        .collect()
+        .unwrap_or("Codex");
+    let title = if preview.starts_with(AICHAT_CONTEXT_PREFIX) {
+        let visible = visible_user_text(preview).trim();
+        if visible.is_empty() {
+            // A clipped preview can still be recovered when opening its history.
+            thread["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+                .find(|item| item["type"] == "userMessage")
+                .and_then(|item| item["content"].as_array())
+                .and_then(|parts| parts.iter().find_map(|part| part["text"].as_str()))
+                .map(|text| visible_user_text(text).trim())
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Codex")
+        } else {
+            visible
+        }
+    } else {
+        preview
+    };
+    title.chars().take(160).collect()
 }
 
 fn timestamp(thread: &Value) -> i64 {
@@ -90,24 +148,8 @@ pub(super) fn thread_items(thread: &Value, thread_id: &str) -> Result<Vec<Value>
     Ok(items
         .into_iter()
         .map(|item| {
-            let mut item = scrub(item, 0, &mut budget);
+            let mut item = scrub_visible_item(item, &mut budget);
             super::item_stream::visible_reasoning(&mut item);
-            if item["type"] == "userMessage" {
-                if let Some(content) = item["content"].as_array_mut() {
-                    for part in content {
-                        if let Some(text) = part["text"]
-                            .as_str()
-                            .filter(|t| t.starts_with("<aichat_context "))
-                        {
-                            if let Some((_, visible)) =
-                                text.split_once("\n</aichat_context>\n<aichat_user_message>\n")
-                            {
-                                part["text"] = json!(visible);
-                            }
-                        }
-                    }
-                }
-            }
             item
         })
         .filter(|item| !item.is_null())
@@ -152,6 +194,29 @@ impl AgentManager {
             )
             .await?;
         Ok(result["thread"].clone())
+    }
+
+    pub(super) async fn native_codex_busy(
+        &self,
+        _owner: &str,
+        _account: Option<&str>,
+        thread: &Value,
+    ) -> bool {
+        let status = &thread["status"]["type"];
+        #[cfg(target_os = "macos")]
+        if status == "notLoaded" {
+            let home = match _account {
+                Some(account) => self.codex_home(_owner, account).ok(),
+                None => match std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+                    Some(home) => Some(PathBuf::from(home)),
+                    None => crate::config::home_dir().map(|home| home.join(".codex")),
+                },
+            };
+            if let Some(home) = home {
+                return super::native_activity::is_running(home, thread).await;
+            }
+        }
+        status == "active"
     }
 
     pub(super) async fn native_catalog(
@@ -245,6 +310,7 @@ impl AgentManager {
         }
         let thread = self.native_thread(owner, account, thread_id).await?;
         let items = thread_items(&thread, thread_id)?;
+        let external_busy = self.native_codex_busy(owner, account, &thread).await;
         let root = canonical_root(
             thread["cwd"]
                 .as_str()
@@ -267,7 +333,7 @@ impl AgentManager {
             "rootNames":[root.file_name().unwrap_or_default().to_string_lossy()],
             "nativeWorkspace":{"version":1,"roots":[root],"complete":false},
             "model":thread["model"],"archived":false,"removed":false,"status":"idle","mode":"ask",
-            "externalBusy":thread["status"]["type"]=="active","cursor":0,"items":items,
+            "externalBusy":external_busy,"cursor":0,"items":items,
             "pending":[],"submissions":{},"updatedAt":if timestamp(&thread)==0 {now()}else{timestamp(&thread)},
             "aichatContext":false});
         if let Some(account) = account {
@@ -315,19 +381,23 @@ impl AgentManager {
         if ACTIVE.contains(&data["status"].as_str().unwrap_or("")) {
             return Ok(data);
         }
+        let account = data["accountId"].as_str();
         let thread = self
-            .native_thread(
-                owner,
-                data["accountId"].as_str(),
-                data["threadId"].as_str().unwrap(),
-            )
+            .native_thread(owner, account, data["threadId"].as_str().unwrap())
             .await?;
         let items = thread_items(&thread, data["threadId"].as_str().unwrap())?;
+        let external_busy = self.native_codex_busy(owner, account, &thread).await;
         self.edit(session_id, |s| {
             // An explicit turn may claim the session while this read is pending.
             if !ACTIVE.contains(&s.data["status"].as_str().unwrap_or("")) {
+                if s.data["title"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(AICHAT_CONTEXT_PREFIX))
+                {
+                    s.data["title"] = json!(title(&thread));
+                }
                 s.data["items"] = json!(items);
-                s.data["externalBusy"] = json!(thread["status"]["type"] == "active");
+                s.data["externalBusy"] = json!(external_busy);
             }
             Ok(())
         })

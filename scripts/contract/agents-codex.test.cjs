@@ -34,7 +34,7 @@ before(async () => {
   directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kp-codex-contract-')));
   root = path.join(directory, 'root'); fs.mkdirSync(root); log = path.join(directory, 'rpc.log');
   const env = { KEEPWORK_CODEX_PATH: fixture, KEEPWORK_MCP_ROOT: root, KEEPWORK_AGENT_FIXTURE_LOG: log };
-  for (const name of ['WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'QWENWORK', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) env['KEEPWORK_' + name + '_PATH'] = path.join(directory, 'missing');
+  for (const name of ['WORKBUDDY', 'CODEBUDDY', 'COPILOT', 'CLAUDE', 'CURSOR', 'TRAE', 'QWEN', 'QODERCN', 'ANTIGRAVITY', 'KIMI', 'OPENCODE', 'DEEPSEEK']) env['KEEPWORK_' + name + '_PATH'] = path.join(directory, 'missing');
   daemon = await h.startRust({ env });
 });
 after(async () => { await daemon?.stop(); if (directory) fs.rmSync(directory, { recursive: true, force: true }); });
@@ -104,6 +104,7 @@ test('Codex native catalogs support both client routes and opaque cursor paginat
   const second = await request('/native-sessions/codex?cursor=' + encodeURIComponent(first.body.nextCursor));
   assert.equal(second.status, 200, JSON.stringify(second.body));
   assert.deepEqual(second.body.sessions.map((item) => item.threadId), ['native-fixture-two']);
+  assert.equal(second.body.sessions[0].title, 'Second page fixture');
   assert.equal(second.body.nextCursor, null);
   const readCalls = calls().slice(before);
   const lists = readCalls.filter((call) => call.method === 'thread/list');
@@ -114,7 +115,7 @@ test('Codex native catalogs support both client routes and opaque cursor paginat
   assert.deepEqual(lists[0].params.modelProviders, []);
   assert.deepEqual(lists[0].params.sourceKinds, ['cli', 'vscode', 'exec', 'appServer']);
   assert.equal(lists[2].params.cursor, first.body.nextCursor);
-  assert.equal(readCalls.some((call) => ['thread/start', 'thread/resume', 'turn/start'].includes(call.method)), false);
+  assert.equal(readCalls.some((call) => ['thread/read', 'thread/start', 'thread/resume', 'turn/start'].includes(call.method)), false);
 });
 
 test('Codex native attachment is read-only, shared across aliases and isolated by owner', async () => {
@@ -292,6 +293,8 @@ test('Codex native imports retain their identity after reconnect and restart wit
   const isolated = await legacyDaemon(t);
   const attached = await isolated.readRoute('native-codex/native-fixture-two');
   assert.equal(attached.status, 200, JSON.stringify(attached.body));
+  assert.equal(attached.body.title, 'Second page fixture');
+  assert.equal(attached.body.items.find((item) => item.type === 'userMessage')?.content[0].text, 'Second page fixture');
   const saved = isolated.saved().find((session) => session.id === attached.body.id);
   assert.equal(saved?.native, true);
   assert.equal(saved.threadId, 'native-fixture-two');

@@ -13,7 +13,7 @@ import { OpenCodeConfig } from './opencodeConfig';
 import { OpenCodeHarness } from './opencodeHarness';
 import { agentAccountDisplay } from './agentAccount';
 import { approvalDecision, execpolicyDecisions, canAutoApprove, toolApprovalDecision } from './agentApproval';
-import { AGENT_BACKENDS, AGENT_CLI } from './agentCliBackends';
+import { AGENT_BACKENDS, AGENT_CLI, RETIRED_BACKEND_ERRORS, RetiredAgentBackend, isRetiredAgentBackend } from './agentCliBackends';
 import { resolveAgentCli } from './agentCliProcess';
 import { AichatToolBridge } from './aichatToolBridge';
 import { AichatWorkspaceFiles, WORKSPACE_FILE_TOOL } from './aichatWorkspaceFiles';
@@ -24,18 +24,40 @@ type Backend = typeof AGENT_BACKENDS[number];
 
 type Item = { id: string; type: string; [key: string]: any };
 type Session = {
-    native?: boolean; externalBusy?: boolean; backend: Backend; id: string; owner: string; conversationId: string; threadId: string; title: string;
+    native?: boolean; externalBusy?: boolean; backend: Backend | RetiredAgentBackend; id: string; owner: string; conversationId: string; threadId: string; title: string;
     roots: string[]; nativeWorkspace?: NativeWorkspace; rootNames?: string[]; worktrees: string[]; sandboxPolicy?: any; model?: string; effort?: string; archived: boolean; removed: boolean; aichatContext?: boolean;
     status: string; mode?: AgentMode; approvalMode?: AgentApprovalMode; nativePlan?: boolean; turnId?: string; error?: string; retrying?: boolean; cursor: number; items: Item[]; pending: any[];
     submissions: Record<string, { state: string; turnId?: string }>;
     events: any[]; updatedAt: number;
 };
 const ACTIVE = new Set(['starting', 'running', 'waiting', 'uncertain']);
+const AICHAT_CONTEXT_PREFIX = '<aichat_context revision="';
+const AICHAT_USER_MARKER = '\n</aichat_context>\n<aichat_user_message>\n';
+function visibleUserText(text: string): string {
+    if (!text.startsWith(AICHAT_CONTEXT_PREFIX)) return text;
+    const marker = text.indexOf(AICHAT_USER_MARKER);
+    return marker < 0 ? '' : text.slice(marker + AICHAT_USER_MARKER.length);
+}
+function nativeTitle(thread: any, backend: Backend): string {
+    const preview = String(thread.name || thread.preview || '');
+    if (!preview.startsWith(AICHAT_CONTEXT_PREFIX)) return (preview || AGENT_CLI[backend].name).slice(0, 160);
+    const visible = visibleUserText(preview).trim();
+    if (visible) return visible.slice(0, 160);
+    // A clipped preview can still be recovered when opening its history.
+    const turns = Array.isArray(thread.turns) ? thread.turns : [];
+    for (const turn of turns) {
+        const firstUser = Array.isArray(turn?.items) && turn.items.find((item: Item) => item?.type === 'userMessage');
+        if (!firstUser) continue;
+        const parts = Array.isArray(firstUser.content) ? firstUser.content : [];
+        const firstText = parts.find((part: any) => part?.type === 'text' && typeof part.text === 'string')?.text;
+        return ((firstText && visibleUserText(firstText).trim()) || AGENT_CLI[backend].name).slice(0, 160);
+    }
+    return AGENT_CLI[backend].name;
+}
 function visibleItem(item: any) {
     item = visibleReasoning(item);
     if (item?.type !== 'userMessage' || !Array.isArray(item.content)) return item;
-    const marker = '\n</aichat_context>\n<aichat_user_message>\n';
-    return { ...item, content: item.content.map((part: any) => part.type === 'image' && (part.data || part.source?.data || /^data:/i.test(part.url)) ? {type:'image'} : part.type === 'text' && part.text?.startsWith('<aichat_context ') && part.text.includes(marker) ? { ...part, text: part.text.slice(part.text.indexOf(marker) + marker.length) } : part) };
+    return { ...item, content: item.content.map((part: any) => part.type === 'image' && (part.data || part.source?.data || /^data:/i.test(part.url)) ? {type:'image'} : part.type === 'text' && typeof part.text === 'string' ? { ...part, text: visibleUserText(part.text) } : part) };
 }
 // Only inline raster data is accepted; never turn a caller-supplied path or URL into a file read.
 export function agentImageParts(backend: Backend, images: unknown) {
@@ -254,10 +276,7 @@ export class AgentSessions {
     private view(s: Session, includeItems = true) {
         const { owner, submissions, events, worktrees, sandboxPolicy, items, pending, ...view } = s;
         const last = Object.entries(submissions).at(-1);
-        const visibleItems = items.map(item => item.type === 'userMessage' && Array.isArray(item.content) ? { ...item, content: item.content.map((part: any) => {
-            const marker = '\n</aichat_context>\n<aichat_user_message>\n';
-            return part.type === 'text' && part.text?.startsWith('<aichat_context ') && part.text.includes(marker) ? { ...part, text: part.text.slice(part.text.indexOf(marker) + marker.length) } : part;
-        }) } : item);
+        const visibleItems = items.map(item => item.type === 'userMessage' ? visibleItem(item) : item);
         const visiblePending = pending.map(request => ({ ...request,
             decisionCapabilities: { execpolicyAmendment: execpolicyDecisions(s.backend, request).length > 0, autoApproval: !s.approvalMode && canAutoApprove(request) },
         }));
@@ -291,10 +310,9 @@ export class AgentSessions {
             const account = await this.capability(backend, 'account/read');
             let result: any = {}, modelsError: string | undefined;
             try { result = AGENT_CLI[backend as Backend].protocol === 'acp' ? await adapter.call('model/list', { limit: 100, cwd, threadId: session?.threadId,
-                // Qoder reports login requirements on session/new, not initialize. Probe
-                // with a prompt-free preview even before setup has a conversation.
+                // Qoder reports missing authorization in session/new, even when initialize succeeded.
                 catalogKey: scope.owner && scope.conversationId ? scope.owner + ':' + scope.conversationId
-                    : backend === 'qwenwork' && !session ? (scope.owner || '') + ':@setup' : undefined,
+                    : backend === 'qodercn' && !session ? (scope.owner || '') + ':@setup' : undefined,
                 ...(backend === 'opencode' ? { routeModel: session?.model, includeManagedOpenCode: scope.includeManagedOpenCode } : {}),
                 readOnly: !!session && (session.archived || ACTIVE.has(session.status)
                     || (backend === 'opencode' && session.aichatContext && !this.loaded.has(session.id))),
@@ -318,7 +336,7 @@ export class AgentSessions {
         const result = await this.adapterFor(backend).call('thread/list', {limit: 100, sortKey: 'updated_at', archived: false, modelProviders: [], sourceKinds: ['cli', 'vscode', 'exec', 'appServer'], ...(cursor ? {cursor} : {})});
         const sessions = (result.data || []).filter((thread: any) => typeof thread.id === 'string'
             && ![...this.sessions.values()].some(s => nativeBackendKey(s.backend) === nativeBackendKey(backend) && s.threadId === thread.id && s.owner !== owner)).map((thread: any) => ({
-                backend, threadId: thread.id, title: String(thread.name || thread.preview || AGENT_CLI[backend].name).slice(0, 160),
+                backend, threadId: thread.id, title: nativeTitle(thread, backend),
                 workspace: path.basename(String(thread.cwd || '')), updatedAt: Number(thread.updatedAt) * 1000 || 0,
                 busy: thread.status?.type === 'active',
             }));
@@ -345,13 +363,14 @@ export class AgentSessions {
         if ([...this.sessions.values()].some(s => nativeBackendKey(s.backend) === nativeBackendKey(backend) && s.threadId === threadId)) return this.attachNativeSession(owner, threadId, backend);
         if (this.sessions.size >= 1000) throw new Error('Agent session limit reached');
         const s: Session = {native: true, backend, id: randomUUID(), owner, conversationId: 'native-' + backend + '-' + threadId,
-            threadId, title: String(thread.name || thread.preview || AGENT_CLI[backend].name).slice(0,160), roots: [canonicalRoot(thread.cwd)], worktrees: [],
+            threadId, title: nativeTitle(thread, backend), roots: [canonicalRoot(thread.cwd)], worktrees: [],
             archived: false, removed: false, mode: 'ask', status: 'idle', cursor: 0, items: [], pending: [], submissions: {}, events: [], updatedAt: Number(thread.updatedAt) * 1000 || Date.now()};
         this.sessions.set(s.id, s);
         if (backend === 'codex') s.nativeWorkspace = await codexWorkspace(thread, s.roots[0]);
         this.refreshNative(s, thread); this.save(); return this.view(s);
     }
     private refreshNative(s: Session, thread: any) {
+        if (thread.id === s.threadId && s.title.startsWith(AICHAT_CONTEXT_PREFIX)) s.title = nativeTitle(thread, s.backend as Backend);
         s.items = (thread.turns || []).flatMap((turn: any) => turn.items || []).slice(-2000).map((item: any) => bounded(visibleItem(item)));
         s.externalBusy = thread.status?.type === 'active';
     }
@@ -435,6 +454,21 @@ export class AgentSessions {
     }
     async read(id: string, owner: string) {
         const s = this.get(id, owner);
+        if (isRetiredAgentBackend(s.backend)) {
+            // Retired sessions have only their local ACP cache. Never resume with a different provider.
+            if (!this.loaded.has(id) && /^[\w-]{1,160}$/.test(s.threadId)) {
+                try {
+                    const directory = this.file + '.' + s.backend;
+                    const file = path.join(directory, s.threadId + '.json');
+                    const stat = fs.lstatSync(file);
+                    if (!fs.lstatSync(directory).isDirectory() || !stat.isFile() || stat.size > 16 * 1024 * 1024) return this.view(s);
+                    const thread = JSON.parse(fs.readFileSync(file, 'utf8'));
+                    s.items = thread.turns.flatMap((turn: any) => turn.items || []).slice(-2000).map((item: any) => bounded(visibleItem(item)));
+                    this.loaded.add(id);
+                } catch { /* Still expose session metadata if the local cache is missing. */ }
+            }
+            return this.view(s);
+        }
         if (s.native && !ACTIVE.has(s.status)) {
             const result = await this.forSession(s).call(s.backend === 'codex' ? 'thread/read' : 'thread/native/read', {threadId: s.threadId, includeTurns: true});
             if (s.backend === 'codex') s.nativeWorkspace = await codexWorkspace(result.thread, s.roots[0]);
@@ -461,6 +495,7 @@ export class AgentSessions {
         if (input.contextVersion === 1 && !s.aichatContext) throw new Error('This older CLI session has no AIChat MCP connection; start a new chat to enable context and tools');
         if (!/^[\w-]{1,160}$/.test(input.requestId || '')) throw new Error('requestId required');
         if (s.submissions[input.requestId]) return { submission: s.submissions[input.requestId], session: this.view(s) };
+        if (isRetiredAgentBackend(s.backend)) throw new Error(RETIRED_BACKEND_ERRORS[s.backend]);
         if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 200000) throw new Error('Text required (maximum 200000 characters)');
         if (s.archived || s.externalBusy || ACTIVE.has(s.status)) throw new Error('Session is archived or already running');
         const images = agentImageParts(s.backend, input.images);

@@ -8,6 +8,7 @@ const nativeCursor = 'fixture-page:2/+?';
 const nativeRoot = process.env.KEEPWORK_MCP_ROOT || process.cwd();
 const nativeState = process.env.KEEPWORK_AGENT_FIXTURE_LOG && process.env.KEEPWORK_AGENT_FIXTURE_LOG + '.native-state.json';
 const accountFixture = process.env.KEEPWORK_CODEX_ACCOUNT_FIXTURE === '1';
+const wrappedPrompt = '<aichat_context revision="fixture">\n' + 'private context '.repeat(9500) + '\n</aichat_context>\n<aichat_user_message>\nSecond page fixture';
 function readNativeState() { return nativeState && fs.existsSync(nativeState) ? JSON.parse(fs.readFileSync(nativeState, 'utf8')) : {}; }
 function nativeThread(id) {
   const state = readNativeState();
@@ -24,11 +25,11 @@ for (const [id, fields] of [
   ['native-fixture-one', { name: 'Terminal fixture task', updatedAt: 123, status: { type: 'idle' }, futureMetadata: { version: 2 } }],
   ['native-fixture-optional', {}],
   ['native-fixture-active', { preview: 'Busy editor fixture', status: { type: 'active' } }],
-  ['native-fixture-two', { preview: 'Second page fixture', updatedAt: 456 }],
+  ['native-fixture-two', { preview: wrappedPrompt, updatedAt: 456 }],
 ]) {
   threads.set(id, { id, cwd: nativeRoot, ...fields, turns: id === 'native-fixture-optional' ? [] : [{
     id: 'original-' + id, status: 'completed', items: [
-      { id: id + '-user', type: 'userMessage', content: [{ type: 'text', text: 'Original native CLI question' }] },
+      { id: id + '-user', type: 'userMessage', content: [{ type: 'text', text: id === 'native-fixture-two' ? wrappedPrompt : 'Original native CLI question' }] },
       { id: id + '-answer', type: 'agentMessage', text: 'Original native CLI answer', futureItemField: true },
     ],
   }] });

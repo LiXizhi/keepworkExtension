@@ -479,7 +479,10 @@ async fn an_external_consumer_is_left_untouched_and_does_not_hide_history() {
         f.pids().is_empty(),
         "no listener may spawn over a foreign consumer"
     );
-    assert_eq!(f.service.view(BINDING).unwrap()["status"], "reconnecting");
+    let view = f.service.view(BINDING).unwrap();
+    assert_eq!(view["status"], "stopped");
+    assert_eq!(view["autoReply"], false);
+    assert_eq!(view["nextRetryAt"], Value::Null);
     f.assert_cached_message().await;
     f.service.close().await;
 }

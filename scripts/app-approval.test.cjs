@@ -42,6 +42,11 @@ function setup(t, backend, real = false, flags = []) {
         if (backend === 'claude') return new ClaudeHarness(directory, process.execPath, args);
         if (backend === 'trae') return new TraeHarness(directory, process.execPath, args);
         if (backend === 'gemini') return new AntigravityHarness(directory, process.execPath, args);
+        if (backend === 'qodercn') {
+            const cli = path.join(root, 'qoderclicn.cjs');
+            fs.copyFileSync(args[0], cli);
+            return new AcpHarness(backend, directory, cli, args.slice(1));
+        }
         return new AcpHarness(backend, directory, process.execPath, args);
     };
     const adapter = make(), dispatches = [], original = adapter.call.bind(adapter);
@@ -86,6 +91,14 @@ for (const backend of backends) {
         }
     });
 }
+
+test('Retired Qwen Work cannot create an App approval session', async t => {
+    const f = setup(t, 'qwenwork');
+    await assert.rejects(f.manager.create(f.owner, {
+        backend: 'qwenwork', conversationId: 'app', roots: [f.root], mode: 'craft', approvalMode: 'app',
+    }), { message: /Unsupported agent backend/ });
+    assert.deepEqual(f.dispatches, []);
+});
 
 for (const backend of nativeScoped) {
     test(`${backend}: explicit App approval pauses Craft native requests until its owner responds`, async t => {

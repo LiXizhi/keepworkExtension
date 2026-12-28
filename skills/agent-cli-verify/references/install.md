@@ -7,6 +7,11 @@ should be reused, not reinstalled. All commands run on the user's local computer
 through Keepwork `run_terminal` when available; browser JavaScript cannot install
 native software. Keep the existing terminal confirmation flow.
 
+On Windows and macOS, AIChat's connection dialog can prepare a verified portable
+Node.js and npm in the current user's directory for providers using npm recipes.
+When using a manual npm recipe, check the package's Node.js requirement first.
+Native CLI installers use their own platform prerequisites.
+
 ## Cursor
 
 The Cursor desktop editor and Cursor Agent CLI are separate installations.
@@ -72,6 +77,15 @@ Windows/macOS. Verify `copilot --version`, let the user complete `copilot login`
 then Keepwork starts `copilot --acp --stdio --no-auto-update`. The VS Code Copilot
 extension is a separate editor integration. Models and thinking options must be
 those returned by the CLI/account; do not invent a static list.
+
+## Qoder CN
+
+Use the [native Qoder CN installer](https://docs.qoder.cn/cli/installation) on
+macOS arm64 or x64 and supported Windows x64 or ARM64 builds. It works without Node.js or npm. See the
+[platform recipes](providers/qodercn.md) for the scripts and executable paths.
+Check `qoderclicn --version`, then run `qoderclicn login` in a visible terminal if
+the [ACP session](https://docs.qoder.cn/cli/acp) requires authentication. After
+sign-in, check the connection and model list again before testing generation.
 
 ## Other supported platforms
 

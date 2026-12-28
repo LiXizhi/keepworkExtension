@@ -6,7 +6,6 @@ const developmentRoot = path.join(root, '.github/skills/agent-cli-maintenance');
 const catalog = require('../.github/skills/agent-cli-maintenance/config/providers.json');
 
 function recipe(value) {
-    if (value.kind === 'desktop') return `从[官方下载页](${value.url})安装或更新桌面客户端，再重新检测随附的 CLI。`;
     return ['npm', 'command'].includes(value.kind) ? `运行 \`${value.command}\`。`
         : `从 \`${value.url}\` 下载临时脚本，检查当前官方内容后用 ${value.shell || 'PowerShell'} 执行。`;
 }

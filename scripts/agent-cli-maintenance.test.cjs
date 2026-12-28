@@ -22,15 +22,27 @@ test('one development Skill covers every provider through references and two OS 
     }
     assert.throws(() => validate({ providers: catalog.providers.slice(1) }), /coverage/);
 });
-test('千问办公 uses the desktop download page without treating HTML as an install script', async () => {
+test('Qoder CN uses native installation scripts and keeps npm only as a compatibility channel', async () => {
+    const qoder = catalog.providers.find(p => p.id === 'qodercn');
+    assert.equal(qoder.login, 'qoderclicn login');
+    assert.equal(qoder.update, 'qoderclicn update');
+    assert.equal(qoder.windows.kind, 'powershell-script');
+    assert.equal(qoder.macos.kind, 'shell-script');
+    assert.equal(qoder.macos.shell, 'bash');
+    assert.equal(catalog.providers.some(p => p.id === 'qwenwork'), false);
     const calls = [];
-    const result = await audit({ backends: ['qwenwork'], online: true, fetchImpl: async url => {
+    const result = await audit({ backends: ['qodercn'], online: true, fetchImpl: async url => {
         calls.push(url);
-        return new Response('<html>Official Qwen Work download page for desktop clients on Windows and macOS</html>');
+        if (url.includes('registry.npmjs.org')) return Response.json({ name: '@qodercn-ai/qoderclicn', version: '1.0.0' });
+        if (url === qoder.macos.url) return new Response('#!/bin/bash\n# Qoder installer fixture');
+        return new Response('<html>Official Qoder CLI installation page for Windows and macOS</html>');
     } });
-    assert.deepEqual(calls, ['https://qwenwork.cn/download']);
+    assert.deepEqual(calls, ['https://docs.qoder.cn/cli/installation', 'https://registry.npmjs.org/%40qodercn-ai%2Fqoderclicn/latest',
+        'https://static.qoder.com.cn/qoder-cli-cn/install.ps1', 'https://static.qoder.com.cn/qoder-cli-cn/install.sh']);
     assert.equal(result.results[0].docs.state, 'fetched_review_needed');
-    assert.deepEqual(result.results[0].installers, {});
+    assert.equal(result.results[0].installers.macos.state, 'fetched_review_needed');
+    assert.equal(result.results[0].installers.windows.state, 'fetch_failed');
+    assert.equal(result.results[0].release.version, '1.0.0');
 });
 test('offline maintenance preserves all providers as untested and never claims acceptance', async () => {
     const result = await audit({ fetchImpl: () => { throw new Error('offline must not fetch'); } });
@@ -111,7 +123,7 @@ test('complete current native evidence can pass all-provider verification; a sin
             return new Response(JSON.stringify({ [id]: { available: true, authenticated: true, models: [{ id: 'native-model' }] } }));
         }
         if (url.includes('registry.npmjs.org')) return new Response(JSON.stringify({ name: decodeURIComponent(url.split('/')[3]), version: '1.0.0' }));
-        if (url.includes('/install.ps1') || url.includes('/install_v2.') || url === 'https://cursor.com/install' || url.includes('install?win32') || url.endsWith('/install.sh')) return new Response("$version = '1.0.0'\n# real installer content fixture");
+        if (url.includes('/install.ps1') || url.includes('/install_v2.') || url.endsWith('/install') || url.includes('install?win32') || url.endsWith('/install.sh')) return new Response("$version = '1.0.0'\n# real installer content fixture");
         return new Response('<p>Official provider installation instructions with enough meaningful content.</p>', { status: failDocs ? 503 : 200 });
     };
     const result = await audit({ now, online: true, baseUrl: 'http://127.0.0.1:8089', acceptance, fetchImpl });
