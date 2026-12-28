@@ -361,18 +361,20 @@ function Open-SendRecipientFromSearch($grant,[string]$requested,[string]$message
     }
 }
 
-function Get-SendView($grant, [string]$recipient) {
+function Get-SendView($grant, [string]$recipient, [switch]$Receipt) {
     $root=Get-SendRoot $grant; $ae=[Windows.Automation.AutomationElement]
     if (!(Test-RecipientTitle $root $grant.pid $recipient)) { throw 'send-target' }
     $editor=Find-SendElement $root $ae::AutomationIdProperty 'chat_input_field' $grant.pid
     if (!$editor -or $editor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit -or !$editor.Current.IsEnabled) { throw 'send-editor' }
+    $list=Find-SendElement $root $ae::AutomationIdProperty 'chat_message_list' $grant.pid
+    if (!$list -or $list.Current.ControlType -ne [Windows.Automation.ControlType]::List -or
+        $list.Current.ClassName -cne 'mmui::RecyclerListView') { throw 'send-transcript' }
+    # Qt can hide or rebuild the send button once the editor clears.
+    if ($Receipt) { return @{editor=$editor;list=$list;processId=$grant.pid} }
     $sendNames=[Windows.Automation.OrCondition]::new((Property-Is $ae::NameProperty '发送'),(Property-Is $ae::NameProperty 'Send'))
     $sendCondition=[Windows.Automation.AndCondition]::new($sendNames,(Property-Is $ae::ControlTypeProperty ([Windows.Automation.ControlType]::Button)))
     $buttons=@($root.FindAll('Descendants',$sendCondition) | Where-Object {$_.Current.ProcessId -eq $grant.pid -and !$_.Current.IsOffscreen})
     if ($buttons.Count -ne 1) { throw 'send-button' }
-    $list=Find-SendElement $root $ae::AutomationIdProperty 'chat_message_list' $grant.pid
-    if (!$list -or $list.Current.ControlType -ne [Windows.Automation.ControlType]::List -or
-        $list.Current.ClassName -cne 'mmui::RecyclerListView') { throw 'send-transcript' }
     return @{editor=$editor;send=$buttons[0];list=$list;processId=$grant.pid}
 }
 
@@ -603,9 +605,10 @@ function Get-MessageEvidence($view,[string]$message,$quote=$null) {
     $items=$view.list.FindAll('Children',(Property-Is $ae::ControlTypeProperty ([Windows.Automation.ControlType]::ListItem)))
     $matching=@(); $lastId=$null
     foreach ($item in $items) {
-        $lastId=$null
         if ($item.Current.ProcessId -ne $view.processId -or $item.Current.IsOffscreen -or
             $item.Current.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$') { continue }
+        # Only another visible bubble can supersede the last one, never a divider or recycled offscreen row.
+        $lastId=$null
         $name=$item.Current.Name
         if ($quote) {
             if ($item.Current.ClassName -cnotin 'mmui::ChatTextItemView','mmui::ChatReferItemView') { continue }
@@ -697,13 +700,16 @@ function Send-WindowMessage($packet) {
             ![string]::Equals((Get-SendEditorText $checked.editor),$message,[StringComparison]::Ordinal)) { throw 'send-review' }
     }
     if ($packet.rowKey) { Assert-WxSelected $packet }
-    Click-SendElement $grant $checked.send
-    # After button-down, a lost receipt must never result in another click.
-    try {
-        $until=[DateTime]::UtcNow.AddSeconds(6)
-        do {
-            Start-Sleep -Milliseconds 180
-            $after=Get-SendView $grant $recipient
+    try { Click-SendElement $grant $checked.send }
+    catch {
+        # A lost mouse acknowledgement can still leave a completed send. Never click twice.
+        if ($_.Exception.Message -ne 'send-unverified') { throw }
+    }
+    $until=[DateTime]::UtcNow.AddSeconds(6)
+    do {
+        Start-Sleep -Milliseconds 180
+        try {
+            $after=Get-SendView $grant $recipient -Receipt
             if (![Windows.Automation.Automation]::Compare($after.list,$checked.list)) { throw 'send-unverified' }
             $now=Get-MessageEvidence $after $message $quoted
             if ($now.matching.Count -gt $before.matching.Count -and $now.lastId -and $now.lastId -notin $before.matching -and
@@ -716,8 +722,12 @@ function Send-WindowMessage($packet) {
                 }
                 return $receipt
             }
-        } while ([DateTime]::UtcNow -lt $until)
-    } catch { throw 'send-unverified' }
+        } catch {
+            # Transient UIA elements may disappear during layout. Only retry the read,
+            # and stop immediately on a lost grant, changed recipient or different list.
+            if ($_.Exception.Message -in 'gone','send-target','send-unverified') { throw 'send-unverified' }
+        }
+    } while ([DateTime]::UtcNow -lt $until)
     throw 'send-unverified'
 }
 `;

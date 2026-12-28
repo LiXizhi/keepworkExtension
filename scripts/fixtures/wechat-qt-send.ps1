@@ -45,6 +45,22 @@ function Invoke-FixtureClick {
     if ($caseName -eq 'quote-required-cn') { $body+=[char]10+'引用 小陈 的消息 : 老王，时间：12:00' }
     if ($caseName -eq 'quote-required-wrong-receipt') { $body+=[char]10+'引用 Bob 的消息 : 老王，时间：12:00' }
     $script:messages+=New-Message $id $body
+    switch ($caseName) {
+        'lost-click-ack' { return 0 }
+        'offscreen-tail' {
+            $script:messages+=New-Message 12 'old'
+            $script:messages[-1].Current.IsOffscreen=$true
+        }
+        'separator-tail' {
+            $script:messages+=New-Message 12 '12:00'
+            $script:messages[-1].Current.AutomationId='time_divider'
+        }
+        'failed-tail' { $script:messages[-1].Current.ItemStatus='发送失败' }
+        'pending-tail' { $script:messages[-1].Current.HelpText='sending' }
+        'editor-not-cleared' { $script:draft=$body }
+        'chat-changed' { $header.Current.Name='Other contact' }
+        'different-tail' { $script:messages+=New-Message 12 'unrelated' }
+    }
     return 1
 }
 function Resolve-Grant($grant) { return [IntPtr]3 }
@@ -64,9 +80,14 @@ function Open-SendRecipientFromSearch($grant,$recipient,$message) {
     Confirm-WindowMessage 'Full Fixture contact' $message $grant
     return 'Full Fixture contact'
 }
-function Get-SendView($grant,$recipient) {
+function Get-SendView($grant,$recipient,[switch]$Receipt) {
     if (!(Test-RecipientTitle $null $grant.pid $recipient)) { throw 'send-target' }
     $script:reads++
+    if ($script:reads -eq 3) {
+        if ($caseName -eq 'transient-view') { throw 'send-transcript' }
+        if ($caseName -eq 'list-changed') { $list=New-Element 'other-list' $type::List $null }
+    }
+    if ($script:clicks -and $caseName -eq 'hidden-button' -and !$Receipt) { throw 'send-button' }
     $button=if ($caseName -eq 'replaced-button' -and $script:reads -ge 2) { $otherButton } else { $sendButton }
     return @{editor=$editor;send=$button;list=$list;processId=$grant.pid}
 }
@@ -127,6 +148,8 @@ $legacy=[pscustomobject]@{}
 $legacy | Add-Member ScriptMethod Invoke { $script:invokes++ } # Qt advertises this operation but does nothing.
 $results=foreach ($caseName in 'button','same-draft','wrong-draft','overlay','nested-action','wrong-title',
         'replaced-button','win32-blocked','unknown-after-down','no-new-message','recycled-id',
+        'lost-click-ack','offscreen-tail','separator-tail','transient-view','hidden-button','failed-tail','pending-tail',
+        'editor-not-cleared','chat-changed','list-changed','different-tail',
         'explicit-confirm','invalid-mode','forged-packet','session-double','session-overlay','alias','ambiguous','tray-delay','search-contact',
         'quote-ok','quote-summary','quote-space','quote-unsupported','quote-noop','quote-same-text','quote-recalled','quote-switch',
         'quote-native-receipt','quote-followup','quote-followup-trim','quote-followup-trim-inner','quote-followup-changed','quote-followup-old-preview',

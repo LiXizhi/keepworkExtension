@@ -726,6 +726,16 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(row.attempts, 1);
         assert.equal(row.writes, name === 'same-draft' ? 0 : 1);
     }
+    for (const name of ['lost-click-ack','offscreen-tail','separator-tail','transient-view','hidden-button']) {
+        const row = cases[name];
+        assert.equal(row.verified, true, name + ' ' + row.error);
+        assert.equal(row.recipient, 'Fixture contact');
+        assert.equal(row.text, 'same literal');
+        assert.equal(row.draft, '');
+        assert.equal(row.writes, 1, name);
+        assert.equal(row.clicks, 1, name);
+        assert.equal(row.attempts, 1, name);
+    }
     assert.equal(cases.alias.recipient, 'Full Fixture contact');
     assert.equal(cases['search-contact'].recipient, 'Full Fixture contact');
     assert.equal(cases['search-contact'].clicks, 1);
@@ -787,7 +797,8 @@ test('Qt send clicks only the verified button once and requires a new matching m
         assert.equal(cases[name].attempts, 1, name);
     }
     assert.equal(cases['wrong-draft'].writes, 0);
-    for (const name of ['unknown-after-down','no-new-message','recycled-id']) {
+    for (const name of ['unknown-after-down','no-new-message','recycled-id','failed-tail','pending-tail',
+        'editor-not-cleared','chat-changed','list-changed','different-tail']) {
         const row = cases[name];
         assert.equal(row.verified, false, name);
         assert.equal(row.error, 'send-unverified', name);
