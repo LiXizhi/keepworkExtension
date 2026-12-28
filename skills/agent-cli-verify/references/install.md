@@ -7,6 +7,11 @@ should be reused, not reinstalled. All commands run on the user's local computer
 through Keepwork `run_terminal` when available; browser JavaScript cannot install
 native software. Keep the existing terminal confirmation flow.
 
+On Windows and macOS, AIChat's connection dialog can prepare a verified portable
+Node.js and npm in the current user's directory for providers using npm recipes.
+When using a manual npm recipe, check the package's Node.js requirement first.
+Native CLI installers use their own platform prerequisites.
+
 ## Cursor
 
 The Cursor desktop editor and Cursor Agent CLI are separate installations.

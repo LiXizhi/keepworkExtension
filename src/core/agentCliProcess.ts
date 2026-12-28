@@ -21,6 +21,22 @@ function nodeScript(target: string): boolean {
 }
 function entries(root: string): string[] { try { return fs.readdirSync(root).slice(0, 128); } catch { return []; } }
 
+// Same portable Node release as AIChat's npm installer. Restrict the override
+// to the user prefix used by that installer.
+function agentNode(entry: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, home: string): string {
+    const release = 'node-v24.24.0';
+    if (platform === 'win32' && env.APPDATA && env.LOCALAPPDATA
+        && path.resolve(entry).toLowerCase().startsWith(path.resolve(env.APPDATA, 'npm').toLowerCase() + path.sep)) {
+        const node = path.join(env.LOCALAPPDATA, 'Keepwork', release, 'node.exe');
+        if (file(node, platform)) return node;
+    }
+    if (platform === 'darwin' && path.resolve(entry).startsWith(path.join(home, '.npm-global') + path.sep)) {
+        const node = path.join(home, '.local', 'share', 'keepwork', release, 'bin', 'node');
+        if (file(node, platform)) return node;
+    }
+    return process.execPath;
+}
+
 /** Read-only, bounded discovery; never invokes shells, installers or login scripts. */
 export function resolveAgentCli(backend: AgentCliBackend, args: string[], override?: string, options: DiscoveryOptions = {}): CliLaunch {
     const platform = options.platform || process.platform, env = options.env || process.env, home = options.home || os.homedir();
@@ -29,7 +45,13 @@ export function resolveAgentCli(backend: AgentCliBackend, args: string[], overri
     const pathDirs = (options.pathDirs || (env.PATH || env.Path || '').split(platform === 'win32' ? ';' : ':')).map(d => d.replace(/^"|"$/g, '')).filter(d => path.isAbsolute(d));
     const tryPath = (target: string, source: string): CliLaunch | undefined => {
         const script = nodeScript(target);
-        if (file(target, platform, script)) return { executable: script ? process.execPath : target, args: script ? [target, ...args] : args, path: target, source };
+        if (file(target, platform, script)) return { executable: script ? agentNode(target, platform, env, home) : target, args: script ? [target, ...args] : args, path: target, source };
+    };
+    const tryLauncher = (target: string, source: string): CliLaunch => {
+        const command = cliCommand(target, args, platform, env);
+        if (command.executable !== process.execPath) return { ...command, path: command.executable, source };
+        const entry = command.args[0];
+        return { ...command, executable: agentNode(entry, platform, env, home), path: entry, source };
     };
     let skippedCursorAlias = false;
     const isCursorAlias = (target: string): boolean => {
@@ -65,7 +87,7 @@ export function resolveAgentCli(backend: AgentCliBackend, args: string[], overri
             const native = tryPath(target, source);
             if (native) return native;
             if (platform === 'win32' && file(path.join(dir, name + '.cmd'), platform)) {
-                try { const command = cliCommand(path.join(dir, name + '.cmd'), args, platform, env); return { ...command, path: command.executable === process.execPath ? command.args[0] : command.executable, source }; } catch { /* unsupported shim */ }
+                try { return tryLauncher(path.join(dir, name + '.cmd'), source); } catch { /* unsupported shim */ }
             }
         }
         return cursorPackage(dir, source);
@@ -77,14 +99,13 @@ export function resolveAgentCli(backend: AgentCliBackend, args: string[], overri
                 if (file(expanded, platform) && /^(?:cursor-agent|agent)\.(?:cmd|ps1)$/i.test(path.basename(expanded))) {
                     const launch = cursorPackage(path.dirname(expanded), 'configured'); if (launch) return launch;
                 }
-                const command = cliCommand(expanded, args, platform, env);
-                return { ...command, path: command.executable === process.execPath ? command.args[0] : command.executable, source: 'configured' };
+                return tryLauncher(expanded, 'configured');
             }
             const launch = tryPath(expanded, 'configured'); if (launch) return launch;
         } else {
             for (const dir of pathDirs) {
                 const launch = tryPath(path.join(dir, expanded + (platform === 'win32' && !path.extname(expanded) ? '.exe' : '')), 'configured'); if (launch) return launch;
-                if (platform === 'win32') try { const command = cliCommand(path.join(dir, expanded), args, platform, env); if (file(command.executable, platform)) return { ...command, path: command.executable === process.execPath ? command.args[0] : command.executable, source: 'configured' }; } catch { /* next PATH entry */ }
+                if (platform === 'win32') try { const command = tryLauncher(path.join(dir, expanded), 'configured'); if (file(command.executable, platform)) return command; } catch { /* next PATH entry */ }
             }
         }
         throw new Error(`Configured ${backend} CLI not found: ${expanded}. Fix KEEPWORK_${backend === 'gemini' ? 'ANTIGRAVITY' : backend.toUpperCase()}_PATH.`);

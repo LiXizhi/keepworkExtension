@@ -1,5 +1,6 @@
 import * as http from 'node:http';
 import { agentAccountCatalog } from '../core/agentAccountActions';
+import { QWEN_WORK_AUTH_UNAVAILABLE } from '../core/agentCliBackends';
 import { AGENT_BACKENDS, AgentSessions, ownerKey } from '../core/agentSessions';
 
 export async function handleAgentHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL, manager: AgentSessions) {
@@ -138,6 +139,9 @@ export async function handleAgentHttp(req: http.IncomingMessage, res: http.Serve
         }
         send(404, { error: 'Unknown agent operation' });
     } catch (error) {
-        if (!res.headersSent) send(400, { error: (error as Error).message, acceptanceUnknown: (error as any).acceptanceUnknown === true }); else res.end();
+        const message = (error as Error).message;
+        if (res.headersSent) res.end();
+        else if (message === QWEN_WORK_AUTH_UNAVAILABLE) send(422, { error: message, code: 'UNSUPPORTED_FEATURE' });
+        else send(400, { error: message, acceptanceUnknown: (error as any).acceptanceUnknown === true });
     }
 }

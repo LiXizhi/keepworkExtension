@@ -34,6 +34,27 @@ function fixture(t, platform) {
     const put = (rel, content = '') => { const target = path.join(home, rel); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, content, { mode: 0o755 }); return target; };
     return { home, options, put };
 }
+test('npm CLIs in the managed user prefix use the portable Node runtime when system PATH is stale', t => {
+    const mac = fixture(t, 'darwin');
+    const macEntry = mac.put('.npm-global/bin/qwen', '#!/usr/bin/env node\n');
+    const macNode = mac.put('.local/share/keepwork/node-v24.24.0/bin/node');
+    const macArgs = ['--acp'];
+    assert.deepEqual(resolveAgentCli('qwen', macArgs, undefined, mac.options),
+        { executable: macNode, args: [macEntry, ...macArgs], path: macEntry, source: 'common' });
+    const custom = mac.put('custom/qwen', '#!/usr/bin/env node\n');
+    assert.equal(resolveAgentCli('qwen', macArgs, custom, mac.options).executable, process.execPath);
+
+    const win = fixture(t, 'win32');
+    win.options.env.APPDATA = path.join(win.home, 'Roaming');
+    win.options.env.LOCALAPPDATA = path.join(win.home, 'Local');
+    win.put('Roaming/npm/qwen.cmd', '"%dp0%\\node_modules\\@qwen-code\\qwen-code\\bin\\qwen.js" %*');
+    const entry = win.put('Roaming/npm/node_modules/@qwen-code/qwen-code/bin/qwen.js');
+    const node = win.put('Local/Keepwork/node-v24.24.0/node.exe');
+    assert.deepEqual(resolveAgentCli('qwen', macArgs, undefined, win.options),
+        { executable: node, args: [entry, ...macArgs], path: entry, source: 'common' });
+    fs.unlinkSync(node);
+    assert.equal(resolveAgentCli('qwen', macArgs, undefined, win.options).executable, process.execPath);
+});
 test('千问办公 selects the newest complete Windows bundle independently of Qwen Code and PATH', t => {
     const { home, options, put } = fixture(t, 'win32');
     options.env.LOCALAPPDATA = path.join(home, 'Local');
@@ -41,7 +62,7 @@ test('千问办公 selects the newest complete Windows bundle independently of Q
     const spec = AGENT_CLI.qwenwork;
     assert.deepEqual(spec.commands, ['qoderclicn']);
     assert.deepEqual(spec.args, ['--acp']);
-    assert.equal(spec.login, 'qoderclicn login');
+    assert.equal(spec.login, '');
     assert.equal(spec.installUrl, 'https://qwenwork.cn/download');
     assert.equal(spec.npm, undefined);
     const bundle = version => 'Local/Programs/QwenWorkCN/' + version + '/resources/bin/';
@@ -63,12 +84,12 @@ test('千问办公 selects the newest complete Windows bundle independently of Q
     options.env.KEEPWORK_QWENWORK_PATH = fallback;
     assert.equal(resolve().path, fallback);
 });
-test('千问办公 selects its macOS application bundle before PATH for login', t => {
+test('千问办公 discovers its macOS application bundle before PATH', t => {
     const { options, put } = fixture(t, 'darwin');
     const bundled = put('Applications/千问办公.app/Contents/Resources/bin/qoderclicn');
     options.pathDirs = [path.dirname(put('path/qoderclicn'))];
-    const login = resolveAgentCli('qwenwork', ['login'], undefined, options);
-    assert.deepEqual(login, { executable: bundled, args: ['login'], path: bundled, source: 'desktop' });
+    const launch = resolveAgentCli('qwenwork', [], undefined, options);
+    assert.deepEqual(launch, { executable: bundled, args: [], path: bundled, source: 'desktop' });
 });
 test('Cursor discovery rejects another provider named agent, including aliases in common directories', t => {
     const { home, options, put } = fixture(t, 'darwin');

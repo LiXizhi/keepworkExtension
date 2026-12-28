@@ -1,7 +1,9 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync, symlinkSync, writeFileSync } = require('node:fs');
+const { once } = require('node:events');
+const { appendFileSync, constants, copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync, symlinkSync, writeFileSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const h = require('./harness.cjs');
@@ -181,6 +183,79 @@ test('named Codex accounts isolate login, discovery and persisted session execut
   const reads = calls().slice(beforeHistory);
   assert.deepEqual(reads.map(row => row.method), ['thread/list', 'thread/list', 'thread/read']);
   reads.forEach(assertGrokxHome);
+
+  await t.test('detached GrokX reports a live rollout writer until completion, abort or writer exit', {
+    skip: process.platform !== 'darwin' && 'Requires the macOS rollout writer probe',
+  }, async () => {
+    const rolloutDir = path.join(grokxHome, 'sessions', '2026', '12', '25');
+    const rollout = path.join(rolloutDir, `rollout-2026-12-25T15-44-00-${attached.threadId}.jsonl`);
+    const outsideRollout = path.join(directory, path.basename(rollout));
+    const redirectedRollout = path.join(rolloutDir, `rollout-redirected-${attached.threadId}.jsonl`);
+    const nativeStateFile = log + '.native-state.json';
+    mkdirSync(rolloutDir, { recursive: true });
+    const record = (type, payload, file = rollout) => appendFileSync(file, JSON.stringify({ type, payload }) + '\n');
+    record('session_meta', { id: attached.threadId });
+    record('session_meta', { id: attached.threadId }, outsideRollout);
+    record('event_msg', { type: 'task_started', turn_id: 'external-turn' }, outsideRollout);
+    symlinkSync(outsideRollout, redirectedRollout, 'file');
+    const lifecycle = (type, turnId) => record('event_msg', { type, turn_id: turnId });
+    const publish = (status, text, rolloutPath = rollout) => writeFileSync(nativeStateFile, JSON.stringify({
+      threads: { [attached.threadId]: {
+        id: attached.threadId, cwd: root, path: rolloutPath, status: { type: 'notLoaded' }, turns: [{
+          id: 'external-turn', status, items: [{ id: 'external-answer', type: 'agentMessage', text }],
+        }],
+      } },
+    }));
+    const codexWriter = path.join(directory, 'codex-fixture-writer');
+    copyFileSync(process.execPath, codexWriter, constants.COPYFILE_FICLONE);
+    const writer = spawn(codexWriter, ['-e', `
+      const { openSync, closeSync } = require('node:fs');
+      const files = process.argv.slice(1).map(path => openSync(path, 'a'));
+      process.on('disconnect', () => files.forEach(closeSync));
+      process.send('ready');
+    `, rollout, outsideRollout], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    const writerExited = new Promise(resolve => {
+      writer.once('exit', resolve);
+      writer.once('error', () => resolve(null));
+    });
+    try {
+      const [message] = await once(writer, 'message', { signal: AbortSignal.timeout(5000) });
+      assert.equal(message, 'ready');
+      assert.equal(attached.externalBusy, false);
+      const beforeExternalTurn = calls().length;
+      lifecycle('task_started', 'external-turn');
+      publish('interrupted', 'External reply in progress');
+      const running = await ok(nativeThread);
+      assert.equal(running.id, attached.id);
+      assert.equal(running.externalBusy, true, 'the isolated app-server cannot see the live turn');
+      assert.equal(running.items.find(item => item.id === 'external-answer')?.text, 'External reply in progress');
+      assert.notEqual((await request('account-sessions/' + attached.id + '/turns', { requestId: 'race-external-turn', text: 'Do not race GrokX' })).status, 200);
+      publish('interrupted', 'External reply in progress', redirectedRollout);
+      assert.equal((await ok(nativeThread)).externalBusy, false, 'a rollout symlink outside the selected profile cannot mark a session busy');
+      lifecycle('task_complete', 'external-turn');
+      publish('completed', 'External reply completed');
+      const finished = await ok('account-sessions/' + attached.id);
+      assert.equal(finished.externalBusy, false);
+      assert.equal(finished.items.find(item => item.id === 'external-answer')?.text, 'External reply completed');
+      lifecycle('task_started', 'cancelled-turn');
+      publish('interrupted', 'External reply being cancelled');
+      assert.equal((await ok(nativeThread)).externalBusy, true);
+      lifecycle('turn_aborted', 'cancelled-turn');
+      assert.equal((await ok(nativeThread)).externalBusy, false);
+      lifecycle('task_started', 'abandoned-turn');
+      assert.equal((await ok(nativeThread)).externalBusy, true);
+      writer.disconnect();
+      assert.equal(await writerExited, 0);
+      assert.equal((await ok(nativeThread)).externalBusy, false);
+      const externalReads = calls().slice(beforeExternalTurn);
+      assert.deepEqual(externalReads.map(row => row.method), Array(7).fill('thread/read'));
+      externalReads.forEach(assertGrokxHome);
+    } finally {
+      if (writer.connected) writer.disconnect();
+      await writerExited;
+      rmSync(nativeStateFile, { force: true });
+    }
+  });
 
   // Moving a GrokX thread between profiles can leave two independently accessible copies.
   const businessCopy = await ok('account-native-codex/' + business.id + '/' + attached.threadId);

@@ -13,6 +13,11 @@ impl AgentManager {
         for backend in BACKENDS {
             let spec = definition(backend).unwrap();
             let mut item = json!({"name":spec.name,"available":false,"actions":{}});
+            if *backend == "qwenwork" {
+                item["error"] = json!(QWEN_WORK_AUTH_UNAVAILABLE);
+                catalog.insert(backend.to_string(), item);
+                continue;
+            }
             match discover(backend) {
                 Err(error) => item["error"] = json!(error),
                 Ok(launch) => {
@@ -29,7 +34,6 @@ impl AgentManager {
                             }
                             "kimi" | "copilot" => (vec!["login"], Some(vec![]), Some("/logout")),
                             "qwen" => (vec![], None, Some("/auth")),
-                            "qwenwork" => (vec!["login"], None, None),
                             "deepseek" => (vec!["web"], None, None),
                             "trae" => (vec!["--help"], None, None),
                             _ => (vec![], Some(vec![]), Some("/logout")),
@@ -167,6 +171,15 @@ impl AgentManager {
                 }
             }
             if executable_only {
+                result.insert(backend.into(), value);
+                continue;
+            }
+            if backend == "qwenwork" {
+                value["available"] = json!(false);
+                value["protocolSupported"] = json!(false);
+                value["setup"] = json!("qwenwork-account");
+                value["error"] = json!(QWEN_WORK_AUTH_UNAVAILABLE);
+                value.as_object_mut().unwrap().remove("cli");
                 result.insert(backend.into(), value);
                 continue;
             }
@@ -408,6 +421,9 @@ impl AgentManager {
         let backend = input["backend"].as_str().unwrap_or("codex");
         let spec = definition(backend).ok_or("Unsupported agent backend")?;
         let account = codex_accounts::account_id(backend, input.get("accountId"))?;
+        if backend == "qwenwork" {
+            return Err(QWEN_WORK_AUTH_UNAVAILABLE.into());
+        }
         if backend == "trae" {
             return Ok(
                 json!({"command":"trae-cli --help","message":"Configure your provider API key and model in Trae Agent’s native trae_config.yaml or environment, then reconnect. Trae Agent has no account login command."}),
@@ -463,6 +479,9 @@ impl AgentManager {
         let backend = backend.as_str();
         let spec = definition(backend).ok_or("Unsupported agent backend")?;
         let account = codex_accounts::account_id(backend, input.get("accountId"))?;
+        if backend == "qwenwork" {
+            return Err(QWEN_WORK_AUTH_UNAVAILABLE.into());
+        }
         let codex_home = account.map(|id| self.codex_home(owner, id)).transpose()?;
         let requested_model = optional_text(input, "model", 1024)?;
         if optional_text(input, "effort", 256)?.is_some() {
@@ -827,6 +846,14 @@ impl AgentManager {
         let mut items =
             native::thread_items(&response["thread"], data["threadId"].as_str().unwrap())
                 .map_err(|error| format!("{error}; original registry was preserved"))?;
+        let external_busy = if data["native"] == true {
+            Some(
+                self.native_codex_busy(owner, data["accountId"].as_str(), &response["thread"])
+                    .await,
+            )
+        } else {
+            None
+        };
         let restored = self.edit(session_id, |session| {
             // A native turn may emit while this read is in flight. Keep its
             // newer normalized items when merging the recovered transcript.
@@ -847,9 +874,8 @@ impl AgentManager {
                 }
             }
             session.data["items"] = json!(items);
-            if session.data["native"] == true || session.data["accountNative"] == true {
-                session.data["externalBusy"] =
-                    json!(response["thread"]["status"]["type"] == "active");
+            if let Some(busy) = external_busy {
+                session.data["externalBusy"] = json!(busy);
             }
             session.needs_native_history = false;
             Ok(())
@@ -1117,6 +1143,9 @@ impl AgentManager {
                     json!({"submission":receipt,"session":snapshot(&sessions[session_id].data)}),
                 );
             }
+        }
+        if data["backend"] == "qwenwork" {
+            return Err(QWEN_WORK_AUTH_UNAVAILABLE.into());
         }
         match input.get("contextVersion") {
             Some(value) if *value != 1 => {

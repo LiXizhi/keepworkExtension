@@ -154,6 +154,31 @@ impl AgentManager {
         Ok(result["thread"].clone())
     }
 
+    pub(super) async fn native_codex_busy(
+        &self,
+        _owner: &str,
+        _account: Option<&str>,
+        thread: &Value,
+    ) -> bool {
+        if thread["status"]["type"] == "active" {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if thread["status"]["type"] == "notLoaded" {
+            let home = match _account {
+                Some(account) => self.codex_home(_owner, account).ok(),
+                None => match std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+                    Some(home) => Some(PathBuf::from(home)),
+                    None => crate::config::home_dir().map(|home| home.join(".codex")),
+                },
+            };
+            if let Some(home) = home {
+                return super::native_activity::is_running(home, thread).await;
+            }
+        }
+        false
+    }
+
     pub(super) async fn native_catalog(
         self: &Arc<Self>,
         owner: &str,
@@ -245,6 +270,7 @@ impl AgentManager {
         }
         let thread = self.native_thread(owner, account, thread_id).await?;
         let items = thread_items(&thread, thread_id)?;
+        let external_busy = self.native_codex_busy(owner, account, &thread).await;
         let root = canonical_root(
             thread["cwd"]
                 .as_str()
@@ -267,7 +293,7 @@ impl AgentManager {
             "rootNames":[root.file_name().unwrap_or_default().to_string_lossy()],
             "nativeWorkspace":{"version":1,"roots":[root],"complete":false},
             "model":thread["model"],"archived":false,"removed":false,"status":"idle","mode":"ask",
-            "externalBusy":thread["status"]["type"]=="active","cursor":0,"items":items,
+            "externalBusy":external_busy,"cursor":0,"items":items,
             "pending":[],"submissions":{},"updatedAt":if timestamp(&thread)==0 {now()}else{timestamp(&thread)},
             "aichatContext":false});
         if let Some(account) = account {
@@ -315,19 +341,17 @@ impl AgentManager {
         if ACTIVE.contains(&data["status"].as_str().unwrap_or("")) {
             return Ok(data);
         }
+        let account = data["accountId"].as_str();
         let thread = self
-            .native_thread(
-                owner,
-                data["accountId"].as_str(),
-                data["threadId"].as_str().unwrap(),
-            )
+            .native_thread(owner, account, data["threadId"].as_str().unwrap())
             .await?;
         let items = thread_items(&thread, data["threadId"].as_str().unwrap())?;
+        let external_busy = self.native_codex_busy(owner, account, &thread).await;
         self.edit(session_id, |s| {
             // An explicit turn may claim the session while this read is pending.
             if !ACTIVE.contains(&s.data["status"].as_str().unwrap_or("")) {
                 s.data["items"] = json!(items);
-                s.data["externalBusy"] = json!(thread["status"]["type"] == "active");
+                s.data["externalBusy"] = json!(external_busy);
             }
             Ok(())
         })

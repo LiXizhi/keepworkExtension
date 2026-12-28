@@ -17,6 +17,8 @@ mod history;
 mod images;
 mod item_stream;
 mod native;
+#[cfg(target_os = "macos")]
+mod native_activity;
 mod opencode_config;
 mod path_identity;
 #[cfg(test)]
@@ -30,7 +32,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
-use discovery::{definition, discover, Protocol, BACKENDS};
+use discovery::{definition, discover, Protocol, BACKENDS, QWEN_WORK_AUTH_UNAVAILABLE};
 use harness::{Harness, HarnessEvent};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

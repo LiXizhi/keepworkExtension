@@ -43,7 +43,7 @@ flowchart LR
     Sessions --> Adapter[HarnessAdapter / CodexHarness / AcpHarness / ClaudeHarness / AntigravityHarness / TraeHarness]
     Adapter -->|hidden stdio| Codex[Codex App Server]
     Adapter -->|Claude stream-json| Claude[Claude Code native CLI]
-    Adapter -->|ACP stdio| CLIs[Cursor / 千问办公 / Qwen Code / Kimi / OpenCode / CodeBuddy / Copilot / DeepSeek]
+    Adapter -->|ACP stdio| CLIs[Cursor / Qwen Code / Kimi / OpenCode / CodeBuddy / Copilot / DeepSeek]
     Adapter -->|native NDJSON| Antigravity[Antigravity CLI: agy]
     Adapter -->|run + trajectory| Trae[Trae Agent: trae-cli]
     Adapter --> CopilotRouter[CopilotHarness: native + optional editor models]
@@ -773,7 +773,7 @@ CodeBuddy use the same engine but have separate backend identities and host cach
 | claude | `claude --print --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` | [Official headless guide](https://code.claude.com/docs/en/headless), [official SDK transport](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/transport/subprocess_cli.py) |
 | cursor | `agent acp` (also discovers `cursor-agent`) | [Cursor ACP](https://cursor.com/docs/cli/acp) |
 | trae | `trae-cli run --file <task> --working-dir <root> --trajectory-file <result> --console-type simple` | [Open-source Trae Agent CLI](https://github.com/bytedance/trae-agent/blob/main/trae_agent/cli.py) |
-| qwenwork | `qoderclicn --acp` | [千问办公 desktop download](https://qwenwork.cn/download) |
+| qwenwork | Desktop installation discovery | [千问办公 desktop download](https://qwenwork.cn/download) |
 | qwen | `qwen --acp` | [Official CLI source](https://github.com/QwenLM/qwen-code/blob/main/packages/cli/src/config/config.ts) |
 | gemini | `agy --input-format stream-json --output-format stream-json` (stable backend key; legacy Gemini histories stay readable) | [Antigravity installation](https://antigravity.google/docs/cli/install/) |
 | kimi | `kimi acp` | [Kimi commands](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html) |
@@ -1042,7 +1042,7 @@ Dashboard 的“CLI 账号”分类页按注册表展示全部后端，支持全
 
 `GET /agents/accounts` 返回发现结果和经过登记的登录／登出操作步骤，不执行命令。
 Dashboard 复用按来源隔离的 `/terminal/sessions`：登录或登出打开可见 xterm，使用解析得到的本机可执行文件；需要 `/logout` 等原生交互时，等 CLI 菜单出现后点击下一步。
-千问办公使用独立的 `qwenwork` 后端。先检查 `KEEPWORK_QWENWORK_PATH`，再查找 Windows 上 `%LOCALAPPDATA%/Programs/QwenWorkCN/<版本号>-<构建号>/resources/bin/qoderclicn.exe` 或 macOS 应用包内的 `Contents/Resources/bin/qoderclicn`，最后按常规 PATH 规则查找。登录命令为检测到的可执行文件加 `login`。桌面登录状态和免费积分不代表 CLI 已授权或能执行任务。ACP 初始化后用不含提示词的 `session/new` 检测登录要求。旧 `qwen` 会话和请求仍使用 Qwen Code，两个后端不共用会话。
+千问办公的 `qwenwork` 条目提供桌面客户端安装检测。先检查 `KEEPWORK_QWENWORK_PATH`，再查找 Windows 上 `%LOCALAPPDATA%/Programs/QwenWorkCN/<版本号>-<构建号>/resources/bin/qoderclicn.exe` 或 macOS 应用包内的 `Contents/Resources/bin/qoderclicn`，最后查找 PATH。找到 CLI 时，常规状态接口返回 `setup: "qwenwork-account"`，表示暂无法连接千问办公账号。可执行文件清单仍可用于检测安装。千问办公官网提供账号与用量管理入口。
 
 Qwen Code 通过 `/auth` 管理账号，不提供未经核实的独立登出命令。用户完成授权后点击“完成并检测账号”；命令成功发送不等于登录／登出成功。
 终端输入失败不自动重发；关闭只结束本页账号终端，不停止其他任务或共享 MCP。关闭浏览器后未清理的终端沿用服务现有闲置回收机制。
@@ -1078,9 +1078,12 @@ their existing account bindings.
 
 Known sessions belonging to another owner are excluded/rejected. Catalog access
 uses the existing Origin, owner and optional pairing-token checks. AIChat cloud
-access additionally uses its same-account relay. Native active status is best
-effort across processes; this does not provide terminal steering or cross-process
-locking. Existing request IDs still prevent duplicate daemon turn submissions.
+access additionally uses its same-account relay. On macOS, an open native Codex
+session can report `externalBusy` when an unfinished turn and a live Codex writer
+are both found in that account's verified rollout. AIChat uses this for the typing
+indicator during a turn started outside AIChat, including in GrokX. Native
+activity is best effort across processes. The originating process retains
+terminal control, and existing request IDs prevent duplicate daemon turn submissions.
 
 ## Other native CLI histories
 
@@ -1091,7 +1094,7 @@ Generic endpoints: `GET /agents/native-sessions/{backend}?cursor=` and
 | --- | --- |
 | WorkBuddy / CodeBuddy | Read `$CODEBUDDY_CONFIG_DIR/projects` (default `~/.codebuddy/projects`) JSONL; existing ACP load/prompt with original ID/cwd. Shared namespace prevents duplicate owner attachments. |
 | Claude Code | Read `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`) JSONL; native `--resume` through the stream-json adapter. |
-| Copilot / Cursor / 千问办公 / Qwen Code / Kimi / OpenCode | Installed ACP v1 must advertise `sessionCapabilities.list` and `loadSession`; list metadata, replay via load, prompt same ID. Unsupported versions fail explicitly. |
+| Copilot / Cursor / Qwen Code / Kimi / OpenCode | Installed ACP v1 must advertise `sessionCapabilities.list` and `loadSession`; list metadata, replay via load, prompt same ID. Unsupported versions fail explicitly. |
 | Trae Agent (trae key) | No native session catalog/load/resume contract. Existing AIChat transcripts remain readable; every explicit turn launches an independent task. |
 | Antigravity (gemini key) | Native discovery not implemented: installed CLI exposes conversation resume but no verified metadata catalog including cwd. Existing AIChat sessions remain supported. |
 

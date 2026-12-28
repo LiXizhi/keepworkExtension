@@ -18,7 +18,8 @@ const claudeFixture=path.join(__dirname,'fixtures/fake-claude.cjs');
 const codexFixture=path.join(__dirname,'fixtures/fake-codex-session.cjs');
 const {cliCommand}=require('../src/core/agentCliProcess.ts');
 const {handleAgentHttp}=require('../src/mcp/agentHttp.ts');
-for (const backend of AGENT_BACKENDS.filter(backend=>backend!=='trae')) test(`${backend}: versioned AIChat context and scoped MCP survive two turns and reload without persisting capability`, async t => {
+const sessionBackends = AGENT_BACKENDS.filter(backend => backend !== 'qwenwork');
+for (const backend of sessionBackends.filter(backend=>backend!=='trae')) test(`${backend}: versioned AIChat context and scoped MCP survive two turns and reload without persisting capability`, async t => {
  const {manager, dir, file, owner, adapters} = setup(t);
  const adapter = adapters[backend], calls = [], original = adapter.call.bind(adapter);
  adapter.call = (method, params) => { calls.push({method, params}); return original(method, params); };
@@ -110,12 +111,12 @@ async function done(manager,id,owner) {
 function setup(t,args=[]) {
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'keepwork-backends-'));
  const file=path.join(dir,'registry.json');
- const adapters=Object.fromEntries(AGENT_BACKENDS.map(backend=>[backend,backend==='codex'?new CodexHarness(process.execPath,[codexFixture,...args]):backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture,...args]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture,...args]):backend==='trae'?new TraeHarness(path.join(dir,backend),process.execPath,[traeFixture,...args]):new AcpHarness(backend,path.join(dir,backend),process.execPath,[fixture,...args])]));
+ const adapters=Object.fromEntries(sessionBackends.map(backend=>[backend,backend==='codex'?new CodexHarness(process.execPath,[codexFixture,...args]):backend==='claude'?new ClaudeHarness(path.join(dir,backend),process.execPath,[claudeFixture,...args]):backend==='gemini'?new AntigravityHarness(path.join(dir,backend),process.execPath,[antigravityFixture,...args]):backend==='trae'?new TraeHarness(path.join(dir,backend),process.execPath,[traeFixture,...args]):new AcpHarness(backend,path.join(dir,backend),process.execPath,[fixture,...args])]));
  const manager=new AgentSessions(file,undefined,adapters);
  t.after(()=>{manager.close();});
  return {dir,file,manager,adapters,owner:'fixture-owner'};
 }
-for(const backend of AGENT_BACKENDS) test(`${backend}: shared API status, create, stream, duplicate prevention, ownership and archive`,async t=>{
+for(const backend of sessionBackends) test(`${backend}: shared API status, create, stream, duplicate prevention, ownership and archive`,async t=>{
  const {manager,dir,owner}=setup(t);
  const statuses=await manager.backends();assert.deepEqual(Object.keys(statuses),[...AGENT_BACKENDS]);assert.equal(statuses[backend].available,true);
  const s=await manager.create(owner,{backend,conversationId:'chat',roots:[dir]});assert.equal(s.backend,backend);
@@ -143,7 +144,7 @@ test('backend IDs scope idempotency, native thread collisions, event routing and
  adapters.workbuddy.emit('exit');assert.equal((await manager.read(b.id,owner)).status,'completed');
  await assert.rejects(manager.create(owner,{backend:'arbitrary',conversationId:'x',roots:[dir]}),/Unsupported/);
 });
-for(const backend of AGENT_BACKENDS.filter(b=>b!=='codex'&&b!=='gemini'&&b!=='trae')) test(`${backend}: permissions, interrupt and daemon restart preserve history without resending`,async t=>{
+for(const backend of sessionBackends.filter(b=>b!=='codex'&&b!=='gemini'&&b!=='trae')) test(`${backend}: permissions, interrupt and daemon restart preserve history without resending`,async t=>{
  const {manager,dir,file,owner}=setup(t);
  const s=await manager.create(owner,{backend,conversationId:'x',roots:[dir]});
  await manager.turn(s.id,owner,{requestId:'permission',text:'permission'});
@@ -174,13 +175,17 @@ test('Windows npm launcher resolves to argument-only Node execution, preserving 
  const args=['--acp','text with $() & spaces'];const command=cliCommand(path.join(dir,'copilot.cmd'),args,'win32');
  assert.deepEqual(command,{executable:process.execPath,args:[script,...args]});
 });
-test('HTTP backends and creation select all providers; login is explicit and unsupported providers rejected',async t=>{
+test('HTTP lists every provider and creates sessions only for enabled backends',async t=>{
  const {manager,dir}=setup(t);
  const http=require('node:http');const server=http.createServer((req,res)=>handleAgentHttp(req,res,new URL(req.url,'http://localhost'),manager));
  await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
  const url=`http://127.0.0.1:${server.address().port}/agents/`,headers={Origin:'http://localhost:3000','X-Agent-Owner':'a'.repeat(32),'Content-Type':'application/json'};
  const statuses=await fetch(url+'backends',{headers}).then(r=>r.json());assert.deepEqual(Object.keys(statuses),[...AGENT_BACKENDS]);
- for(const backend of AGENT_BACKENDS){const s=await fetch(url+'sessions',{method:'POST',headers,body:JSON.stringify({backend,conversationId:backend,roots:[dir]})}).then(r=>r.json());assert.equal(s.backend,backend);}
+ assert.equal(statuses.qwenwork.available,false);
+ for(const backend of sessionBackends){const s=await fetch(url+'sessions',{method:'POST',headers,body:JSON.stringify({backend,conversationId:backend,roots:[dir]})}).then(r=>r.json());assert.equal(s.backend,backend);}
+ const blocked=await fetch(url+'sessions',{method:'POST',headers,body:JSON.stringify({backend:'qwenwork',conversationId:'qwenwork',roots:[dir]})});
+ assert.equal(blocked.status,422);
+ assert.equal((await blocked.json()).code,'UNSUPPORTED_FEATURE');
  assert.equal((await fetch(url+'login',{method:'POST',headers,body:JSON.stringify({backend:'workbuddy'})}).then(r=>r.json())).command,'codebuddy /login');
 });
 test('verification reports every provider and never counts probe-only availability as real success',async t=>{
@@ -205,10 +210,10 @@ test('native model discovery requiring authentication marks the connected CLI as
  const result=await manager.status('cursor');assert.equal(result.available,true);assert.equal(result.authenticated,false);assert.equal(result.authState,'required');assert.equal(result.modelsError,'Authentication required');
 });
 
-for (const backend of ['cursor', 'copilot', 'qwenwork']) {
+for (const backend of ['cursor', 'copilot']) {
  test(`${backend}: refresh reads a login completed after the metadata process started`, async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),backend+'-login-refresh-')),marker=path.join(dir,'signed-in'),log=path.join(dir,'rpc.log');
-  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-marker='+marker,'--log='+log,...(backend==='qwenwork'?['--qoder-auth']:[])]);
+  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-marker='+marker,'--log='+log]);
   const manager=new AgentSessions(path.join(dir,'registry'),undefined,{[backend]:adapter});
   t.after(()=>{manager.close();fs.rmSync(dir,{recursive:true,force:true});});
   const scope={owner:'fixture-owner',cwd:dir,conversationId:'login-refresh'};
@@ -226,7 +231,7 @@ for (const backend of ['cursor', 'copilot', 'qwenwork']) {
 
  test(`${backend}: metadata authentication failures never recycle an owned running session`, async t => {
   const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),backend+'-login-owned-'))),rejected=path.join(dir,'metadata');fs.mkdirSync(rejected);
-  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-reject-cwd='+canonicalRoot(rejected),...(backend==='qwenwork'?['--qoder-auth']:[])]);
+  const adapter=new AcpHarness(backend,dir,process.execPath,[fixture,'--auth-reject-cwd='+canonicalRoot(rejected)]);
   const manager=new AgentSessions(path.join(dir,'registry'),undefined,{[backend]:adapter});
   t.after(()=>{manager.close();fs.rmSync(dir,{recursive:true,force:true});});
   const session=await manager.create('fixture-owner',{backend:backend,conversationId:'owned',roots:[dir]});

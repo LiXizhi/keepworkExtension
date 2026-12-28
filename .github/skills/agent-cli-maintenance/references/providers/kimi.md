@@ -16,7 +16,7 @@
 - 登录入口：`kimi login`。在用户可见终端让用户完成授权，不复制凭据。
 - 更新：沿用原安装渠道核对官方稳定版，再执行对应包管理器更新；先记录旧版本与回退方法。
 
-- 当前 TypeScript/npm Kimi Code 与旧 Python kimi-cli 分开，当前 npm 路径要求 Node >=22.19.0；Windows 需要 Git Bash。核对迁移说明，不能误升级到另一种实现。
+- 当前 TypeScript/npm Kimi Code 与旧 Python kimi-cli 分开，当前 npm 包要求 Node >=24.15.0；Windows 需要 Git Bash。核对迁移说明，不能误升级到另一种实现。
 
 ## 维护验证
 

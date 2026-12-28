@@ -3,7 +3,9 @@
 //! A prompt is sent once. EOF, timeout and process exit never replay a request.
 //! The owner/session manager decides which native operations are permitted.
 
-use super::discovery::{child_path, definition, discover, CliLaunch, Protocol};
+use super::discovery::{
+    child_path, definition, discover, CliLaunch, Protocol, QWEN_WORK_AUTH_UNAVAILABLE,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -223,6 +225,9 @@ impl Harness {
         proxy: &str,
     ) -> Result<Arc<Self>, String> {
         let spec = definition(backend).ok_or_else(|| "Unsupported agent backend".to_string())?;
+        if backend == "qwenwork" {
+            return Err(QWEN_WORK_AUTH_UNAVAILABLE.into());
+        }
         if !spec.protocol.supported() {
             return Err(format!(
                 "{} native protocol is not yet available in Rust MCP (UNSUPPORTED_FEATURE)",

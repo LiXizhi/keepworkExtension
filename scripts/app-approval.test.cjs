@@ -14,7 +14,7 @@ const { AcpHarness } = require('../src/core/acpHarness.ts');
 const { ClaudeHarness } = require('../src/core/claudeHarness.ts');
 const { AntigravityHarness } = require('../src/core/antigravityHarness.ts');
 const { TraeHarness } = require('../src/core/traeHarness.ts');
-const backends = AGENT_BACKENDS.filter(backend => backend !== 'codex');
+const backends = AGENT_BACKENDS.filter(backend => backend !== 'codex' && backend !== 'qwenwork');
 const turnScoped = ['trae', 'gemini'];
 const nativeScoped = backends.filter(backend => !turnScoped.includes(backend));
 
@@ -86,6 +86,14 @@ for (const backend of backends) {
         }
     });
 }
+
+test('千问办公 cannot create an App approval session before account support is available', async t => {
+    const f = setup(t, 'qwenwork');
+    await assert.rejects(f.manager.create(f.owner, {
+        backend: 'qwenwork', conversationId: 'app', roots: [f.root], mode: 'craft', approvalMode: 'app',
+    }), { message: /^UNSUPPORTED_FEATURE:/ });
+    assert.deepEqual(f.dispatches, []);
+});
 
 for (const backend of nativeScoped) {
     test(`${backend}: explicit App approval pauses Craft native requests until its owner responds`, async t => {

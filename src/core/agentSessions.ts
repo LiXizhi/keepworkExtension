@@ -13,7 +13,7 @@ import { OpenCodeConfig } from './opencodeConfig';
 import { OpenCodeHarness } from './opencodeHarness';
 import { agentAccountDisplay } from './agentAccount';
 import { approvalDecision, execpolicyDecisions, canAutoApprove, toolApprovalDecision } from './agentApproval';
-import { AGENT_BACKENDS, AGENT_CLI } from './agentCliBackends';
+import { AGENT_BACKENDS, AGENT_CLI, QWEN_WORK_AUTH_UNAVAILABLE } from './agentCliBackends';
 import { resolveAgentCli } from './agentCliProcess';
 import { AichatToolBridge } from './aichatToolBridge';
 import { AichatWorkspaceFiles, WORKSPACE_FILE_TOOL } from './aichatWorkspaceFiles';
@@ -197,6 +197,7 @@ export class AgentSessions {
         }
     }
     private adapterFor(backend: string = 'codex') {
+        if (backend === 'qwenwork') throw new Error(QWEN_WORK_AUTH_UNAVAILABLE);
         if (!AGENT_BACKENDS.includes(backend as Backend) || !this.adapters[backend]) throw new Error('Unsupported agent backend');
         return this.adapters[backend];
     }
@@ -284,6 +285,14 @@ export class AgentSessions {
         if (scope.sessionId) { session = this.get(scope.sessionId, scope.owner || ''); if (session.backend !== backend) throw new Error('Agent backend mismatch'); }
         const cwd = scope.cwd ? canonicalRoot(scope.cwd) : undefined;
         if (scope.conversationId && !/^[\w-]{1,160}$/.test(scope.conversationId)) throw new Error('Invalid conversation ID');
+        if (backend === 'qwenwork') {
+            const spec = AGENT_CLI.qwenwork;
+            const info = { name: spec.name, protocol: spec.protocol, installUrl: spec.installUrl,
+                available: false, authenticated: null, probe: 'executable', models: [] };
+            try { resolveAgentCli(backend, spec.args); }
+            catch (error) { return { ...info, error: (error as Error).message }; }
+            return { ...info, protocolSupported: false, setup: 'qwenwork-account', error: QWEN_WORK_AUTH_UNAVAILABLE };
+        }
         let adapter: HarnessAdapter | undefined;
         try {
             adapter = this.adapterFor(backend);
@@ -291,10 +300,7 @@ export class AgentSessions {
             const account = await this.capability(backend, 'account/read');
             let result: any = {}, modelsError: string | undefined;
             try { result = AGENT_CLI[backend as Backend].protocol === 'acp' ? await adapter.call('model/list', { limit: 100, cwd, threadId: session?.threadId,
-                // Qoder reports login requirements on session/new, not initialize. Probe
-                // with a prompt-free preview even before setup has a conversation.
-                catalogKey: scope.owner && scope.conversationId ? scope.owner + ':' + scope.conversationId
-                    : backend === 'qwenwork' && !session ? (scope.owner || '') + ':@setup' : undefined,
+                catalogKey: scope.owner && scope.conversationId ? scope.owner + ':' + scope.conversationId : undefined,
                 ...(backend === 'opencode' ? { routeModel: session?.model, includeManagedOpenCode: scope.includeManagedOpenCode } : {}),
                 readOnly: !!session && (session.archived || ACTIVE.has(session.status)
                     || (backend === 'opencode' && session.aichatContext && !this.loaded.has(session.id))),
@@ -435,6 +441,7 @@ export class AgentSessions {
     }
     async read(id: string, owner: string) {
         const s = this.get(id, owner);
+        if (s.backend === 'qwenwork') return this.view(s);
         if (s.native && !ACTIVE.has(s.status)) {
             const result = await this.forSession(s).call(s.backend === 'codex' ? 'thread/read' : 'thread/native/read', {threadId: s.threadId, includeTurns: true});
             if (s.backend === 'codex') s.nativeWorkspace = await codexWorkspace(result.thread, s.roots[0]);
@@ -461,6 +468,7 @@ export class AgentSessions {
         if (input.contextVersion === 1 && !s.aichatContext) throw new Error('This older CLI session has no AIChat MCP connection; start a new chat to enable context and tools');
         if (!/^[\w-]{1,160}$/.test(input.requestId || '')) throw new Error('requestId required');
         if (s.submissions[input.requestId]) return { submission: s.submissions[input.requestId], session: this.view(s) };
+        if (s.backend === 'qwenwork') throw new Error(QWEN_WORK_AUTH_UNAVAILABLE);
         if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 200000) throw new Error('Text required (maximum 200000 characters)');
         if (s.archived || s.externalBusy || ACTIVE.has(s.status)) throw new Error('Session is archived or already running');
         const images = agentImageParts(s.backend, input.images);

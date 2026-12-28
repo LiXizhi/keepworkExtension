@@ -10,7 +10,7 @@ test('account display whitelists bounded metadata and never forwards native cred
  assert.deepEqual(agentAccountDisplay({type:'apiKey',key:'secret',email:'stale@example.test'}),{type:'apiKey'});
  assert.equal(agentAccountDisplay({name:'x'.repeat(1000)}).name.length,254);
 });
-for(const backend of AGENT_BACKENDS)test(`${backend} status exposes only display identity and refresh removes stale accounts`,async t=>{
+for(const backend of AGENT_BACKENDS.filter(id=>id!=='qwenwork'))test(`${backend} status exposes only display identity and refresh removes stale accounts`,async t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'account-status-'));let value={account:{email:'old@example.test',token:'secret'}};
  class Adapter extends EventEmitter {async call(method){return method==='account/read'?value:{data:[]};}close(){}}
  const manager=new AgentSessions(path.join(dir,'sessions.json'),undefined,{[backend]:new Adapter()});
@@ -20,6 +20,31 @@ for(const backend of AGENT_BACKENDS)test(`${backend} status exposes only display
  assert.deepEqual((await manager.status(backend,{refresh:true})).account,{username:'new-user'});
  value={account:null};const signedOut=await manager.status(backend,{refresh:true});assert.equal(signedOut.authenticated,false);assert.equal(signedOut.account,undefined);
  assert.ok(!JSON.stringify(signedOut).includes('secret'));
+});
+test('千问办公 status reports the account boundary without asking the CLI for identity or models',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'qwenwork-account-status-'));
+ const calls=[];
+ class Adapter extends EventEmitter {
+  async call(method){calls.push(method);throw Error('Native adapter must remain idle');}
+  refreshCapabilities(){calls.push('refresh');}
+  close(){}
+ }
+ const manager=new AgentSessions(path.join(dir,'sessions.json'),undefined,{qwenwork:new Adapter()});
+ const previous=process.env.KEEPWORK_QWENWORK_PATH;
+ process.env.KEEPWORK_QWENWORK_PATH=__filename;
+ t.after(()=>{
+  if(previous===undefined)delete process.env.KEEPWORK_QWENWORK_PATH;
+  else process.env.KEEPWORK_QWENWORK_PATH=previous;
+  manager.close();
+  fs.rmSync(dir,{recursive:true,force:true});
+ });
+ const status=await manager.status('qwenwork',{refresh:true});
+ assert.equal(status.setup,'qwenwork-account');
+ assert.equal(status.available,false);
+ assert.equal(status.authenticated,null);
+ assert.equal(status.account,undefined);
+ assert.deepEqual(status.models,[]);
+ assert.deepEqual(calls,[]);
 });
 for(const mode of ['signed-in','signed-out','old-cli'])test(`Claude native account status: ${mode}`,async t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'claude-account-'));

@@ -141,7 +141,7 @@ static DEFINITIONS: &[BackendDefinition] = &[
         commands: &["qoderclicn"],
         args: &["--acp"],
         npm: None,
-        login: "qoderclicn login",
+        login: "",
         install_url: "https://qwenwork.cn/download",
     },
     BackendDefinition {
@@ -200,6 +200,9 @@ static DEFINITIONS: &[BackendDefinition] = &[
         install_url: "https://github.com/deepseek-ai/deepseek-harness",
     },
 ];
+
+pub(super) const QWEN_WORK_AUTH_UNAVAILABLE: &str =
+    "UNSUPPORTED_FEATURE: Qwen Work account authorization is unavailable.";
 
 pub fn definition(id: &str) -> Option<&'static BackendDefinition> {
     DEFINITIONS.iter().find(|definition| definition.id == id)
@@ -344,11 +347,50 @@ pub fn search_dirs() -> Vec<PathBuf> {
     result
 }
 
-fn node_executable(directories: &[PathBuf]) -> Option<PathBuf> {
+fn managed_node(script: &Path) -> Option<PathBuf> {
+    // Match the user npm prefix and portable runtime installed by AIChat.
+    let release = "node-v24.24.0";
+    let (prefix, node) = if cfg!(windows) {
+        (
+            PathBuf::from(std::env::var_os("APPDATA")?).join("npm"),
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("Keepwork")
+                .join(release)
+                .join("node.exe"),
+        )
+    } else if cfg!(target_os = "macos") {
+        let home = crate::config::os_home_dir()?;
+        (
+            home.join(".npm-global"),
+            home.join(".local/share/keepwork")
+                .join(release)
+                .join("bin/node"),
+        )
+    } else {
+        return None;
+    };
+    let managed_entry = if cfg!(windows) {
+        script
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(&format!(
+                "{}\\",
+                prefix.to_string_lossy().to_ascii_lowercase()
+            ))
+    } else {
+        script.starts_with(prefix)
+    };
+    (managed_entry && node.is_absolute() && usable_file(&node, false)).then_some(node)
+}
+
+fn node_executable(script: &Path, directories: &[PathBuf]) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("KEEPWORK_NODE_PATH").map(PathBuf::from) {
         if path.is_absolute() && usable_file(&path, false) {
             return Some(path);
         }
+    }
+    if let Some(path) = managed_node(script) {
+        return Some(path);
     }
     directories
         .iter()
@@ -386,7 +428,7 @@ fn launch_path(
         .collect::<Vec<_>>();
     let executable = if script {
         args.insert(0, path.to_string_lossy().into_owned());
-        node_executable(directories)?
+        node_executable(path, directories)?
     } else {
         path.to_path_buf()
     };
@@ -762,7 +804,7 @@ mod tests {
         let work = definition("qwenwork").unwrap();
         assert_eq!(work.commands, &["qoderclicn"]);
         assert_eq!(work.args, &["--acp"]);
-        assert_eq!(work.login, "qoderclicn login");
+        assert!(work.login.is_empty());
         assert_eq!(definition("qwen").unwrap().commands, &["qwen"]);
     }
 

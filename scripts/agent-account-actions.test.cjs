@@ -10,15 +10,14 @@ test('account catalog keeps every provider and separates CLI input from shell co
  assert.equal(catalog.qwen.actions.logout,undefined);
  assert.equal(catalog.qwen.actions.login.input,'/auth');
  assert.equal(catalog.qwenwork.name,'千问办公');
- assert.equal(catalog.qwenwork.actions.login.command,"'/fixture/qwenwork' 'login'");
- assert.equal(catalog.qwenwork.actions.login.input,undefined);
- assert.equal(catalog.qwenwork.actions.logout,undefined);
+ assert.equal(catalog.qwenwork.available,false);
+ assert.deepEqual(catalog.qwenwork.actions,{});
  assert.equal(catalog.codex.actions.logout.command,"'/fixture/codex' 'logout'");
  assert.equal(catalog.claude.actions.login.command,"'/fixture/claude' 'auth' 'login'");
  assert.equal(catalog.trae.actions.login.command,"'/fixture/trae' '--help'");
  assert.equal(catalog.trae.actions.login.label,'配置模型提供商');
  assert.equal(catalog.trae.actions.logout,undefined,'open-source Trae Agent has no account logout subcommand');
- assert.ok(Object.values(catalog).every(item=>item.available));
+ assert.ok(Object.entries(catalog).every(([id,item])=>item.available===(id!=='qwenwork')));
  const absent=agentAccountCatalog(()=>{throw Error('Not installed');});
  assert.equal(Object.keys(absent).length,AGENT_BACKENDS.length);
  assert.ok(Object.values(absent).every(item=>!item.available&&Object.keys(item.actions).length===0));
