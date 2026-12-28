@@ -54,6 +54,8 @@ struct Window {
     target_draft_version: Option<u8>,
     #[serde(rename = "imagePreview", default)]
     image_preview: bool,
+    #[serde(default)]
+    history: bool,
 }
 
 impl Window {
@@ -916,6 +918,7 @@ impl PersonaWechat {
             view["windowsConnectVersion"] = json!(1);
             view["windowsSendGrantVersion"] = json!(1);
             view["windowsChatReadVersion"] = json!(1);
+            view["windowsHistoryVersion"] = json!(2);
         }
         #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
         {
@@ -987,6 +990,9 @@ impl PersonaWechat {
                     view["windowsChatReadGranted"] = json!(true);
                     if binding.window.image_preview {
                         view["windowsImagePreviewGranted"] = json!(true);
+                    }
+                    if binding.window.history {
+                        view["windowsHistoryGranted"] = json!(true);
                     }
                 }
                 view["windowsSendMode"] = json!(binding.window.send_mode);
@@ -2518,15 +2524,19 @@ impl PersonaWechat {
             let offer_read = input["chatReadVersion"].as_u64() == Some(1);
             let offer_images = offer_read && input["imagePreviewVersion"] == 1;
             let offer_target = cfg!(all(windows, not(target_vendor = "win7"))) && input["windowsTargetDraftVersion"] == 1;
+            let offer_history =
+                offer_read && input["directoryVersion"] == 1 && input["historyVersion"] == 2;
             let result = op
                 .call(
-                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,"offerTargetDraft":offer_target,"offerImagePreview":offer_images}),
+                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,
+                        "offerTargetDraft":offer_target,"offerImagePreview":offer_images,"offerHistory":offer_history}),
                     CHANGED,
                 )
                 .await?;
             let mut window = Window::from_selection(result, offered, offer_read)?;
             window.target_draft_version = window.target_draft_version.filter(|v| offer_target && *v == 1);
             window.image_preview &= offer_images && window.chat_read_version == Some(1);
+            window.history &= offer_history && window.chat_read_version == Some(1);
             window
         } else {
             current_window.expect("checked above")
@@ -2550,6 +2560,7 @@ impl PersonaWechat {
             window.confirm();
             window.chat_read_version = None;
             window.image_preview = false;
+            window.history = false;
         }
         let mut state = self.lock();
         if state

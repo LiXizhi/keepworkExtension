@@ -65,6 +65,42 @@ test('Windows directory uses grant-scoped row IDs, explicit sync and idempotent 
     await assert.rejects(ask('read',target));
 });
 
+test('Windows history requires a directory, read consent, an offered grant and an explicit read', async t=>{
+    const home=fs.mkdtempSync(path.join(os.tmpdir(),'wechat-history-'));
+    t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+    for(const [directory,offer,grant,request] of [[0,2,true,2],[1,1,true,2],[1,2,false,2],[1,2,true,1],[1,2,true,2]]) {
+        const allowed=directory===1 && offer===2;
+        let count=100;
+        const instance=new PersonaWechat(home,()=>{},undefined,undefined,{
+            chatReadVersion:1,historyVersion:2,
+            select:async(id,send,read,images,history)=>{
+                assert.equal(history,allowed);
+                return {...firstWindow,chatReadVersion:1,history:grant};
+            },
+            read:async()=>({status:'已连接',rows:[{...sampleRows[0],key:'8.1'}]}),
+            directory:async()=>{throw Error('unexpected sync')},
+            readChat:async(w,recipient,sig,key,images,context,history)=>{
+                assert.equal(history,allowed && grant && request===2);
+                if(history)return {verified:true,recipient,messages:Array(count).fill({text:'重复'}),
+                    history:{version:2,maxMessages:100,visibleCount:3,screens:17,restored:true,reason:'limit'}};
+                return {verified:true,recipient,messages:[]};
+            }
+        });
+        const state=await instance.request('owner','me','connect-windows',undefined,undefined,false,1,1,directory,undefined,offer);
+        assert.equal(state.windowsHistoryVersion,2);
+        assert.equal(state.windowsHistoryGranted===true,allowed && grant);
+        const read=()=>instance.directoryRequest('owner','me',{action:'directory-read',directoryId:state.directoryId,
+            rowKey:'8.1',recipient:sampleRows[0].name,historyVersion:request});
+        const snapshot=await read();
+        if(allowed && grant && request===2){
+            assert.equal(snapshot.messages.length,100);
+            count=101;
+            await assert.rejects(read(),/历史消息范围/);
+        }
+        await instance.request('owner','me','unbind');
+    }
+});
+
 test('Windows directory requires the selected row id as well as the title',{skip:process.platform!=='win32'},()=>{
     const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
     const script=source.slice(source.indexOf('function Get-WxRowKey('),source.indexOf('function Get-WxPage('))+
@@ -107,6 +143,102 @@ test('Windows directory requires the selected row id as well as the title',{skip
         '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
         {input:fixture,windowsHide:true,encoding:'utf8',timeout:15000});
     assert.equal(out.trim(),'ok');
+});
+
+test('history scroll ignores other apps and pointer motion, stops on takeover and checks suspicious scrolls',
+    {skip:process.platform!=='win32'},()=>{
+    const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
+    const guard=source.match(/^  public sealed class TranscriptInput \{.*?^  \}/ms)?.[0];
+    assert.ok(guard);
+    const move=source.slice(source.indexOf('function New-WxHistoryGuard('),source.indexOf('function Assert-WxHistoryList('))
+        +source.slice(source.indexOf('function Move-WxHistoryPage('),source.indexOf('function Get-WxHistoryOverlap('));
+    const script=`
+$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Threading;
+public static class WxWindow {
+    struct Point { public int X, Y; }
+    public static int front=3, hit=3, x=10, down=0, wheels=0;
+    public static bool iconic, switchAway;
+    public static uint tick=1;
+    static uint InputTick() {return tick;}
+    static IntPtr GetForegroundWindow(){
+        var h=(IntPtr)front;
+        if (switchAway) {front=9; switchAway=false;}
+        return h;
+    }
+    static bool GetPhysicalCursorPos(out Point cursor) {cursor=new Point{X=x,Y=1};return true;}
+    static bool IsWindowVisible(IntPtr h) {return h==(IntPtr)3;}
+    static bool IsIconic(IntPtr h) {return iconic;}
+    static IntPtr WindowFromPhysicalPoint(Point p) {return (IntPtr)hit;}
+    static IntPtr GetAncestor(IntPtr h,int id) {return h;}
+    static short GetAsyncKeyState(int key) {
+        if (key!=1 && key!=2 && key!=4) throw new Exception("unexpected key query");
+        return down==key?short.MinValue:(short)0;
+    }
+    public static bool WheelList(IntPtr h,int x,int y,int units) {
+        if (h!=(IntPtr)3 || units!=-120) throw new Exception("wrong wheel target");
+        wheels++; return true;
+    }
+${guard}
+}
+'@
+${move}
+function Resolve-Grant($grant) {return [IntPtr]3}
+function Assert-WxHistoryList($packet,$list) {}
+function Start-Sleep($Milliseconds) {}
+function Get-WxHistoryPage($packet,$list) {
+    return @{mark=$script:mark;handle=[IntPtr]3;area=$area}
+}
+$area=@{Left=20;Top=30;Width=500;Height=440}
+$list=@{Current=@{BoundingRectangle=$area}}
+$packet=@{window=@{pid=7}}
+$page=@{mark='base';handle=[IntPtr]3;area=$area}
+$guard=New-WxHistoryGuard $packet $list
+[WxWindow]::tick++; [WxWindow]::x++
+if ($guard.input.Changed()) { throw 'pointer motion stopped a foreground read' }
+[WxWindow]::tick++; [WxWindow]::switchAway=$true
+if ($guard.input.Changed()) { throw 'focus transition interrupted read' }
+$script:mark='base'
+$null=Move-WxHistoryPage $packet $list $page -1 $guard
+if ($guard.input.VerifyPosition -or [WxWindow]::wheels -ne 1) { throw 'transition did not settle' }
+[WxWindow]::hit=9; [WxWindow]::tick++
+if ($guard.input.Changed()) { throw 'typing in another app stopped read' }
+[WxWindow]::hit=3
+if ($guard.input.Changed() -or $guard.input.VerifyPosition) { throw 'stale input on hover' }
+[WxWindow]::tick++; [WxWindow]::x++
+if ($guard.input.Changed()) { throw 'crossing the chat stopped read' }
+[WxWindow]::tick++
+$script:mark='base'
+$null=Move-WxHistoryPage $packet $list $page -1 $guard
+if ([WxWindow]::wheels -ne 2) { throw 'did not continue behind another app' }
+[WxWindow]::tick++
+$script:mark='moved-by-user'
+try { $null=Move-WxHistoryPage $packet $list $page -1 $guard; throw 'moved an unverified viewport' }
+catch { if ($_.Exception.Message -ne 'scan-user') { throw } }
+if ([WxWindow]::wheels -ne 2) { throw 'ignored user scroll' }
+foreach ($case in 'click','refocus','keyboard','minimize') {
+    [WxWindow]::iconic=$false;[WxWindow]::down=0
+    [WxWindow]::front=if ($case -eq 'keyboard') {3} else {9}
+    $guard=New-WxHistoryGuard $packet $list
+    [WxWindow]::tick++
+    switch ($case) {
+        'click' { [WxWindow]::down=1; [WxWindow]::x++ }
+        'refocus' { [WxWindow]::front=3 }
+        'minimize' { [WxWindow]::iconic=$true }
+    }
+    if (!$guard.input.Changed()) { throw "missed $case" }
+    [WxWindow]::down=0; [WxWindow]::iconic=$false; [WxWindow]::front=9
+    if (!$guard.input.Changed()) { throw "resumed after $case" }
+}
+'ok'
+`;
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const result=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:script,encoding:'utf8',windowsHide:true,timeout:20000});
+    assert.equal(result.trim(),'ok');
 });
 
 test('Windows directory scans overlapping screens without opening chats and restores a middle viewport',{skip:process.platform!=='win32'},()=>{
@@ -965,6 +1097,16 @@ test('native chat receipts require an offered and granted read permission and a 
     assert.equal(seen.at(-1).includeImagePreviews,undefined);
     await windowsWechat.readChat(imageGrant,'叶定邦',undefined,'sample',true);
     assert.equal(seen.at(-1).includeImagePreviews,true);
+    response = {...firstWindow,chatReadVersion:1,history:true};
+    assert.equal((await windowsWechat.select('fixture',false,true)).history,undefined);
+    const recent=await windowsWechat.select('fixture',false,true,false,true);
+    assert.equal(seen.at(-1).offerHistory,true);
+    assert.equal(recent.history,true);
+    response=good;
+    for(const [window,key,request] of [[grant,'key',true],[recent,undefined,true],[recent,'key',false],[recent,'key',true]]) {
+        await windowsWechat.readChat(window,'叶定邦',undefined,key,false,undefined,request);
+        assert.equal(seen.at(-1).includeHistory,window.history && key && request || undefined);
+    }
 });
 
 test('keyboard activity defers WeChat before activation or dispatch, never after button-down',
@@ -1169,6 +1311,20 @@ test('Qt send clicks only the verified button once and requires a new matching m
     }
 });
 
+test('history direction samples an obscured client and leaves ambiguous avatars unassigned',
+    {skip:process.platform!=='win32'},()=>{
+    const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
+    const start=source.indexOf('Add-Type -AssemblyName System.Windows.Forms');
+    const end=source.indexOf('[void][WxWindow]::SetProcessDPIAware()');
+    assert.ok(start>=0 && end>start);
+    const fixture=fs.readFileSync(path.join(__dirname,'fixtures/wechat-avatar-slots.ps1'),'utf8');
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const run=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-STA','-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:fixture.replace('# NATIVE_AVATAR_FUNCTIONS',()=>source.slice(start,end)),windowsHide:true,encoding:'utf8',timeout:20000});
+    assert.equal(run.trim(),'synthetic client pass');
+});
+
 test('WeChat preview crop excludes group labels, rejects clipped or unaligned rows and bounds HiDPI thumbnails',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript}=require('../src/core/wechatWindowScript.ts');
@@ -1240,6 +1396,11 @@ test('native chat read requires separate consent and returns stable visible text
         {text:'第一条',direction:'outgoing'}, {text:'第二条',direction:'incoming'}, {text:'[图片]'}
     ],JSON.stringify(cases.directions));
     assert.equal(cases.directions.switches,0);
+    assert.equal(cases['history-focus'].value.history.front,9,'restore focus before a history read');
+    assert.equal(cases['history-covered'].value.history.covered,true,'do not uncover a background chat');
+    assert.equal(cases['history-covered'].value.messages[0].direction,undefined);
+    assert.equal(cases['history-covered'].captures,0);
+    assert.equal(cases['history-takeover'].foreground,3,'never take focus away from the user');
     const preview=cases['image-ok'];
     assert.equal(preview.captures,1,JSON.stringify(preview));
     assert.deepEqual(preview.value.messages,[
@@ -1549,12 +1710,16 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
         $script:initialChat=$script:hasChat -and $chat.Checked
         $images=$form.Controls['AllowImagePreview']
         $script:hasImages=$null -ne $images
+        $history=$form.Controls['AllowHistory']
+        $script:hasHistory=$null -ne $history
+        if ($history -and $scenario -eq 'grant-chat') { $history.Checked=$false }
         if ($images) {
             if (!$images.Checked -or !$chat.Checked) { throw 'both read options should start checked' }
             if ($scenario -eq 'grant-chat') { $images.Checked=$false }
         }
         if ($chat -and $scenario -eq 'grant-default') { $chat.Checked=$false }
         if ($images -and !$chat.Checked -and $images.Enabled) { throw 'preview must follow chat read consent' }
+        if ($history -and !$chat.Checked -and $history.Enabled) { throw 'history must follow chat read consent' }
         $script:hasOption=$null -ne $option
         $script:initiallyChecked=$script:hasOption -and $option.Checked
         if ($scenario -eq 'grant-target') {
@@ -1574,6 +1739,7 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
     if ($scenario -eq 'grant-target') { $request.offerSessionSend=$true;$request.offerTargetDraft=$true }
     if ($scenario -in 'grant-default','grant-session','grant-chat') { $request.offerChatRead=$true }
     if ($scenario -in 'grant-default','grant-session','grant-invalid','grant-chat') { $request.offerImagePreview=$true }
+    if ($scenario -in 'grant-default','grant-session','grant-invalid','grant-chat') { $request.offerHistory=$true }
     if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session'; $request.offerChatRead='true'; $request.chatReadVersion=1 }
     $script:scans=0; $script:activations=0; $script:wakeAttempts=0
     $script:canApprove=$false
@@ -1587,7 +1753,8 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
       waitingText=$script:waitingText; waitingForWindow=$script:waitingForWindow; available=$script:available;
       needsSelection=$script:needsSelection; canApprove=$script:canApprove; hasOption=$script:hasOption;
       initiallyChecked=$script:initiallyChecked; sendMode=$packet.value.sendMode; hasChat=$script:hasChat; initialChat=$script:initialChat;
-      chatVersion=$packet.value.chatReadVersion; targetVersion=$packet.value.targetDraftVersion; hasImages=$script:hasImages; images=$packet.value.imagePreview}
+      chatVersion=$packet.value.chatReadVersion; targetVersion=$packet.value.targetDraftVersion; hasImages=$script:hasImages; images=$packet.value.imagePreview;
+      hasHistory=$script:hasHistory; history=$packet.value.history}
 }
 ConvertTo-Json -InputObject @($cases) -Compress
 `;
@@ -1641,6 +1808,8 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.deepEqual(selections.map(row => row.chatVersion), [null,null,1,null,1]);
     assert.deepEqual(selections.map(row => row.hasImages), [false,true,true,false,true]);
     assert.deepEqual(selections.map(row => row.images), [null,null,true,null,null]);
+    assert.deepEqual(selections.map(row => row.hasHistory), [false,true,true,false,true]);
+    assert.deepEqual(selections.map(row => row.history), [null,null,true,null,null]);
     for (const [index, response] of result.entries()) {
         assert.equal(response.ok, index >= 6, response.error);
         assert.equal(response.wakeAttempts, ['late','missing','woken'].includes(response.name) ? 1 : 0, response.name);
