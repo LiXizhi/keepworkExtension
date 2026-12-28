@@ -322,6 +322,236 @@ function windowsFixture(t, previousBinding) {
     return {home, file, start, service, request, adapter, prompts, reads, webAccess:() => webAccess};
 }
 
+test('local visual fallback rejects blank and collapsed panes and bounds preview rows', {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    // Exercise the shipped crop and row parser without a desktop, OCR pack or real chats.
+    const fixture = wechatWindowScript.slice(0,wechatWindowScript.lastIndexOf('\ntry {')) + `
+        $image=[Drawing.Bitmap]::new(480,405)
+        $g=[Drawing.Graphics]::FromImage($image)
+        $g.Clear([Drawing.Color]::White)
+        if ([WxWindow]::CropSessions($image)) { throw 'blank' }
+        $g.FillRectangle([Drawing.Brushes]::Gray,0,0,60,405)
+        $g.FillRectangle([Drawing.Brushes]::LightGray,60,32,240,373)
+        $g.FillRectangle([Drawing.Brushes]::White,73,43,178,26)
+        if ([WxWindow]::CropSessions($image)) { throw 'missing avatars' }
+        foreach($i in 0..4){ $g.FillRectangle([Drawing.Brushes]::Blue,72,(94+65*$i),36,36) }
+        $crop=[WxWindow]::CropSessions($image)
+        if (!$crop -or $crop.Width -ne 537 -or $crop.Height -ne 975) { throw 'wrong crop' }
+        $crop.Dispose()
+        $g.FillRectangle([Drawing.Brushes]::White,202,32,278,373)
+        if ([WxWindow]::CropSessions($image)) { throw 'collapsed' }
+        $g.Dispose(); $image.Dispose()
+        function Word($x,$y,$s){ @{BoundingRect=@{X=$x;Y=$y;Width=35;Height=32};Text=$s} }
+        $words=@(
+            Word 440 46 '12:30'
+            Word 40 46 '陈'
+            Word 3 46 '小'
+            Word 3 115 '摘要'
+            Word 3 246 'Second'
+            Word 3 505 'orphan'
+            Word 3 1020 'sixth'
+        )
+        ConvertTo-Json -Compress -InputObject @(Convert-SessionWords $words)
+    `;
+    const bootstrap = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);' +
+        '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const output = require('node:child_process').execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',bootstrap],
+        {input:fixture, encoding:'utf8', timeout:15000, windowsHide:true});
+    assert.deepEqual(JSON.parse(output), [
+        {name:'小陈',preview:'摘要',time:'12:30',pinned:false},
+        {name:'Second',preview:'',time:'',pinned:false},
+    ]);
+});
+
+test('target draft validates the avatar, highlight, heading and empty editor before one paste', {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    const target=wechatWindowScript.match(/^function Set-TargetDraft\(.*?^\}/ms)[0].replaceAll('[WxWindow]','[FakeDraft]');
+    const submit=wechatWindowScript.match(/^function Submit-TargetText\(.*?^\}/ms)[0].replaceAll('[WxWindow]','[FakeDraft]');
+    const fixture=wechatWindowScript.slice(0,wechatWindowScript.lastIndexOf('\ntry {'))+`
+        $img=[Drawing.Bitmap]::new(900,600)
+        $g=[Drawing.Graphics]::FromImage($img)
+        $g.Clear([Drawing.Color]::White)
+        $g.FillRectangle([Drawing.Brushes]::Gray,0,0,60,405)
+        $g.FillRectangle([Drawing.Brushes]::LightGray,60,32,240,373)
+        $g.FillRectangle([Drawing.Brushes]::White,73,43,178,26)
+        $g.FillRectangle([Drawing.Brushes]::SeaGreen,60,145,240,65)
+        $g.FillRectangle([Drawing.Brushes]::Blue,72,94,36,36)
+        $g.FillRectangle([Drawing.Brushes]::Red,72,159,36,36)
+        $g.FillRectangle([Drawing.Brushes]::LightGray,308,448,580,2)
+        $g.FillRectangle([Drawing.Brushes]::LightGray,308,448,2,135)
+        $g.FillRectangle([Drawing.Brushes]::LightGray,886,448,2,135)
+        $g.FillRectangle([Drawing.Brushes]::Gainsboro,830,555,48,25)
+        $g.FillRectangle([Drawing.Brushes]::Gray,842,563,20,8)
+        $g.FillRectangle([Drawing.Brushes]::Gray,320,563,100,8)
+        $key=[WxWindow]::Avatar($img,1)
+        $frame=[WxWindow]::InspectDraft($img,$key,$false)
+        if (!$frame.Selected -or !$frame.Empty -or $frame.RowY -ne 177 -or $frame.EditorY -ne 522) {throw 'geometry'}
+        $chat=[Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(250,250,250))
+        $green=[Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(160,250,157))
+        $g.FillRectangle($chat,301,80,599,366)
+        $g.FillRectangle([Drawing.Brushes]::Blue,320,326,36,36)
+        $g.FillRectangle([Drawing.Brushes]::White,366,326,121,36)
+        $g.FillRectangle([Drawing.Brushes]::Black,392,338,38,9)
+        $g.FillRectangle([Drawing.Brushes]::Red,840,398,36,36)
+        $g.FillRectangle($green,760,398,70,36)
+        $g.FillRectangle([Drawing.Brushes]::Black,775,411,32,10)
+        $read=[WxWindow]::InspectDraft($img,$key,$false,$true)
+        if(!$read.AtTail -or $read.Bubbles.Count -ne 2 -or $read.Bubbles[0].Direction -ne 'in' -or $read.Bubbles[1].Direction -ne 'out'){throw 'visual bubbles'}
+        foreach($b in $read.Bubbles){$b.Image.Dispose()}
+        $g.FillRectangle([Drawing.Brushes]::Black,390,335,20,12)
+        if([WxWindow]::InspectDraft($img,$key,$false).ChatStamp -ceq $read.ChatStamp){throw 'changed transcript'}
+        $green.Dispose();$chat.Dispose()
+        # A short title on a wide window used to be lost in a long blank strip.
+        $g.FillRectangle([Drawing.Brushes]::Black,316,47,84,13)
+        $titleFrame=[WxWindow]::InspectDraft($img,$key,$true)
+        $title=$titleFrame.Title
+        if (!$title -or $title.Width -lt 252 -or $title.Width -gt 300 -or $title.Height -ne 93) {throw 'wide heading'}
+        $title.Dispose()
+        # Never strip additional non-blank suffixes when tightening the crop.
+        $g.FillRectangle([Drawing.Brushes]::Black,427,49,12,11)
+        $suffix=[WxWindow]::InspectDraft($img,$key,$true)
+        if ($suffix.Title.Width -lt 369 -or $suffix.Heading -ceq $titleFrame.Heading) {throw 'heading suffix'}
+        $suffix.Title.Dispose()
+        $g.FillRectangle([Drawing.Brushes]::LightGray,323,463,115,12)
+        if (![WxWindow]::InspectDraft($img,$key,$false).Empty) {throw 'voice hint with disabled send'}
+        $g.FillRectangle([Drawing.Brushes]::Black,320,465,7,15)
+        if ([WxWindow]::InspectDraft($img,$key,$false).Empty) {throw 'overwriting draft'}
+        $g.FillRectangle([Drawing.Brushes]::SeaGreen,830,555,48,25)
+        $g.FillRectangle([Drawing.Brushes]::White,842,563,20,8)
+        $active=[WxWindow]::InspectDraft($img,$key,$false)
+        if (!$active.SendReady -or $active.Empty -or $active.SendX -ne 852 -or $active.SendY -ne 566) {throw 'send geometry'}
+        $g.FillRectangle([Drawing.Brushes]::Red,72,94,36,36)
+        if ([WxWindow]::InspectDraft($img,$key,$false)) {throw 'duplicate avatar'}
+        $g.Dispose(); $img.Dispose()
+        Add-Type -TypeDefinition @'
+public static class FakeDraft {
+  public static int count,pastes,clicks;
+  public static bool ready;
+  public static bool ReadBackDraft(int h,int pid,int s,string body,string key,object frame){
+    return ready && scenario!="wrongBody" && body=="draft";
+  }
+  public static int ClickDraftSend(int h,int pid,int s,string key,object frame){
+    clicks++;
+    if(scenario=="unknown")return 0;
+    ready=false;return 1;
+  }
+  public static string scenario;
+  public static int GetForegroundWindow(){return 1;}
+  public static int LastInteraction(){return 2;}
+  public static bool FocusDraft(int h,int pid,int s,int x,int y){
+    count++; return count==1 ? x==90 && y==177 : x==600 && y==522;
+  }
+  public static object DraftLayout(int h,int pid,string key,bool title){
+    return new {Selected=count>0,RowY=177,Empty=!ready && scenario!="occupied",SendReady=ready,VerifiedAt=3,EditorX=600,EditorY=522,
+      Title=1,Heading=scenario=="changed" && !title ? "changed" : "normal"};
+  }
+  public static bool PasteDraft(int h,int pid,int serial,string body,string anchor,object frame){
+    pastes++;ready=true;return count==2 && body=="draft" && anchor=="avatar";
+  }
+}
+'@
+        function Enter-SendWindow {}
+        function Resolve-Grant {1}
+        function Read-VisualSessions {
+            $row=@{name='chat';draftAnchor='avatar'}
+            if($case -eq 'stale'){$row.draftAnchor='different'}
+            $rows=@($row)
+            if($case -eq 'duplicate'){$rows+=$row}
+            @{rows=$rows}
+        }
+        function Test-DraftHeading { $case -ne 'wrongTitle' }
+        ${target}
+        ${submit}
+        foreach($case in 'wrongTitle','stale','duplicate','changed','occupied','valid'){
+            [FakeDraft]::count=0;[FakeDraft]::scenario=$case
+            $packet=@{window=@{pid=3;targetDraftVersion=1};recipient='chat';text='draft';draftAnchor='avatar'}
+            try {$result=Set-TargetDraft $packet}
+            catch { if($case -eq 'valid' -or $_.Exception.Message -notin 'draft-target','draft-busy'){throw}; continue }
+            if($case -ne 'valid' -or $result.state -ne 'paste-requested'){throw $case}
+        }
+        if([FakeDraft]::clicks -ne 0 -or [FakeDraft]::pastes -ne 1){throw 'draft clicked send'}
+        $packet.action='submit-target-text'
+        foreach($case in 'wrongBody','existing','unknown','empty'){
+            [FakeDraft]::scenario=$case;[FakeDraft]::ready=$case -ne 'empty'
+            [FakeDraft]::count=0;[FakeDraft]::clicks=0;[FakeDraft]::pastes=0
+            try { $result=Submit-TargetText $packet }
+            catch { if($case -eq 'wrongBody' -and $_.Exception.Message -eq 'send-draft' -and ![FakeDraft]::clicks){continue}; throw }
+            if($case -eq 'wrongBody' -or [FakeDraft]::clicks -ne 1 -or [FakeDraft]::pastes -ne [int]($case -eq 'empty')){throw $case}
+            if($result.state -ne $(if($case -eq 'unknown'){'unknown'}else{'submitted'})){throw $case}
+        }
+        [FakeDraft]::clicks
+    `;
+    const bootstrap='[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const output=require('node:child_process').execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-STA','-Command',bootstrap],
+        {input:fixture,encoding:'utf8',timeout:18000,windowsHide:true});
+    assert.equal(output.trim(),'1');
+});
+
+test('draft palette requires confirmation and emits only one paste chord, never Enter', {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
+    const start=wechatWindowScript.indexOf('  public sealed class DraftPalette');
+    const end=wechatWindowScript.indexOf('\n  }',start);
+    assert.ok(start>0 && end>start);
+    // Exercise the shipped WinForms handlers. Replace all desktop, input and
+    // clipboard boundaries so this test cannot paste into the user's session.
+    const palette=wechatWindowScript.slice(start,end)
+        .replace(/    static bool Ready\([\s\S]*?    public static string Run/, `
+    public static int Mode, Chords;
+    static bool Ready(IntPtr h,int pid) { return Mode!=3; }
+    static bool Down(int key) { return false; }
+    static bool InChat(IntPtr h,int pid,Point screen) { return Mode!=2; }
+    public static bool Quiet() { return true; }
+    static string ClipboardBody;
+    static uint Check(uint n,Input[] keys,int size) {
+      if(n!=4 || keys[0].data.key.vk!=17 || keys[1].data.key.vk!=86 ||
+         keys[2].data.key.vk!=86 || keys[3].data.key.vk!=17 ||
+         keys[0].data.key.flags!=0 || keys[1].data.key.flags!=0 ||
+         keys[2].data.key.flags!=2 || keys[3].data.key.flags!=2) throw new Exception("unsafe chord");
+      Chords++; return n;
+    }
+    public static string Run`)
+        .replace('form.Show();', `
+        arm(Mode!=0);
+        var click=typeof(System.Windows.Forms.Control).GetMethod("OnMouseClick",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+        click.Invoke(paste,new object[]{new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left,1,1,1,0)});`)
+        .replaceAll('SendInput(', 'Check(')
+        .replace('System.Windows.Forms.Clipboard.SetText(body,System.Windows.Forms.TextDataFormat.UnicodeText);','ClipboardBody=body;')
+        .replace('System.Windows.Forms.Clipboard.GetText()', 'ClipboardBody');
+    assert.doesNotMatch(palette,/SendInput\(|System\.Windows\.Forms\.Clipboard|form\.Show\(/);
+    const fixture=wechatWindowScript.slice(0,wechatWindowScript.lastIndexOf('\ntry {'))
+        .replace(wechatWindowScript.slice(start,end),palette) + `
+        $handle=[WxWindow]::GetForegroundWindow()
+        if(!$handle){$handle=[WxWindow]::FindWindow('Shell_TrayWnd',[IntPtr]::Zero)}
+        foreach($mode in 0,2,3,1){
+            [WxWindow+DraftPalette]::Mode=$mode
+            $result=[WxWindow+DraftPalette]::Run($handle,0,"多行" + [char]10 + "草稿")
+            if($mode -eq 1 -and $result -ne 'paste-requested'){throw 'missing paste'}
+            if($mode -ne 1 -and $result -ne 'canceled'){throw 'unsafe paste'}
+        }
+        [WxWindow+DraftPalette]::Chords
+    `;
+    const bootstrap='[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+    const output=require('node:child_process').execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-STA','-Command',bootstrap],
+        {input:fixture,encoding:'utf8',timeout:15000,windowsHide:true});
+    assert.equal(output.trim(),'1');
+});
+
+test('visual session previews are owner-only and never authorize a chat operation', async t => {
+    const f = windowsFixture(t);
+    f.adapter.send = f.adapter.readChat = async () => assert.fail('preview used for input');
+    f.adapter.sendGrantVersion = f.adapter.chatReadVersion = 1;
+    f.adapter.window = {...firstWindow, sendMode:'session', chatReadVersion:1};
+    f.adapter.result = {status:'仅可预览会话', rows:sampleRows, notice:'本机文字识别'};
+    const result = await f.service.request('alice','agent','connect-windows',undefined,undefined,false,1,1);
+    assert.deepEqual(result.rows, sampleRows);
+    assert.equal(result.windowsSendVersion, undefined);
+    assert.equal(result.windowsChatReadGranted, undefined);
+    assert.equal(f.service.view('bob','agent').rows, undefined);
+    await assert.rejects(f.service.send('alice','agent','Fixture contact','test',new AbortController().signal,1), /检查|确认|预览/);
+    f.adapter.result = {status:'已连接',rows:sampleRows};
+    assert.equal((await f.request('check-windows')).windowsSendMode,'confirm');
+});
+
 test('declining desktop consent preserves a pending web QR; acceptance binds only the selected window', async t => {
     const web = {owner:'alice', id:'agent', enabled:false, next:0, status:'等待扫码', rows:[], profileId:'a'.repeat(32)};
     const f = windowsFixture(t, web);
@@ -1327,15 +1557,21 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
         if ($images -and !$chat.Checked -and $images.Enabled) { throw 'preview must follow chat read consent' }
         $script:hasOption=$null -ne $option
         $script:initiallyChecked=$script:hasOption -and $option.Checked
+        if ($scenario -eq 'grant-target') {
+            $target=$form.Controls['AllowTargetDraft']
+            if(!$target -or $target.Checked -or $option.Checked){throw 'unexpected permission'}
+            $target.Checked=$true
+        }
         if ($scenario -eq 'grant-default') { $option.Checked=$false }
         return [Windows.Forms.DialogResult]::OK
     }
     return [Windows.Forms.DialogResult]::Cancel
 }
 ${hiddenPicker}
-$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat') {
+$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat','grant-target') {
     $request=@{action='select';persona='fixture'}
     if ($scenario -in 'grant-default','grant-session') { $request.offerSessionSend=$true }
+    if ($scenario -eq 'grant-target') { $request.offerSessionSend=$true;$request.offerTargetDraft=$true }
     if ($scenario -in 'grant-default','grant-session','grant-chat') { $request.offerChatRead=$true }
     if ($scenario -in 'grant-default','grant-session','grant-invalid','grant-chat') { $request.offerImagePreview=$true }
     if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session'; $request.offerChatRead='true'; $request.chatReadVersion=1 }
@@ -1351,7 +1587,7 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
       waitingText=$script:waitingText; waitingForWindow=$script:waitingForWindow; available=$script:available;
       needsSelection=$script:needsSelection; canApprove=$script:canApprove; hasOption=$script:hasOption;
       initiallyChecked=$script:initiallyChecked; sendMode=$packet.value.sendMode; hasChat=$script:hasChat; initialChat=$script:initialChat;
-      chatVersion=$packet.value.chatReadVersion; hasImages=$script:hasImages; images=$packet.value.imagePreview}
+      chatVersion=$packet.value.chatReadVersion; targetVersion=$packet.value.targetDraftVersion; hasImages=$script:hasImages; images=$packet.value.imagePreview}
 }
 ConvertTo-Json -InputObject @($cases) -Compress
 `;
@@ -1392,7 +1628,10 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.equal(woken.activations, 1);
     assert.equal(woken.foregroundRequests, 1);
     assert.match(woken.error, /取消/);
-    const selections = result.slice(6);
+    const selections = result.slice(6,11);
+    assert.equal(result[11].targetVersion,1);
+    assert.equal(result[11].sendMode,'confirm');
+    assert.ok(selections.every(r=>!r.targetVersion));
     for (const row of selections) assert.ok(row.ok, JSON.stringify(row));
     assert.deepEqual(selections.map(row => row.hasOption), [false,true,true,false,false]);
     assert.deepEqual(selections.map(row => row.initiallyChecked), [false,true,true,false,false]);

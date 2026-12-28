@@ -1,4 +1,7 @@
-//! Explicit, receive-only DingTalk history refresh. Ordinary inbox reads stay local.
+//! Receive-only DingTalk and Feishu history refresh. Ordinary inbox reads stay local.
+
+#[path = "feishu_history.rs"]
+mod feishu_history;
 
 use super::dingtalk::{
     ding_automated_text, dingtalk_call_checked, dingtalk_identity_matches, dingtalk_status,
@@ -45,7 +48,7 @@ pub(super) fn atomic_json(path: &Path, value: &Value) -> Result<(), MessageError
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
-        return Err(MessageError::bad("钉钉刷新记录保存失败，未跳过补收位置"));
+        return Err(MessageError::bad("刷新记录保存失败，未跳过补收位置"));
     }
     Ok(())
 }
@@ -54,7 +57,7 @@ fn checkpoint(path: &Path, seed: i64) -> Result<Checkpoint, MessageError> {
     match std::fs::read(path) {
         Ok(bytes) => {
             let state: Checkpoint = serde_json::from_slice(&bytes)
-                .map_err(|_| MessageError::bad("钉钉补收记录无法读取，未跳过历史消息"))?;
+                .map_err(|_| MessageError::bad("补收记录无法读取，未跳过历史消息"))?;
             if state.since <= 0
                 || state.pending.as_ref().is_some_and(|window| {
                     window.start <= 0
@@ -65,7 +68,7 @@ fn checkpoint(path: &Path, seed: i64) -> Result<Checkpoint, MessageError> {
                         || window.visited.len() > 10_000
                 })
             {
-                return Err(MessageError::bad("钉钉补收记录无法读取，未跳过历史消息"));
+                return Err(MessageError::bad("补收记录无法读取，未跳过历史消息"));
             }
             Ok(state)
         }
@@ -73,7 +76,7 @@ fn checkpoint(path: &Path, seed: i64) -> Result<Checkpoint, MessageError> {
             since: (seed / 1000 * 1000).max(1),
             pending: None,
         }),
-        Err(_) => Err(MessageError::bad("钉钉补收记录无法读取，未跳过历史消息")),
+        Err(_) => Err(MessageError::bad("补收记录无法读取，未跳过历史消息")),
     }
 }
 
@@ -329,7 +332,7 @@ fn merge_history(
         if row["direction"] == "out"
             && messages.iter().any(|local| {
                 local["direction"] == "out"
-                    && local["image"].is_object()
+                    && (local["image"].is_object() || local["state"] == "sent")
                     && (local["conversation"] == row["conversation"]
                         || local["remoteConversationId"] == row["conversation"])
                     && local["remoteMessageId"] == row["id"]
@@ -343,6 +346,33 @@ fn merge_history(
         );
         if let Some(index) = keys.get(&key) {
             let local = &mut messages[*index];
+            // Refresh old placeholders in place. Preserve read, direction and
+            // delivery state, including the receive-only deduplication marker.
+            if row["feishuType"].is_string()
+                && local["sender"] == row["sender"]
+                && local["direction"] == row["direction"]
+            {
+                for field in ["text", "feishuType", "feishuLink", "feishuImageKeys"] {
+                    if row.get(field) == local.get(field) {
+                        continue;
+                    }
+                    if let Some(value) = row.get(field) {
+                        local[field] = value.clone();
+                    } else if let Some(obj) = local.as_object_mut() {
+                        obj.remove(field);
+                    }
+                    enriched = true;
+                }
+            }
+            for key in ["chatName", "messagePosition"] {
+                if row.get(key).is_some()
+                    && row[key] != local[key]
+                    && local["sender"] == row["sender"]
+                {
+                    local[key] = row[key].clone();
+                    enriched = true;
+                }
+            }
             if local["direction"] == "in"
                 && row["direction"] == "in"
                 && local["sender"] == row["sender"]
@@ -363,6 +393,11 @@ fn merge_history(
         a["time"]
             .as_i64()
             .cmp(&b["time"].as_i64())
+            .then_with(|| {
+                a["messagePosition"]
+                    .as_u64()
+                    .cmp(&b["messagePosition"].as_u64())
+            })
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
 
@@ -370,7 +405,39 @@ fn merge_history(
 }
 
 impl MessagingService {
-    fn store_history(
+    // Older listeners recorded delayed sends as inbound, making the account
+    // look like the peer in multiple unrelated direct chats. Never group by name.
+    pub(super) fn repair_ding_direct(&self, inner: &mut Inner, id: &str, me: &str) {
+        if me.is_empty()
+            || !inner
+                .runs
+                .get(id)
+                .is_some_and(|r| r.binding.channel == "dingtalk")
+        {
+            return;
+        }
+        let Some(inbox) = inner.inbox.get_mut(id) else {
+            return;
+        };
+        let mut changed = false;
+        for row in &mut inbox.messages {
+            if row["kind"] == "direct"
+                && row["direction"] == "in"
+                && row["sender"] == me
+                && row["conversation"] != me
+            {
+                row["direction"] = json!("out");
+                row["remoteEvent"] = json!(true);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_inbox(inner);
+            self.bump_events();
+        }
+    }
+
+    pub(super) fn store_history(
         &self,
         inner: &mut Inner,
         id: &str,
@@ -389,7 +456,10 @@ impl MessagingService {
         if account_wide {
             super::image_reply::coalesce_image_echoes(messages);
         }
-        let (added, enriched) = merge_history(messages, rows);
+        let stored = inner.inbox.get(id);
+        let (added, enriched) = merge_history(messages, rows.into_iter().filter(|row| {
+            !stored.is_some_and(|b| b.removed_row(row))
+        }));
         if !account_wide && added == 0 && !enriched {
             return Ok(0);
         }
@@ -425,7 +495,7 @@ impl MessagingService {
             .clone();
         let _guard = gate.try_lock_owned().map_err(|_| MessageError {
             status: 409,
-            message: "正在刷新钉钉消息，请稍后重试".into(),
+            message: "正在刷新消息，请稍后重试".into(),
             code: None,
             conflict: None,
         })?;
@@ -438,13 +508,19 @@ impl MessagingService {
             if inner.closed {
                 return Err(MessageError::bad("Service closed"));
             }
-            if run.binding.channel != "dingtalk" {
+            if !matches!(run.binding.channel.as_str(), "dingtalk" | "feishu") {
                 return Err(MessageError::unsupported(
                     "This channel does not support explicit inbox refresh",
                 ));
             }
             (run.binding.clone(), run.generation)
         };
+        if binding.channel == "feishu" {
+            return Box::pin(
+                self.refresh_feishu(owner, agent_id, &binding, generation, None, None),
+            )
+            .await;
+        }
         let status = dingtalk_status(&binding.root, &binding.profile).await?;
         if !dingtalk_identity_matches(&status, &binding.profile) {
             return Err(MessageError::bad(
@@ -524,6 +600,7 @@ impl MessagingService {
                     .as_i64()
                     .is_some_and(|time| time >= window.start && time <= window.end)
             });
+            self.repair_ding_direct(&mut inner, id, &self_id);
             imported = self.store_history(&mut inner, id, rows, true)?;
             if next.is_empty() {
                 state = Checkpoint {
@@ -737,7 +814,137 @@ fn conversation_rows(
 // processes. This path never consumes either account-wide history cursor.
 static CONVERSATION_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
+struct Older {
+    anchor: String,
+    time: i64,
+    cursor: String,
+}
+
+fn oldest_id(rows: &[Value]) -> Option<String> {
+    rows.iter()
+        .min_by_key(|m| {
+            (
+                m["time"].as_i64(),
+                m["messagePosition"].as_u64(),
+                m["id"].as_str(),
+            )
+        })
+        .and_then(|m| m["id"].as_str())
+        .map(str::to_owned)
+}
+
+// An empty cursor is a confirmed end. A consumed cursor ("-") now has a
+// cached page before it. Neither is passed back to the provider.
+fn remember_page(
+    inner: &mut Inner,
+    id: &str,
+    chat: &str,
+    older: Option<&Older>,
+    first: Option<String>,
+    next: Option<String>,
+) {
+    let key = |anchor: &str| (id.to_owned(), chat.to_owned(), anchor.to_owned());
+    if inner.older_pages.len() >= 512 {
+        inner.older_pages.clear();
+    }
+    if let Some(prev) = older {
+        inner.older_pages.insert(key(&prev.anchor), "-".into());
+    }
+    if let (Some(first), Some(next)) = (first.or_else(|| older.map(|v| v.anchor.clone())), next) {
+        let k = key(&first);
+        if inner
+            .older_pages
+            .get(&k)
+            .is_none_or(|c| c != "-" || older.is_some_and(|o| o.anchor == first))
+        {
+            inner.older_pages.insert(k, next);
+        }
+    }
+}
+
 impl MessagingService {
+    pub(crate) async fn inbox_older(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        id: &str,
+        conversation: &str,
+        anchor: &str,
+    ) -> Result<Value, MessageError> {
+        if anchor.is_empty() || anchor.len() > 4096 || conversation.is_empty() {
+            return Err(invalid_history());
+        }
+        self.assert_agent_binding(owner, agent_id, id)?;
+        let groups = self.personas.persona_messaging_groups(owner, agent_id);
+        let locate = || {
+            let inner = self.lock();
+            let run = inner.runs.get(id).ok_or_else(invalid_history)?;
+            if run.binding.channel != "dingtalk"
+                && !(run.binding.channel == "feishu" && agent_id == "default-persona")
+            {
+                return Err(MessageError::unsupported("当前渠道不支持获取更早的消息"));
+            }
+            let rows = &inner.inbox.get(id).ok_or_else(invalid_history)?.messages;
+            scope(rows, &run.binding.profile, agent_id, &groups, conversation)?;
+            let mut history = rows
+                .iter()
+                .rev()
+                .filter(|m| m["conversation"] == conversation);
+            let time = history
+                .find(|m| m["id"] == anchor)
+                .and_then(|m| m["time"].as_i64())
+                .filter(|t| *t > 0)
+                .ok_or_else(invalid_history)?;
+            let cursor = inner
+                .older_pages
+                .get(&(id.into(), conversation.into(), anchor.into()))
+                .cloned();
+            let local = history.next().is_some();
+            Ok((time, cursor, local))
+        };
+        let (time, cursor, local) = locate()?;
+        if cursor
+            .as_deref()
+            .map_or(!local, |s| !s.is_empty() && s != "-")
+        {
+            let page = Older {
+                anchor: anchor.into(),
+                time,
+                cursor: cursor.unwrap_or_default(),
+            };
+            Box::pin(self.sync_conversation(owner, agent_id, id, conversation, Some(&page)))
+                .await?;
+        }
+        let (_, cursor, _) = locate()?;
+        let mut view =
+            self.inbox_window(owner, agent_id, id, conversation, i64::MAX, Some(anchor))?;
+        let first = view["messages"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|r| r["id"].as_str());
+        let more = if let Some(first) = first {
+            let inner = self.lock();
+            inner
+                .older_pages
+                .get(&(id.into(), conversation.into(), first.into()))
+                .is_none_or(|c| !c.is_empty())
+                || inner
+                    .inbox
+                    .get(id)
+                    .and_then(|b| {
+                        b.messages
+                            .iter()
+                            .find(|r| r["conversation"] == conversation)
+                    })
+                    .is_some_and(|r| r["id"] != first)
+        } else {
+            cursor.is_some_and(|s| !s.is_empty() && s != "-")
+        };
+        view["hasMore"] = json!(more);
+        view["conversation"] = json!(conversation);
+        Ok(view)
+    }
+
     pub(crate) async fn inbox_conversation_refresh(
         &self,
         owner: &str,
@@ -745,6 +952,42 @@ impl MessagingService {
         id: &str,
         conversation: &str,
     ) -> Result<Value, MessageError> {
+        Box::pin(self.sync_conversation(owner, agent_id, id, conversation, None)).await
+    }
+
+    async fn sync_conversation(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        id: &str,
+        conversation: &str,
+        older: Option<&Older>,
+    ) -> Result<Value, MessageError> {
+        self.assert_agent_binding(owner, agent_id, id)?;
+        let feishu = self
+            .lock()
+            .runs
+            .get(id)
+            .filter(|run| run.binding.channel == "feishu")
+            .map(|run| (run.binding.clone(), run.generation));
+        if let Some((binding, generation)) = feishu {
+            let _permit = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                CONVERSATION_READS.acquire(),
+            )
+            .await
+            .map_err(|_| MessageError::bad("飞书会话同步繁忙，请重试"))?
+            .map_err(|_| MessageError::bad("Service closed"))?;
+            return Box::pin(self.refresh_feishu(
+                owner,
+                agent_id,
+                &binding,
+                generation,
+                Some(conversation),
+                older,
+            ))
+            .await;
+        }
         let resolve = || {
             let root = self.persona_root_of(owner, agent_id);
             let groups = self.personas.persona_messaging_groups(owner, agent_id);
@@ -803,25 +1046,30 @@ impl MessagingService {
         )
         .await?;
         check()?;
-        let result = dingtalk_call_checked(
-            &binding.root,
-            &[
-                "chat".into(),
-                "+chat-messages".into(),
-                "--group".into(),
-                remote.clone(),
-                "--limit".into(),
-                "50".into(),
-                "--order".into(),
-                "desc".into(),
-                "--no-reactions".into(),
-                "--profile".into(),
-                binding.profile.clone(),
-                "--format".into(),
-                "json".into(),
-            ],
-        )
-        .await?;
+        let mut args = vec![
+            "chat".into(),
+            "+chat-messages".into(),
+            "--group".into(),
+            remote.clone(),
+            "--limit".into(),
+            "50".into(),
+            "--no-reactions".into(),
+            "--profile".into(),
+            binding.profile.clone(),
+            "--format".into(),
+            "json".into(),
+        ];
+        if let Some(page) = older {
+            let boundary = if page.cursor.is_empty() {
+                wall_time(page.time)?
+            } else {
+                page.cursor.clone()
+            };
+            args.extend(["--time".to_owned(), boundary]);
+        } else {
+            args.extend(["--order".to_owned(), "desc".to_owned()]);
+        }
+        let result = dingtalk_call_checked(&binding.root, &args).await?;
         let rows = conversation_rows(
             &result,
             &binding.profile,
@@ -830,13 +1078,33 @@ impl MessagingService {
             &remote,
             &target,
         )?;
+        let first = oldest_id(&rows);
+        let next = if result["hasMore"] == true {
+            result["nextPage"]["time"]
+                .as_str()
+                .filter(|s| message_time(&json!(s)).is_some())
+                .map(str::to_owned)
+        } else if result["truncated"] != true {
+            Some(String::new())
+        } else {
+            None
+        };
+        if older.is_some_and(|p| {
+            next.as_ref()
+                .is_some_and(|n| !n.is_empty() && *n == p.cursor)
+        }) {
+            return Err(invalid_history());
+        }
         check()?;
         let imported = {
             let mut inner = self.lock();
             if !still_current(&inner, &binding, generation) {
                 return Err(MessageError::bad("DingTalk refresh cancelled"));
             }
-            self.store_history(&mut inner, id, rows, false)?
+            self.repair_ding_direct(&mut inner, id, &self_id);
+            let count = self.store_history(&mut inner, id, rows, false)?;
+            remember_page(&mut inner, id, conversation, older, first, next);
+            count
         };
         if imported > 0 {
             self.bump_events();

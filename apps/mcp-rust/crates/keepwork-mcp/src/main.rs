@@ -139,6 +139,9 @@ async fn run(args: cli::Args) -> i32 {
         Arc::clone(&state),
     ));
 
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    tokio::spawn(keepwork_mcp::personas::run_visual_replies(Arc::clone(&state)));
+
     // Messaging pump + binding resume runs for the process lifetime.
     tokio::spawn(keepwork_mcp::personas::run_circles_background(Arc::clone(
         &state,

@@ -140,9 +140,10 @@ pub(crate) struct Runtime {
     pub(crate) ding_history: crate::personas::reply_context::History,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct InboxStore {
     pub(crate) messages: Vec<Value>,
+    pub(super) message_actions: HashMap<String, String>,
     pub(crate) paused: Vec<String>,
     pub(crate) read: HashMap<String, i64>,
     pub(crate) read_future: HashMap<String, Vec<String>>,
@@ -154,6 +155,7 @@ impl InboxStore {
     pub(crate) fn from_json(value: &Value) -> InboxStore {
         InboxStore {
             messages: value["messages"].as_array().cloned().unwrap_or_default(),
+            message_actions: serde_json::from_value(value["messageActions"].clone()).unwrap_or_default(),
             paused: value["paused"]
                 .as_array()
                 .map(|rows| {
@@ -215,6 +217,7 @@ impl InboxStore {
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "messages": self.messages,
+            "messageActions": self.message_actions,
             "paused": self.paused,
             "read": self.read,
             "readFutureIds": self.read_future,
@@ -235,6 +238,8 @@ pub(crate) struct Inner {
     pub(crate) closed: bool,
     pub(crate) group_names: HashMap<String, (String, i64)>,
     pub(crate) sender_names: HashMap<String, (String, i64)>,
+    // Session-local provider cursors. Never accept a CLI cursor from the webview.
+    pub(super) older_pages: HashMap<(String, String, String), String>,
     pub(crate) metadata_reads: HashSet<String>,
 }
 
@@ -404,6 +409,7 @@ impl MessagingService {
                 closed: recovery_failed,
                 group_names: HashMap::new(),
                 sender_names: HashMap::new(),
+                older_pages: HashMap::new(),
                 metadata_reads: HashSet::new(),
             }),
             login_gate: tokio::sync::Mutex::new(()),

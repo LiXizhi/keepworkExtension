@@ -1,4 +1,4 @@
-//! Read an existing DingTalk row's native images. The caller never supplies a
+//! Read an existing inbox row's native images. The caller never supplies a
 //! media ID, file path, profile or URL. Downloads live only for this lookup.
 use super::dingtalk::{
     belongs_to_organization, dingtalk_call_checked, dingtalk_identity_matches, dingtalk_status,
@@ -104,6 +104,7 @@ impl Drop for DownloadDir {
 
 #[derive(PartialEq)]
 struct Target {
+    feishu: bool,
     profile: String,
     root: String,
     sender: String,
@@ -213,7 +214,8 @@ impl MessagingService {
         if inner.closed || !Self::has_agent_with(binding, root.as_deref(), owner, agent_id) {
             return Err(MessageError::bad("渠道不属于此分身"));
         }
-        if binding.channel != "dingtalk" {
+        let feishu = binding.channel == "feishu";
+        if binding.channel != "dingtalk" && (!feishu || agent_id != "default-persona") {
             return Err(MessageError::unsupported("当前渠道不支持读取钉钉图片"));
         }
         let row = inner
@@ -242,15 +244,36 @@ impl MessagingService {
             .as_str()
             .filter(|s| valid_id(s) && !s.starts_with('-'))
             .ok_or_else(invalid)?;
-        let resources: Vec<_> = MARKER
-            .captures_iter(row["text"].as_str().unwrap_or(""))
-            .take(5)
-            .map(|c| c[1].to_string())
-            .collect();
+        let resources: Vec<_> = if feishu {
+            if !message_id.starts_with("om_")
+                || !conversation.starts_with("oc_")
+                || !matches!(row["feishuType"].as_str(), Some("image" | "post"))
+            {
+                return Err(MessageError::bad("当前飞书消息不含可读取的图片"));
+            }
+            row["feishuImageKeys"]
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .map(|key| {
+                    key.as_str()
+                        .filter(|s| super::feishu_media::valid_key(s))
+                        .map(str::to_owned)
+                        .ok_or_else(invalid)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            MARKER
+                .captures_iter(row["text"].as_str().unwrap_or(""))
+                .take(5)
+                .map(|c| c[1].to_string())
+                .collect()
+        };
         if !(1..=4).contains(&resources.len()) {
             return Err(MessageError::bad("仅支持读取包含 1 到 4 张图片的钉钉消息"));
         }
         Ok(Target {
+            feishu,
             profile: binding.profile.clone(),
             root: binding.root.clone(),
             sender: sender.into(),
@@ -284,6 +307,46 @@ impl MessagingService {
         check()?;
         let dir = DownloadDir::create()?;
         let cwd = dir.0.to_str().ok_or_else(invalid)?;
+        if target.feishu {
+            let bad = || MessageError::bad("无法验证飞书图片，请刷新会话后重试");
+            let (profile, _) = super::feishu::feishu_identity_checked(cwd, &target.profile).await?;
+            let app = profile.split_once(':').ok_or_else(bad)?.0;
+            fs::create_dir(dir.0.join("images")).map_err(|_| bad())?;
+            let mut images = Vec::new();
+            let mut total = 0;
+            for (index, key) in target.resources.iter().enumerate() {
+                check()?;
+                let path = format!("images/{index}.bin");
+                let args = [
+                    "im",
+                    "+messages-resources-download",
+                    "--message-id",
+                    message_id,
+                    "--file-key",
+                    key,
+                    "--type",
+                    "image",
+                    "--output",
+                    &path,
+                    "--as",
+                    "user",
+                    "--profile",
+                    app,
+                    "--format",
+                    "json",
+                ]
+                .map(str::to_owned);
+                let result = super::cli::lark_call(&args, cwd)
+                    .await
+                    .map_err(|e| MessageError::bad(e.message))?;
+                let data = result.get("data").unwrap_or(&result);
+                let entry = json!({"localPath":path,"sizeBytes":data["size_bytes"]});
+                images.push(dir.read(&entry, &mut total).map_err(|_| bad())?);
+            }
+            super::feishu::feishu_identity_checked(cwd, &target.profile).await?;
+            check()?;
+            return Ok(json!({"messageId":message_id,"images":images}));
+        }
         let status = dingtalk_status(cwd, &target.profile).await?;
         if status["success"] == false || !dingtalk_identity_matches(&status, &target.profile) {
             return Err(MessageError::bad("钉钉登录账号与渠道不一致，请重新连接"));
@@ -339,6 +402,7 @@ mod tests {
             .map(|c| c[1].to_string())
             .collect();
         let target = Target {
+            feishu: false,
             profile: "corp:user".into(),
             root: "root".into(),
             sender: "peer".into(),

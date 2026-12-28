@@ -254,6 +254,10 @@ async fn post_action_inner(
             messaging.set_agent_prompt(owner, id, &agent_prompt());
             Ok(store.read(owner, id, i64::MAX)?)
         }
+        "inbox-message" => messaging
+            .inbox_message_action(owner, id, input)
+            .await
+            .map_err(|error| error.into_persona_error()),
         "inbox-images" => messaging
             .inbox_images(
                 owner,
@@ -261,6 +265,16 @@ async fn post_action_inner(
                 input["binding"].as_str().unwrap_or(""),
                 input["conversation"].as_str().unwrap_or(""),
                 input["messageId"].as_str().unwrap_or(""),
+            )
+            .await
+            .map_err(|error| error.into_persona_error()),
+        "inbox-older" => messaging
+            .inbox_older(
+                owner,
+                id,
+                input["binding"].as_str().unwrap_or(""),
+                input["conversation"].as_str().unwrap_or(""),
+                input["beforeId"].as_str().unwrap_or(""),
             )
             .await
             .map_err(|error| error.into_persona_error()),

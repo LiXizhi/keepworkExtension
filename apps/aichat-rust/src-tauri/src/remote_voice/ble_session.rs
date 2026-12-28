@@ -7,11 +7,12 @@ use btleplug::api::{CharPropFlags, Characteristic, Service, ValueNotification};
 use futures_util::Stream;
 use std::collections::BTreeSet;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
-use windows::core::GUID;
+use windows::core::{RuntimeType, GUID};
 use windows::Devices::Bluetooth::{
     BluetoothCacheMode, BluetoothLEDevice,
     GenericAttributeProfile::{
@@ -23,6 +24,7 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
+use windows_future::IAsyncOperation;
 
 /// Windows refuses to enumerate HID characteristics for applications.
 const HID: Uuid = Uuid::from_u128(0x0000_1812_0000_1000_8000_00805f9b34fb);
@@ -114,14 +116,14 @@ fn properties(props: GattCharacteristicProperties) -> CharPropFlags {
 }
 
 async fn services(
-    device: &BluetoothLEDevice,
+    connection: &Arc<Connection>,
     mode: BluetoothCacheMode,
 ) -> Result<Vec<GattDeviceService>, Failure> {
-    let result = device
+    let operation = connection
+        .device
         .GetGattServicesWithCacheModeAsync(mode)
-        .map_err(plain)?
-        .await
         .map_err(plain)?;
+    let result = await_gatt(operation, connection.clone()).await?;
     communication(result.Status().map_err(plain)?, "蓝牙服务")?;
     result
         .Services()
@@ -129,14 +131,14 @@ async fn services(
         .map_err(plain)
 }
 async fn characteristics(
+    connection: &Arc<Connection>,
     service: &GattDeviceService,
     mode: BluetoothCacheMode,
 ) -> Result<Vec<GattCharacteristic>, Failure> {
-    let result = service
+    let operation = service
         .GetCharacteristicsWithCacheModeAsync(mode)
-        .map_err(plain)?
-        .await
         .map_err(plain)?;
+    let result = await_gatt(operation, (service.clone(), connection.clone())).await?;
     communication(result.Status().map_err(plain)?, "语音服务")?;
     result
         .Characteristics()
@@ -197,27 +199,21 @@ pub(in crate::remote_voice::ble) async fn open(
         .map_err(plain)?
         .await
         .map_err(plain)?;
-    let result = discover(device.clone(), address, started, refresh_gatt).await;
-    if result.as_ref().map_or(true, |opened| opened.session.is_none()) {
-        let _ = device.Close();
-    }
-    result
-}
-
-async fn discover(
-    device: BluetoothLEDevice,
-    address: u64,
-    started: Instant,
-    refresh_gatt: bool,
-) -> Result<Opened, Failure> {
+    let connection = Arc::new(Connection {
+        device,
+        voice: OnceLock::new(),
+        stopping: AtomicBool::new(false),
+    });
     let link = ConnectionWatch::from_address(address)
         .await
         .ok_or_else(|| Failure::temporary("无法监听遥控器连接状态，请稍后重试。"))?;
     let open = started.elapsed();
     let discovering = Instant::now();
-    let mut cached = services(&device, BluetoothCacheMode::Cached).await?;
+    let mut cached = services(&connection, BluetoothCacheMode::Cached).await?;
     let mut channels = match atvv(&cached) {
-        Some(service) => characteristics(&service, BluetoothCacheMode::Cached).await.ok(),
+        Some(service) => characteristics(&connection, &service, BluetoothCacheMode::Cached)
+            .await
+            .ok(),
         None => None,
     };
     #[cfg(test)]
@@ -237,7 +233,7 @@ async fn discover(
         let started = Instant::now();
         let fresh_services = match tokio::time::timeout(
             Duration::from_secs(5),
-            services(&device, BluetoothCacheMode::Uncached),
+            services(&connection, BluetoothCacheMode::Uncached),
         )
         .await
         {
@@ -260,7 +256,7 @@ async fn discover(
             }
         };
         if !fresh_services {
-            match services(&device, BluetoothCacheMode::Cached).await {
+            match services(&connection, BluetoothCacheMode::Cached).await {
                 Ok(services) if !services.is_empty() => cached = services,
                 Err(error) if !error.retry => return Err(error),
                 _ => {}
@@ -270,7 +266,7 @@ async fn discover(
             Some(service) => {
                 let live = tokio::time::timeout(
                     Duration::from_secs(5),
-                    characteristics(&service, BluetoothCacheMode::Uncached),
+                    characteristics(&connection, &service, BluetoothCacheMode::Uncached),
                 )
                 .await
                 .unwrap_or_else(|_| {
@@ -288,7 +284,9 @@ async fn discover(
                             note.push('\n');
                         }
                         note.push_str(&format!("实时读取语音特征未完成：{}", error.message));
-                        characteristics(&service, BluetoothCacheMode::Cached).await.ok()
+                        characteristics(&connection, &service, BluetoothCacheMode::Cached)
+                            .await
+                            .ok()
                     }
                 }
             }
@@ -314,7 +312,8 @@ async fn discover(
             if id == SERVICE || id == HID {
                 continue;
             }
-            if let Ok(list) = characteristics(other, BluetoothCacheMode::Cached).await {
+            if let Ok(list) = characteristics(&connection, other, BluetoothCacheMode::Cached).await
+            {
                 chars.extend(metadata(&list, id));
             }
         }
@@ -337,18 +336,19 @@ async fn discover(
         ) {
             (Some(tx), Some(control), Some(audio)) => {
                 let (notifications, _) = broadcast::channel(1024);
-                let gatt_session = service.Session().ok();
+                // Timed-out discovery may still hold this same connection.
+                connection.voice.get_or_init(|| {
+                    let session = service.Session().ok();
+                    (service, session)
+                });
                 Some(Session {
-                    device,
-                    service,
-                    gatt_session,
+                    connection: Some(connection),
                     tx: Some(tx),
                     control: Some(control),
                     audio: Some(audio),
                     handlers: Mutex::new(Vec::new()),
                     notifications,
                     link: Some(link),
-                    closed: false,
                 })
             }
             _ => None,
@@ -367,76 +367,74 @@ async fn discover(
     })
 }
 
-trait NotificationChannel {
-    async fn stop_notifications(&mut self) -> Result<(), Failure>;
-    fn detach(&mut self);
+/// A Tokio timeout drops our waiter, but WinRT can still be using the device.
+/// Keep the native owners in the completion delegate, independent of the Tokio task.
+/// Request cancellation on early return, never treating Cancel() as completion.
+async fn await_gatt<T: RuntimeType + Send + 'static>(
+    operation: IAsyncOperation<T>,
+    owners: impl Send + 'static,
+) -> Result<T, Failure> {
+    struct Pending<'a, T: RuntimeType + 'static>(Option<&'a IAsyncOperation<T>>);
+    impl<T: RuntimeType + 'static> Drop for Pending<'_, T> {
+        fn drop(&mut self) {
+            if let Some(operation) = self.0 {
+                let _ = operation.Cancel();
+            }
+        }
+    }
+
+    let mut pending = Pending(Some(&operation));
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    operation
+        .when(move |result| {
+            drop(owners);
+            let _ = sender.send(result);
+        })
+        .map_err(plain)?;
+    let result = receiver
+        .await
+        .map_err(|_| Failure::temporary("蓝牙操作未返回结果。"))?;
+    pending.0 = None;
+    result.map_err(plain)
+}
+
+struct Connection {
+    device: BluetoothLEDevice,
+    voice: OnceLock<(GattDeviceService, Option<GattSession>)>,
+    stopping: AtomicBool,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some((service, session)) = self.voice.take() {
+            if let Some(session) = session {
+                let _ = session.SetMaintainConnection(false);
+                let _ = session.Close();
+            }
+            let _ = service.Close();
+        }
+        let _ = self.device.Close();
+    }
 }
 
 trait DisconnectResources {
-    type Channel<'a>: NotificationChannel
-    where
-        Self: 'a;
-    fn channel(&self, id: Uuid) -> Option<Self::Channel<'_>>;
     fn is_closed(&self) -> bool;
-    fn mark_closed(&mut self);
-    fn detach(&self, id: Uuid);
+    fn detach_notifications(&self) -> Vec<Uuid>;
+    fn can_stop_notifications(&self) -> bool;
+    async fn stop_notifications(&self, id: Uuid) -> Result<(), Failure>;
     fn close_watch(&mut self);
-    fn close_gatt_session(&mut self);
     fn close_characteristic(&mut self, id: Uuid);
-    fn close_service_and_device(&self);
-}
-
-#[derive(Clone, Copy)]
-struct NativeChannel<'a> {
-    target: &'a GattCharacteristic,
-    handlers: &'a Mutex<Vec<(Uuid, i64)>>,
-}
-impl NotificationChannel for NativeChannel<'_> {
-    async fn stop_notifications(&mut self) -> Result<(), Failure> {
-        if self
-            .target
-            .CharacteristicProperties()
-            .map(properties)
-            .is_ok_and(|props| props.intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE))
-        {
-            let status = self
-                .target
-                .WriteClientCharacteristicConfigurationDescriptorAsync(Descriptor::None)
-                .map_err(plain)?
-                .await
-                .map_err(plain)?;
-            communication(status, "停止语音通知")?;
-        }
-        Ok(())
-    }
-    fn detach(&mut self) {
-        let Ok(mut handlers) = self.handlers.lock() else {
-            return;
-        };
-        if let Some(index) = handlers
-            .iter()
-            .position(|(uuid, _)| *uuid == id(self.target))
-        {
-            let (_, token) = handlers.remove(index);
-            let _ = self.target.RemoveValueChanged(token);
-        }
-    }
-}
-fn id(target: &GattCharacteristic) -> Uuid {
-    target.Uuid().map(uuid).unwrap_or_default()
+    fn release_connection(&mut self);
 }
 
 pub(in crate::remote_voice::ble) struct Session {
-    device: BluetoothLEDevice,
-    service: GattDeviceService,
-    gatt_session: Option<GattSession>,
+    connection: Option<Arc<Connection>>,
     tx: Option<GattCharacteristic>,
     control: Option<GattCharacteristic>,
     audio: Option<GattCharacteristic>,
     handlers: Mutex<Vec<(Uuid, i64)>>,
     notifications: broadcast::Sender<ValueNotification>,
     link: Option<ConnectionWatch>,
-    closed: bool,
 }
 
 impl Session {
@@ -456,15 +454,11 @@ impl Session {
     pub(in crate::remote_voice::ble) async fn wait_connected(&self) {
         super::wake::wait_connected(&self.link).await
     }
-    fn channel(&self, id: Uuid) -> Option<NativeChannel<'_>> {
-        let target = self.characteristic_ref(id)?;
-        Some(NativeChannel {
-            target,
-            handlers: &self.handlers,
-        })
-    }
-    fn characteristic(&self, id: Uuid) -> Option<GattCharacteristic> {
-        self.characteristic_ref(id).cloned()
+    fn write_target(&self, id: Uuid) -> Result<(GattCharacteristic, Arc<Connection>), Failure> {
+        self.characteristic_ref(id)
+            .cloned()
+            .zip(self.connection.clone())
+            .ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))
     }
     fn characteristic_ref(&self, id: Uuid) -> Option<&GattCharacteristic> {
         self.characteristic_slot(id).as_ref()
@@ -488,11 +482,6 @@ impl Session {
             _ => unreachable!("unknown ATVV characteristic"),
         }
     }
-    fn detach(&self, id: Uuid) {
-        if let Some(mut channel) = self.channel(id) {
-            channel.detach();
-        }
-    }
     pub(in crate::remote_voice::ble) fn notifications(
         &self,
     ) -> Pin<Box<dyn Stream<Item = ValueNotification> + Send>> {
@@ -506,9 +495,7 @@ impl Session {
     /// the descriptor is rewritten on every call because the remote drops its link
     /// between key presses and Windows re-applies descriptors only for bonded devices.
     pub(in crate::remote_voice::ble) async fn subscribe(&self, id: Uuid) -> Result<(), Failure> {
-        let target = self
-            .characteristic(id)
-            .ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
+        let (target, connection) = self.write_target(id)?;
         let properties = target.CharacteristicProperties().map_err(plain)?;
         let config = subscription_descriptor(
             properties & GattCharacteristicProperties::Notify != GattCharacteristicProperties::None,
@@ -523,9 +510,16 @@ impl Session {
                 .map_err(|_| Failure::permanent("语音通道状态不可用。"))?;
             if !handlers.iter().any(|(uuid, _)| *uuid == id) {
                 let sender = self.notifications.clone();
+                let owner = Arc::downgrade(&connection);
                 let handler =
                     TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(
                         move |_, args| {
+                            let Some(owner) = owner.upgrade() else {
+                                return Ok(());
+                            };
+                            if owner.stopping.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
                             if let Some(args) = args.as_ref() {
                                 if let Ok(value) = args.CharacteristicValue() {
                                     let _ = sender.send(ValueNotification {
@@ -541,11 +535,10 @@ impl Session {
                 handlers.push((id, target.ValueChanged(&handler).map_err(plain)?));
             }
         }
-        let status = target
+        let operation = target
             .WriteClientCharacteristicConfigurationDescriptorAsync(config)
-            .map_err(plain)?
-            .await
             .map_err(plain)?;
+        let status = await_gatt(operation, (target, connection)).await?;
         communication(status, "语音通知通道")
     }
     pub(in crate::remote_voice::ble) async fn disconnect(&mut self) {
@@ -559,9 +552,7 @@ impl Session {
         id: Uuid,
         data: &[u8],
     ) -> Result<(), Failure> {
-        let target = self
-            .characteristic(id)
-            .ok_or_else(|| Failure::permanent("遥控器不提供所需的语音通道。"))?;
+        let (target, connection) = self.write_target(id)?;
         // The buffer is not Send; release it before suspending on the write.
         let operation = {
             let writer = DataWriter::new().map_err(plain)?;
@@ -571,43 +562,62 @@ impl Session {
                 .WriteValueWithOptionAsync(&buffer, GattWriteOption::WriteWithResponse)
                 .map_err(plain)?
         };
-        let status = operation.await.map_err(plain)?;
+        let status = await_gatt(operation, (target, connection)).await?;
         communication(status, "语音控制通道")
     }
 }
 
 impl DisconnectResources for Session {
-    type Channel<'a> = NativeChannel<'a>;
-    fn channel(&self, id: Uuid) -> Option<Self::Channel<'_>> {
-        Session::channel(self, id)
-    }
     fn is_closed(&self) -> bool {
-        self.closed
+        self.connection.is_none()
     }
-    fn mark_closed(&mut self) {
-        self.closed = true;
-    }
-    fn detach(&self, id: Uuid) {
-        Session::detach(self, id);
-    }
-    fn close_watch(&mut self) {
-        if let Some(link) = &mut self.link {
-            link.close();
+
+    fn detach_notifications(&self) -> Vec<Uuid> {
+        if let Some(connection) = &self.connection {
+            connection.stopping.store(true, Ordering::Release);
         }
+        // Use the UUID captured at registration, even if Windows can no longer
+        // read the characteristic. Never call COM under the handler lock.
+        let handlers =
+            std::mem::take(&mut *self.handlers.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut subscribed = Vec::with_capacity(handlers.len());
+        for (id, token) in handlers {
+            if let Some(target) = self.characteristic_ref(id) {
+                let _ = target.RemoveValueChanged(token);
+                subscribed.push(id);
+            }
+        }
+        subscribed
+    }
+
+    fn can_stop_notifications(&self) -> bool {
+        // Do not queue more work behind a discovery, write or callback still in flight.
+        self.link_connected()
+            && self
+                .connection
+                .as_ref()
+                .is_some_and(|c| Arc::strong_count(c) == 1)
+    }
+
+    async fn stop_notifications(&self, id: Uuid) -> Result<(), Failure> {
+        let (target, connection) = self.write_target(id)?;
+        let operation = target
+            .WriteClientCharacteristicConfigurationDescriptorAsync(Descriptor::None)
+            .map_err(plain)?;
+        let status = await_gatt(operation, (target, connection)).await?;
+        communication(status, "停止语音通知")
+    }
+
+    fn close_watch(&mut self) {
         self.link.take();
     }
-    fn close_gatt_session(&mut self) {
-        if let Some(gatt_session) = self.gatt_session.take() {
-            let _ = gatt_session.SetMaintainConnection(false);
-            let _ = gatt_session.Close();
-        }
-    }
+
     fn close_characteristic(&mut self, id: Uuid) {
         self.take_characteristic(id);
     }
-    fn close_service_and_device(&self) {
-        let _ = self.service.Close();
-        let _ = self.device.Close();
+
+    fn release_connection(&mut self) {
+        self.connection.take();
     }
 }
 
@@ -615,39 +625,43 @@ async fn disconnect_resources<R: DisconnectResources>(resources: &mut R) {
     if resources.is_closed() {
         return;
     }
+    let subscribed = resources.detach_notifications();
     for id in [CONTROL, AUDIO] {
-        let notifications = resources.channel(id).map(|mut channel| async move {
-            let result = channel.stop_notifications().await;
-            channel.detach();
-            result
-        });
-        let Some(notifications) = notifications else {
+        if !subscribed.contains(&id) {
             continue;
-        };
-        match tokio::time::timeout(Duration::from_secs(1), notifications).await {
+        }
+        if !resources.can_stop_notifications() {
+            break;
+        }
+        let stop = resources.stop_notifications(id);
+        match tokio::time::timeout(Duration::from_secs(1), stop).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!("[remote-voice] stop notifications: {}", error.message),
-            Err(_) => eprintln!("[remote-voice] stop notifications timed out"),
+            Err(_) => {
+                eprintln!(
+                    "[remote-voice] stop notifications timed out ({id}), skipping remaining writes"
+                );
+                break;
+            }
         }
     }
-    close_resources(resources);
+    release_resources(resources);
 }
 
 fn close_resources<R: DisconnectResources>(resources: &mut R) {
-    if resources.is_closed() {
-        return;
+    if !resources.is_closed() {
+        // Also covers cancellation of disconnect_resources halfway through a write.
+        resources.detach_notifications();
+        release_resources(resources);
     }
-    resources.mark_closed();
-    for id in [TX, CONTROL, AUDIO] {
-        resources.detach(id);
-    }
+}
+
+fn release_resources<R: DisconnectResources>(resources: &mut R) {
     resources.close_watch();
-    resources.close_gatt_session();
-    // A timed-out CCCD write may still own a cloned characteristic.
     for id in [TX, CONTROL, AUDIO] {
         resources.close_characteristic(id);
     }
-    resources.close_service_and_device();
+    resources.release_connection();
 }
 
 impl Drop for Session {

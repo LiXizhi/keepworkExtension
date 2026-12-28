@@ -13,8 +13,10 @@ $env:TMP = $wxTemp
 # A daemon launched from pwsh can inherit the PowerShell 7 module search path.
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-Add-Type -ReferencedAssemblies System.dll,System.Core.dll,Accessibility.dll,System.Drawing.dll -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.dll,System.Core.dll,Accessibility.dll,System.Drawing.dll,System.Windows.Forms.dll -TypeDefinition @'
 using System;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Text;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -184,6 +186,362 @@ public static class WxWindow {
   [DllImport("user32.dll")] static extern bool PhysicalToLogicalPoint(IntPtr h, ref Point p);
   [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref Point p);
   [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
+  [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+  // Weixin's custom-drawn Qt window sometimes exposes no session controls.
+  // Print only the selected HWND, never the desktop. Normalize to 96 DPI and
+  // require the navigation rail, search box, divider and avatar column before OCR.
+  public static Bitmap PreviewStrip(IntPtr h, int pid) {
+    return PreviewStrip(h,pid,null);
+  }
+  public static Bitmap PreviewStrip(IntPtr h, int pid,string[] anchors) {
+    if (!OwnsMainHandle(h,pid) || !IsWindowVisible(h) || IsIconic(h)) return null;
+    var previous=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
+    try {
+      double scale=GetDpiForWindow(h)/96.0;
+      Rect r;
+      if (scale<1 || scale>3 || !GetClientRect(h,out r) || r.Right<500*scale || r.Bottom<210*scale) return null;
+      int width=Math.Min(480,(int)(r.Right/scale)), height=Math.Min(405,(int)(r.Bottom/scale));
+      using (var raw=new Bitmap((int)(width*scale),(int)(height*scale),PixelFormat.Format32bppRgb)) {
+        using (var g=Graphics.FromImage(raw)) {
+          var dc=g.GetHdc();
+          try { if (!PrintWindow(h,dc,3)) return null; } // client only, full content
+          finally { g.ReleaseHdc(dc); }
+        }
+        if (!OwnsMainHandle(h,pid) || !IsWindowVisible(h) || IsIconic(h)) return null;
+        using (var strip=new Bitmap(raw,width,height)) {
+          var crop=CropSessions(strip);
+          if(crop!=null && anchors!=null) {
+            for(int i=0;i<Math.Min(anchors.Length,(height-80)/65);i++) anchors[i]=Avatar(strip,i);
+          }
+          return crop;
+        }
+      }
+    } finally { if (previous!=IntPtr.Zero) SetThreadDpiAwarenessContext(previous); }
+  }
+  static bool Similar(Color a, Color b) {
+    return Math.Abs(a.R-b.R)+Math.Abs(a.G-b.G)+Math.Abs(a.B-b.B)<12;
+  }
+  public static Bitmap CropSessions(Bitmap strip) {
+    var panel=strip.GetPixel(66,74);
+    if (Similar(panel,strip.GetPixel(55,74)) || !Similar(panel,strip.GetPixel(66,40))
+        || Similar(panel,strip.GetPixel(135,48)) || !Similar(panel,strip.GetPixel(135,72))) return null;
+    // Follow the header background up to the first vertical divider. A resized
+    // session pane must never leak text from the conversation on its right.
+    int edge=70;
+    while (edge<strip.Width && Similar(panel,strip.GetPixel(edge,74))) edge++;
+    if (edge<250 || edge+3>=strip.Width || Similar(panel,strip.GetPixel(edge+3,38))
+        || !Similar(panel,strip.GetPixel(edge-6,55)) || Similar(panel,strip.GetPixel(edge-65,48))) return null;
+    int count=(strip.Height-80)/65;
+    int avatars=0;
+    for(int i=0;i<count;i++) {
+      int top=80+65*i, pixels=0;
+      var bg=strip.GetPixel(66,top+32);
+      for(int y=top+17;y<top+47;y+=3)
+        for(int x=77;x<104;x+=3) if(!Similar(bg,strip.GetPixel(x,y))) pixels++;
+      if (pixels>25) avatars++;
+    }
+    if (avatars<2) return null;
+    // Only name, preview and time, up to five complete rows. Upscale small text.
+    var area=new Rectangle(115,80,edge-121,65*count);
+    using (var cropped=strip.Clone(area,PixelFormat.Format32bppRgb))
+      return new Bitmap(cropped,area.Width*3,area.Height*3);
+  }
+  // The session label alone is never enough. Match the same avatar pixels in
+  // the refreshed row and in the selected row, excluding badges and borders.
+  static string Fingerprint(Bitmap b,Rectangle area) {
+    using(var part=b.Clone(area,PixelFormat.Format32bppRgb))
+    using(var hash=System.Security.Cryptography.SHA256.Create()) {
+      var bits=part.LockBits(new Rectangle(0,0,area.Width,area.Height),ImageLockMode.ReadOnly,PixelFormat.Format32bppRgb);
+      try {
+        byte[] data=new byte[bits.Stride*area.Height];
+        Marshal.Copy(bits.Scan0,data,0,data.Length);
+        return Convert.ToBase64String(hash.ComputeHash(data));
+      } finally { part.UnlockBits(bits); }
+    }
+  }
+  public static string Avatar(Bitmap b,int i) {
+    return Fingerprint(b,new Rectangle(79,101+65*i,22,22));
+  }
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
+  public static uint LastInteraction() { return InputTick(); }
+  public sealed class DraftFrame {
+    public bool Selected,Empty,SendReady;
+    public int RowY,EditorX,EditorY,SendX,SendY;
+    public int ChatLeft,EditorTop;
+    public string ChatStamp;
+    public bool AtTail;
+    public List<ChatBubble> Bubbles;
+    public uint VerifiedAt;
+    public string Heading;
+    public Bitmap Title;
+  }
+  static bool Highlight(Color c) { return c.G>100 && c.G-c.R>65 && c.G-c.B>30; }
+  // Recognize the rounded Qt editor by both sides, its top divider, toolbar
+  // and send button. A different theme/layout must fail closed.
+  static bool EmptyEditor(Bitmap b,int edge,DraftFrame frame) {
+    int w=b.Width,h=b.Height;
+    Color bg=b.GetPixel(w-90,h-70);
+    if(bg.R<225 || !Similar(bg,b.GetPixel(edge+32,h-70))) return false;
+    var button=b.GetPixel(w-65,h-32);
+    bool active=Highlight(button);
+    if(!active && (button.R<200 || bg.R-button.R<7 || Math.Abs(button.R-button.G)>4))return false;
+    if(!Similar(button,b.GetPixel(w-29,h-32)) || !Similar(button,b.GetPixel(w-62,h-41)))return false;
+    int label=0,icons=0;
+    for(int y=h-44;y<h-23;y++){
+      for(int x=w-60;x<w-32;x++)if(active ? b.GetPixel(x,y).R>220 : b.GetPixel(x,y).G<button.G-28)label++;
+      for(int x=edge+18;x<edge+150;x++)if(b.GetPixel(x,y).G<bg.G-40)icons++;
+    }
+    if(label<15 || icons<65 || Similar(bg,b.GetPixel(edge+8,h-80)) || Similar(bg,b.GetPixel(w-13,h-80)))return false;
+    int top=h-100;
+    for(;top>Math.Max(130,h-420);top--){
+      int marks=0;
+      for(int x=edge+30;x<w-30;x+=13)if(!Similar(bg,b.GetPixel(x,top)))marks++;
+      if(marks>(w-edge-60)/15)break;
+    }
+    if(top<=Math.Max(130,h-420) || top>h-115)return false;
+    frame.EditorTop=top;
+    if(active){
+      if(Highlight(b.GetPixel(w-75,h-32)) || Highlight(b.GetPixel(w-20,h-32)))return false;
+      frame.SendX=w-48;frame.SendY=h-34;
+      frame.SendReady=true;
+      return false;
+    }
+    int min=w,max=0,ink=0,hintLeft=w,hintRight=0;
+    for(int y=top+5;y<h-52;y++)for(int x=edge+17;x<w-23;x++){
+      var c=b.GetPixel(x,y);
+      if(Similar(bg,c))continue;
+      // After sending, Qt draws a pale voice-input hint beside the caret.
+      // Accept only the small fixed hint region with an inactive send button.
+      if(x>=edge+22 && x<=edge+142 && y>=top+12 && y<=top+30 &&
+          c.G>=195 && Math.Abs(c.G-c.R)<=6 && c.B>=c.G && c.B-c.G<=16){
+        hintLeft=Math.Min(hintLeft,x);hintRight=Math.Max(hintRight,x);continue;
+      }
+      min=Math.Min(min,x);max=Math.Max(max,x);ink++;
+      // Otherwise allow only the narrow caret at the start.
+      if(max>edge+32 || max-min>1 || ink>50)return false;
+    }
+    return hintRight==0 || (hintLeft<=edge+26 && hintRight>=edge+134);
+  }
+  // WinRT OCR can return no words for a short title on a very wide strip.
+  // Trim only blank outer columns. Keep every suffix and internal gap, and
+  // continue to fingerprint the full, uncropped region on every recheck.
+  static Bitmap DraftTitle(Bitmap b,Rectangle area) {
+    var bg=b.GetPixel(area.Left,area.Top);
+    int left=area.Right, right=area.Left-1;
+    for(int x=area.Left;x<area.Right;x++) {
+      for(int y=area.Top;y<area.Bottom;y++) {
+        if(Similar(bg,b.GetPixel(x,y)))continue;
+        left=Math.Min(left,x);right=x;break;
+      }
+    }
+    if(right<left)return null;
+    var text=Rectangle.FromLTRB(Math.Max(area.Left,left-3),area.Top,Math.Min(area.Right,right+4),area.Bottom);
+    using(var part=b.Clone(text,PixelFormat.Format32bppRgb))
+      return new Bitmap(part,text.Width*3,text.Height*3);
+  }
+  public sealed class ChatBubble {
+    public string Direction,Id;
+    public Bitmap Image;
+    public int Top,Bottom;
+  }
+  static bool Paper(Color c,bool outgoing) {
+    return outgoing ? c.G>=235 && c.R>=128 && c.R<=185 && c.B>=120 && c.B<=185 :
+      c.R>=254 && c.G>=254 && c.B>=254;
+  }
+  // Identify full, avatar-aligned text bubbles, not arbitrary text from the
+  // window. Require the bottom bubble to sit just above the editor for replies.
+  public static void ChatRegions(Bitmap b,DraftFrame frame) {
+    int edge=frame.ChatLeft,w=b.Width,end=frame.EditorTop;
+    frame.Bubbles=new List<ChatBubble>();
+    if(end<160)return;
+    foreach(bool outgoing in new[]{false,true}) {
+      int x=outgoing?w-80:edge+72, step=outgoing?-1:1;
+      for(int y=82;y<end-26;y++) {
+        if(!Paper(b.GetPixel(x,y),outgoing))continue;
+        int top=y;
+        while(y<end && Paper(b.GetPixel(x,y),outgoing))y++;
+        int height=y-top;
+        if(top==82 || height<30 || height>280 || y>=end-3)continue;
+        int avatar=outgoing?w-58:edge+22, contrast=0;
+        for(int yy=top+4;yy<top+30;yy+=4)
+          for(int xx=avatar;xx<avatar+28;xx+=4)
+            if(!Similar(b.GetPixel(xx,yy),b.GetPixel(edge+7,top+10)))contrast++;
+        if(contrast<12)continue;
+        int width=0;
+        while(width<w-edge-145 && Paper(b.GetPixel(x+step*width,top+6),outgoing))width++;
+        if(width<19 || width>=w-edge-145)continue;
+        int left=outgoing?x-width+1:x;
+        var area=new Rectangle(left,top+4,width,height-8);
+        var item=new ChatBubble{Top=top,Bottom=y,Direction=outgoing?"out":"in",Id=Fingerprint(b,area)};
+        using(var part=b.Clone(area,PixelFormat.Format32bppRgb)){
+          // Colorful cards, stickers and images are not reliable text evidence.
+          int colors=0;
+          for(int i=0;i<width;i+=2)for(int j=0;j<area.Height;j+=2){
+            var c=part.GetPixel(i,j);
+            if(!Paper(c,outgoing) && (c.R>c.G+28 || c.B>c.G+28))colors++;
+          }
+          if(colors<8){
+            double zoom=Math.Min(3,2400.0/width);
+            item.Image=new Bitmap(part,(int)(width*zoom),(int)(area.Height*zoom));
+          }
+        }
+        frame.Bubbles.Add(item);
+      }
+    }
+    frame.Bubbles.Sort((a,c)=>a.Top.CompareTo(c.Top));
+    if(frame.Bubbles.Count>0){
+      int gap=end-frame.Bubbles[frame.Bubbles.Count-1].Bottom;
+      frame.AtTail=gap>=5 && gap<=28;
+    }
+  }
+  public static DraftFrame InspectDraft(Bitmap b,string anchor,bool title,bool history=false) {
+    int w=b.Width,h=b.Height;
+    if(w<600 || h<350 || String.IsNullOrEmpty(anchor))return null;
+    int edge;
+    using(var strip=b.Clone(new Rectangle(0,0,480,Math.Min(405,h)),PixelFormat.Format32bppRgb))
+    using(var crop=CropSessions(strip)){
+      if(crop==null)return null;
+      edge=crop.Width/3+121;
+    }
+    if(w-edge<345)return null;
+    var frame=new DraftFrame();
+    frame.ChatLeft=edge;
+    for(int i=0;i<Math.Min(5,(h-80)/65);i++){
+      if(Avatar(b,i)!=anchor)continue;
+      if(frame.RowY!=0)return null;
+      frame.RowY=112+65*i;
+      frame.Selected=Highlight(b.GetPixel(66,frame.RowY)) && Highlight(b.GetPixel(edge-10,frame.RowY));
+    }
+    if(frame.RowY==0)return null;
+    if(!frame.Selected)return frame;
+    var area=new Rectangle(edge+10,38,Math.Min(600,w-edge-150),31);
+    frame.Heading=Fingerprint(b,area);
+    frame.Empty=EmptyEditor(b,edge,frame);
+    if(frame.EditorTop>160){
+      frame.ChatStamp=Fingerprint(b,new Rectangle(edge+8,82,w-edge-24,frame.EditorTop-82));
+      if(history)ChatRegions(b,frame);
+    }
+    frame.EditorX=(edge+w)/2;frame.EditorY=h-78;
+    if(title)frame.Title=DraftTitle(b,area);
+    return frame;
+  }
+  public static DraftFrame DraftLayout(IntPtr h,int pid,string anchor,bool title,bool history=false) {
+    if(!OwnsMainHandle(h,pid) || !IsWindowVisible(h) || IsIconic(h))return null;
+    var previous=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
+    try {
+      Rect r; double scale=GetDpiForWindow(h)/96.0;
+      if(scale<1 || scale>3 || !GetClientRect(h,out r) || r.Right<600*scale || r.Bottom<350*scale ||
+          (long)r.Right*r.Bottom>20000000)return null;
+      using(var raw=new Bitmap(r.Right,r.Bottom,PixelFormat.Format32bppRgb)){
+        using(var g=Graphics.FromImage(raw)){
+          var dc=g.GetHdc();
+          try { if(!PrintWindow(h,dc,3))return null; } finally { g.ReleaseHdc(dc); }
+        }
+        using(var b=new Bitmap(raw,(int)(r.Right/scale),(int)(r.Bottom/scale)))return InspectDraft(b,anchor,title,history);
+      }
+    } finally {if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous);}
+  }
+  static bool Uninterrupted(IntPtr h,int pid,uint serial) {
+    return serial==LastInteraction() && OwnsMainHandle(h,pid) && GetForegroundWindow()==h &&
+      IsWindowEnabled(h) && !IsIconic(h) && DraftPalette.Quiet();
+  }
+  static bool DraftPoint(IntPtr h,int pid,int x,int y,out Point p) {
+    var previous=SetThreadDpiAwarenessContext(new IntPtr(-4));
+    try {
+      double scale=GetDpiForWindow(h)/96.0;
+      p=new Point{X=(int)(x*scale),Y=(int)(y*scale)};
+      return previous!=IntPtr.Zero && ClientToScreen(h,ref p) && HitMatches(h,pid,p,WindowFromPhysicalPoint(p),false);
+    } finally {if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous);}
+  }
+  public static bool FocusDraft(IntPtr h,int pid,uint serial,int x,int y) {
+    Point p;
+    return DraftPoint(h,pid,x,y,out p) && Uninterrupted(h,pid,serial) && ClickVerifiedClient(h,pid,p.X,p.Y)==1;
+  }
+  public static bool PasteDraft(IntPtr h,int pid,uint serial,string text,string anchor,DraftFrame expected) {
+    if(!Uninterrupted(h,pid,serial))return false;
+    var check=DraftLayout(h,pid,anchor,false);
+    Point p;
+    if(check==null || !check.Selected || !check.Empty || check.Heading!=expected.Heading || check.ChatStamp!=expected.ChatStamp ||
+        check.EditorX!=expected.EditorX || check.EditorY!=expected.EditorY ||
+        !DraftPoint(h,pid,check.EditorX,check.EditorY,out p) || !Uninterrupted(h,pid,serial))return false;
+    return DraftPalette.Paste(text,delegate {return Uninterrupted(h,pid,serial) && HitMatches(h,pid,p,WindowFromPhysicalPoint(p),false);})=="paste-requested";
+  }
+  [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
+  static bool SameEditor(DraftFrame a,DraftFrame b) {
+    return b!=null && b.Selected && b.SendReady && a.Heading==b.Heading && a.ChatStamp==b.ChatStamp &&
+      a.EditorX==b.EditorX && a.EditorY==b.EditorY && a.SendX==b.SendX && a.SendY==b.SendY;
+  }
+  // Ctrl+A/C only in a verified, foreground editor. An unchanged clipboard
+  // (including our own paste text) is never proof of the editor contents.
+  public static bool ReadBackDraft(IntPtr h,int pid,uint serial,string text,string anchor,DraftFrame expected) {
+    if(!SameEditor(expected,DraftLayout(h,pid,anchor,false)) || !FocusDraft(h,pid,serial,expected.EditorX,expected.EditorY))return false;
+    Thread.Sleep(65);
+    if(!Uninterrupted(h,pid,serial) || !DraftPalette.Quiet() || GetAsyncKeyState(65)<0 || GetAsyncKeyState(67)<0)return false;
+    uint before=GetClipboardSequenceNumber();
+    var keys=new[]{Key(17,false),Key(65,false),Key(65,true),Key(67,false),Key(67,true),Key(17,true)};
+    int size=Marshal.SizeOf(typeof(Input));
+    uint n=SendInput(6,keys,size);
+    if(n!=6) {
+      if(n>0)SendInput(3,new[]{keys[2],keys[4],keys[5]},size);
+      return false;
+    }
+    uint copiedAt=LastInteraction();
+    for(int i=0;i<25 && before==GetClipboardSequenceNumber();i++) Thread.Sleep(20);
+    Thread.Sleep(50);
+    uint after=GetClipboardSequenceNumber();
+    if(before==after || WindowProcess(GetClipboardOwner())!=pid || !Uninterrupted(h,pid,copiedAt))return false;
+    var data=System.Windows.Forms.Clipboard.GetDataObject();
+    if(data==null || data.GetDataPresent("FileDrop") || data.GetDataPresent("Bitmap"))return false;
+    var value=data.GetData("UnicodeText") as string;
+    if(!Uninterrupted(h,pid,copiedAt) || after!=GetClipboardSequenceNumber())return false;
+    if(value==null || !String.Equals(value.Replace("\r\n","\n"),text.Replace("\r\n","\n"),StringComparison.Ordinal)){
+      // Deselect the user's unrelated draft so later typing does not replace it.
+      FocusDraft(h,pid,copiedAt,expected.EditorX,expected.EditorY);
+      return false;
+    }
+    expected.VerifiedAt=copiedAt;
+    return true;
+  }
+  public static int ClickDraftSend(IntPtr h,int pid,uint serial,string anchor,DraftFrame expected) {
+    Point point;
+    if(serial!=expected.VerifiedAt || !SameEditor(expected,DraftLayout(h,pid,anchor,false)) ||
+       !DraftPoint(h,pid,expected.SendX,expected.SendY,out point) || !Uninterrupted(h,pid,serial))return -1;
+    return ClickVerifiedClient(h,pid,point.X,point.Y);
+  }
+  public static byte[] Pixels(Bitmap image,bool chat=false) {
+    var locked=image.LockBits(new Rectangle(0,0,image.Width,image.Height),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+    try {
+      var data=new byte[locked.Stride*image.Height];
+      Marshal.Copy(locked.Scan0,data,0,data.Length);
+      // Increase contrast on the lighter second line without amplifying
+      // timestamps next to names. Account for both light and dark rows.
+      for (int y=0;y<image.Height;y++) {
+        int start=y*locked.Stride, bg=data[start+1];
+        if(chat) {
+          for(int j=start;j<start+locked.Stride;j+=4){
+            int shade=Math.Min(255,(int)data[j+1]+8);
+            data[j]=data[j+1]=data[j+2]=(byte)shade;
+          }
+          continue;
+        }
+        // White text on a selected green row has much more contrast in red.
+        int red=data[start+2];
+        if(bg-red>65 && bg-data[start]>30) {
+          for(int j=start;j<start+locked.Stride;j+=4){
+            int ink=255-Math.Max(0,data[j+2]-red);
+            data[j]=data[j+1]=data[j+2]=(byte)ink;
+          }
+          continue;
+        }
+        if (y%195<99) continue;
+        for (int j=start;j<start+locked.Stride;j+=4) {
+          int ink=Math.Max(0,255-Math.Abs(data[j+1]-bg)*3);
+          data[j]=data[j+1]=data[j+2]=(byte)ink;
+        }
+      }
+      return data;
+    } finally { image.UnlockBits(locked); image.Dispose(); }
+  }
   [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint message,IntPtr buttons,IntPtr coords,uint flags,uint timeout,out UIntPtr result);
   [DllImport("user32.dll")] public static extern bool FlashWindow(IntPtr h, bool invert);
@@ -259,6 +617,105 @@ public static class WxWindow {
     return ClickPhysical(main,pid,x,y,false,menu);
   }
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect rect);
+  [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
+  // This palette never takes focus or selects a contact. The user must click
+  // in the lower chat pane and separately confirm the paste with the mouse.
+  public sealed class DraftPalette : System.Windows.Forms.Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override System.Windows.Forms.CreateParams CreateParams {
+      get { var p=base.CreateParams; p.ExStyle |= 0x08000000; return p; }
+    }
+    protected override void WndProc(ref System.Windows.Forms.Message m) {
+      if (m.Msg==0x21) { m.Result=new IntPtr(3); return; } // MA_NOACTIVATE
+      base.WndProc(ref m);
+    }
+    static bool Ready(IntPtr h,int pid) {
+      return GetForegroundWindow()==h && OwnsMainHandle(h,pid) && IsWindowEnabled(h) &&
+        IsWindowVisible(h) && !IsIconic(h);
+    }
+    static bool Down(int key) { return GetAsyncKeyState(key)<0; }
+    static bool InChat(IntPtr h,int pid,Point screen) {
+      if (!HitMatches(h,pid,screen,WindowFromPhysicalPoint(screen),false)) return false;
+      var previous=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
+      try {
+        Rect bounds;
+        if (!PhysicalToLogicalPointForPerMonitorDPI(h,ref screen) || !ScreenToClient(h,ref screen) || !GetClientRect(h,out bounds)) return false;
+        return screen.X>bounds.Right/2 && screen.X<bounds.Right && screen.Y>bounds.Bottom*2/3 && screen.Y<bounds.Bottom;
+      } finally { if (previous!=IntPtr.Zero) SetThreadDpiAwarenessContext(previous); }
+    }
+    public static bool Quiet() {
+      foreach(int key in new int[]{1,2,4,16,17,18,91,92,86,13}) if(Down(key)) return false;
+      return true;
+    }
+    public static string Run(IntPtr h,int pid,string body) {
+      Rect rect;
+      if(!Ready(h,pid) || !GetWindowRect(h,out rect)) return "canceled";
+      using(var form=new DraftPalette())
+      using(var timer=new System.Windows.Forms.Timer()) {
+        form.FormBorderStyle=System.Windows.Forms.FormBorderStyle.None;
+        form.StartPosition=System.Windows.Forms.FormStartPosition.Manual;
+        form.ShowInTaskbar=false; form.TopMost=true;
+        form.BackColor=Color.FromArgb(241,249,245);
+        form.Font=new Font("Microsoft YaHei UI",10,FontStyle.Regular,GraphicsUnit.Point);
+        var work=System.Windows.Forms.Screen.FromHandle(h).WorkingArea;
+        int unit=Math.Max(23,form.Font.Height+5), width=unit*22;
+        form.SetBounds(Math.Max(work.Left,Math.Min(work.Right-width,rect.Right-width-16)),
+          Math.Max(work.Top,Math.Min(work.Bottom-unit*6,rect.Top+unit*4)),width,unit*5);
+        var guide=new System.Windows.Forms.Label {Text="请核对聊天对象，点击微信下方输入框的右半部，再点填入。",UseMnemonic=false};
+        guide.SetBounds(10,5,width-20,unit);
+        var sample=new System.Windows.Forms.Label {Text=body.Replace("\r"," ").Replace("\n"," "),UseMnemonic=false,AutoEllipsis=true,BackColor=Color.White};
+        sample.SetBounds(10,unit+5,width-20,unit);
+        var notice=new System.Windows.Forms.Label {Text="会替换剪贴板内容。仅粘贴文字，发送请在微信中操作。"};
+        notice.SetBounds(10,2*unit+5,width-20,unit);
+        var cancel=new System.Windows.Forms.Label {Text="取消",TextAlign=ContentAlignment.MiddleCenter,BackColor=Color.Gainsboro};
+        var paste=new System.Windows.Forms.Label {Text="填入当前输入框",TextAlign=ContentAlignment.MiddleCenter,ForeColor=Color.White};
+        cancel.SetBounds(width-unit*13,unit*3+8,unit*5,unit+6);
+        paste.SetBounds(width-unit*7-10,unit*3+8,unit*7,unit+6);
+        form.Controls.AddRange(new System.Windows.Forms.Control[]{guide,sample,notice,cancel,paste});
+        bool ready=false, pressed=Down(1), confirmed=false;
+        Point chosen=new Point();
+        Action<bool> arm=delegate(bool enabled) {
+          ready=enabled;
+          paste.BackColor=ready?Color.FromArgb(0,153,86):Color.Gray;
+        };
+        arm(false);
+        cancel.MouseClick+=delegate { form.Close(); };
+        paste.MouseClick+=delegate(object sender,System.Windows.Forms.MouseEventArgs e) {
+          if (e.Button!=System.Windows.Forms.MouseButtons.Left || !ready) return;
+          confirmed=true; form.Close();
+        };
+        var until=DateTime.UtcNow.AddSeconds(55);
+        timer.Interval=15;
+        timer.Tick+=delegate {
+          if(!Ready(h,pid) || DateTime.UtcNow>=until || Down(27)) { form.Close(); return; }
+          bool down=Down(1);
+          if(down && !pressed && !form.Bounds.Contains(System.Windows.Forms.Cursor.Position)) {
+            arm(GetPhysicalCursorPos(out chosen) && InChat(h,pid,chosen));
+          }
+          pressed=down;
+        };
+        form.Show();
+        timer.Start();
+        while(form.Visible) { System.Windows.Forms.Application.DoEvents(); Thread.Sleep(6); }
+        timer.Stop();
+        if(!confirmed || !Ready(h,pid) || !Quiet() || !InChat(h,pid,chosen)) return "canceled";
+        return Paste(body,delegate {return Ready(h,pid) && InChat(h,pid,chosen);});
+      }
+    }
+    public static string Paste(string body,Func<bool> current) {
+        System.Windows.Forms.Clipboard.SetText(body,System.Windows.Forms.TextDataFormat.UnicodeText);
+        uint sequence=GetClipboardSequenceNumber();
+        if(!String.Equals(System.Windows.Forms.Clipboard.GetText(),body,StringComparison.Ordinal) ||
+            !Quiet() || !current() || sequence!=GetClipboardSequenceNumber()) return "canceled";
+        // One paste chord only. Newlines stay in the clipboard; never type Return.
+        var keys=new[]{Key(17,false),Key(86,false),Key(86,true),Key(17,true)};
+        int size=Marshal.SizeOf(typeof(Input));
+        uint n=SendInput(4,keys,size);
+        if(n>0 && n<4) SendInput(2,new[]{keys[2],keys[3]},size);
+        return n==4 ? "paste-requested" : "unconfirmed";
+    }
+  }
   // Qt exposes the entire message row as one UIA item. As in wechat_observe.rs,
   // infer direction only from the avatar slots, never from message order.
   static bool SlotVisible(IntPtr main,int x,int y,int width,int height) {
@@ -622,7 +1079,7 @@ function Restore-TrayCandidate {
     if ($candidates.Count -ne 1) { return $false }
     return Open-WechatTrayWindow $candidates[0]
 }
-function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
+function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetDraft) {
     $form = New-Object Windows.Forms.Form -Property @{
         Text='Keepwork · 连接本机微信窗口'; Width=520; Height=280; StartPosition='CenterScreen'
         TopMost=$true; ShowInTaskbar=$true; MaximizeBox=$false; MinimizeBox=$false; FormBorderStyle='FixedDialog'
@@ -676,6 +1133,27 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
                 $form.Controls.Add($imageOption)
             }
         }
+        if ([object]::Equals($offerTargetDraft,$true)) {
+            $top=$allow.Top
+            $targetOption=New-Object Windows.Forms.CheckBox -Property @{
+                Name='AllowTargetDraft';Left=20;Top=$top;Width=457;Height=25
+                Text='允许自动切换会话并填入草稿（由我手动发送）';Checked=$false;UseMnemonic=$false
+            }
+            $targetDetails=New-Object Windows.Forms.Label -Property @{
+                Left=40;Top=($top+26);Width=437;Height=48;UseMnemonic=$false
+                Text='本次连接可核对首屏头像、聊天标题和空输入框。打开聊天可能清除未读，填入会替换剪贴板。请在微信中核对后发送。'
+            }
+            $form.Height+=80; $allow.Top+=80; $cancel.Top+=80
+            $form.Controls.AddRange(@($targetOption,$targetDetails))
+            # A request for assisted drafting must not opt the user into sending.
+            if ($sendOption) { $sendOption.Checked=$false }
+            $updateLabel={
+                $allow.Text=if ($sendOption -and $sendOption.Checked) { '授权读取和发送' }
+                    elseif ($targetOption.Checked) { '授权读取和填入' } else { '同意读取' }
+            }
+            $targetOption.add_CheckedChanged($updateLabel)
+            if ($sendOption) { $sendOption.add_CheckedChanged($updateLabel) }
+        }
         $form.CancelButton=$cancel; $form.AcceptButton=$cancel
         $scanTimer.add_Tick({
             $scanTimer.Stop()
@@ -712,7 +1190,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
                     [void]$box.Items.Add(('微信  ·  进程 {0}  ·  窗口 {1}' -f $choice.pid,$choice.hwnd))
                 }
                 if ($selection.choices.Count -eq 1) { $box.SelectedIndex=0 }
-                $label.Text = '分身「' + $persona + '」申请在连接或手动检查时读取所选微信主窗口中可见的会话名称、摘要和时间。点击同步全部会话或定位会话时会滚动列表。最小化的窗口会还原。断开连接、微信窗口关闭或助手重启后授权失效。请选择要授权的窗口。'
+                $label.Text = '分身「' + $persona + '」申请在连接或手动检查时读取所选微信主窗口中可见的会话名称、摘要和时间。点击同步全部会话或定位会话时会滚动列表。无障碍控件不可用时，会在本机识别列表图片。最小化的窗口会还原。断开连接、微信窗口关闭或助手重启后授权失效。请选择要授权的窗口。'
             } catch {
                 $selection.failure = $_.Exception.Message
                 $form.Close()
@@ -736,6 +1214,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead) {
             $grant.chatReadVersion=1
             if ($imageOption -and $imageOption.Checked) { $grant.imagePreview=$true }
         }
+        if ([object]::Equals($offerTargetDraft,$true) -and $targetOption.Checked) { $grant.targetDraftVersion=1 }
         return $grant
     } finally { $scanTimer.Dispose(); $timer.Dispose(); $form.Dispose() }
 }
@@ -775,6 +1254,189 @@ function Read-Row($item) {
     }
     if (!$name) { return }
     return @{name=$name.Substring(0,[Math]::Min(200,$name.Length));preview=$preview.Substring(0,[Math]::Min(500,$preview.Length));time=$time;pinned=$pinned}
+}
+function Convert-SessionWords($words,$anchors=$null) {
+    $slots=@{}
+    foreach ($word in $words) {
+        $rect=$word.BoundingRect
+        $y=($rect.Y+$rect.Height/2)/3
+        $row=[int][Math]::Floor($y/65)
+        if ($row -lt 0 -or $row -ge 5) { continue }
+        $slot=2*$row+[int](($y%65) -ge 33)
+        $slots[$slot]+= @($word)
+    }
+    for ($i=0;$i -lt 10;$i+=2) {
+        if (!$slots[$i]) { continue }
+        $parts=foreach ($slot in $i,($i+1)) {
+            $line=''; $right=0
+            foreach ($word in ($slots[$slot] | Sort-Object {$_.BoundingRect.X})) {
+                if (!$word) { continue }
+                $rect=$word.BoundingRect
+                if ($line -and $rect.X-$right -gt 12) { $line+=' ' }
+                $line+=$word.Text
+                $right=$rect.X+$rect.Width
+            }
+            $line.Trim()
+        }
+        $name=$parts[0]; $time=''
+        if ($name -match '^(.+?)\s+(\d{1,2}[:：]\d{2}|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天])$') {
+            $name=$Matches[1]; $time=$Matches[2]
+        }
+        if (!$name -or $name.Length -gt 200 -or $parts[1].Length -gt 500) { continue }
+        $record=@{name=$name;preview=$parts[1];time=$time;pinned=$false}
+        if ($anchors -and $anchors[$i/2]) { $record.draftAnchor=$anchors[$i/2] }
+        $record
+    }
+}
+function Read-VisualWords($image,$chat=$false) {
+    if (!$image) { return }
+    $width=$image.Width; $height=$image.Height
+    $pixels=[WxWindow]::Pixels($image,$chat)
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+    $null=[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Foundation,ContentType=WindowsRuntime]
+    $language=[Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object { $_.LanguageTag -like 'zh*' } | Select-Object -First 1
+    if (!$language) { throw 'missing-ocr' }
+    $engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+    $buffer=[System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($pixels)
+    $bitmap=[Windows.Graphics.Imaging.SoftwareBitmap]::CreateCopyFromBuffer($buffer,[Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,$width,$height)
+    try {
+        $asTask=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+            $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation?1'
+        } | Select-Object -First 1
+        $task=$asTask.MakeGenericMethod([Windows.Media.Ocr.OcrResult]).Invoke($null,@($engine.RecognizeAsync($bitmap)))
+        if (!$task.Wait(4000)) { return }
+        if ($chat) { $task.Result.Lines | ForEach-Object { $_.Text } }
+        else { $task.Result.Lines | ForEach-Object { $_.Words } }
+    } finally { $bitmap.Dispose() }
+}
+function Read-VisualSessions($grant,$handle) {
+    if ((Resolve-Grant $grant) -ne $handle) { return }
+    $anchors=if ($grant.targetDraftVersion -eq 1) { ,([string[]]::new(5)) }
+    $image=[WxWindow]::PreviewStrip($handle,$grant.pid,$anchors)
+    try { $rows=@(Convert-SessionWords @(Read-VisualWords $image) $anchors) }
+    catch {
+        if ($_.Exception.Message -eq 'missing-ocr') { return @{status='微信未提供会话控件';notice='请在 Windows 语言设置中安装中文文字识别后重新检查。'} }
+        throw
+    }
+    if (!$rows.Count -or (Resolve-Grant $grant) -ne $handle) { return }
+    return @{status='仅可预览会话';rows=$rows;notice='微信未提供无障碍控件。首屏由本机文字识别，可能有误。读取正文、发送和自动回复已停用，恢复无障碍支持后请重新连接。'}
+}
+function Test-DraftHeading($image,[string]$name,$group=$null) {
+    $title=''
+    $right=0
+    foreach ($word in @(Read-VisualWords $image | Sort-Object {$_.BoundingRect.X})) {
+        $rect=$word.BoundingRect
+        if ($title -and $rect.X-$right -gt 12) { $title+=' ' }
+        $title+=$word.Text
+        $right=$rect.X+$rect.Width
+    }
+    if (!$title -or $title.Contains('…') -or $title.Contains('...')) { return $false }
+    $groupTitle=$title -replace '\s*[(（]\s*[0-9]{1,5}\s*[)）]$',''
+    if ($group) { $group.Value=$groupTitle -cne $title }
+    if ([string]::Equals($title,$name,[StringComparison]::Ordinal)) { return $true }
+    return [string]::Equals($groupTitle,$name,[StringComparison]::Ordinal)
+}
+function Read-VerifiedBubbles($packet,$handle,$initial,$group) {
+    $f=[WxWindow]::DraftLayout($handle,$packet.window.pid,$packet.draftAnchor,$false,$true)
+    if (!$f.Selected -or !$f.ChatStamp -or $f.Heading -cne $initial.Heading) {throw 'chat-changed'}
+    $messages=@()
+    try {
+        foreach ($item in @($f.Bubbles | Select-Object -Last 20)) {
+            $text=''
+            if($item.Image) {
+                $lines=@(Read-VisualWords $item.Image $true)
+                $text=($lines -join [char]10).Trim() -replace '(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])',''
+            }
+            if(!$text -or $text.Length -gt 2000) {
+                $messages+=@{id=$item.Id;direction='unknown';text='[未识别的消息]'}
+            } else { $messages+=@{id=$item.Id;direction=$item.Direction;text=$text} }
+        }
+    } finally { foreach($item in $f.Bubbles){ if($item.Image){ $item.Image.Dispose() } } }
+    $check=[WxWindow]::DraftLayout($handle,$packet.window.pid,$packet.draftAnchor,$false)
+    if(!$check.Selected -or $check.Heading -cne $f.Heading -or $check.ChatStamp -cne $f.ChatStamp -or
+        (Resolve-Grant $packet.window) -ne $handle) {throw 'chat-changed'}
+    return @{messages=$messages;stamp=$f.ChatStamp;atTail=$f.AtTail;empty=$check.Empty;group=$group}
+}
+function Set-TargetDraft($packet) {
+    $grant=$packet.window; $name=$packet.recipient; $body=$packet.text
+    $reading=$packet.action -ceq 'read-visual-chat'
+    $watching=$packet.observeOnly -eq $true -or !!$packet.expectedStamp
+    if ($grant.targetDraftVersion -ne 1 -or $packet.background -or $name -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($name) -or $name -match '…|\.\.\.|[\r\n]' -or
+        ($reading -and !$packet.draftAnchor) -or
+        (!$reading -and ($body -isnot [string] -or [string]::IsNullOrWhiteSpace($body) -or $body.Length -gt 12000 -or $body.Contains([char]0)))) { throw 'draft-target' }
+    if (!$watching) { Enter-SendWindow $grant $false }
+    $handle=Resolve-Grant $grant
+    if (!$handle -or [WxWindow]::GetForegroundWindow() -ne $handle) { throw 'draft-target' }
+    $serial=[WxWindow]::LastInteraction()
+    if ($packet.expectedStamp -and ([Environment]::TickCount -band 4294967295L)-[long]$serial -lt 3000) { throw 'send-review' }
+    if (!$packet.draftAnchor) {
+        # Native control path. Never call Invoke-WindowChat, which can send.
+        Open-SendRecipient $grant $name
+        $view=Get-SendView $grant $name
+        if ((Get-SendEditorText $view.editor).Length -or (Get-QuotePreview $view)) { throw 'send-draft' }
+        if ([WxWindow]::GetForegroundWindow() -ne $handle -or [WxWindow]::LastInteraction() -ne $serial -or
+            !(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $name)) { throw 'draft-target' }
+        Set-SendEditorText $view.editor $body
+        $fresh=Get-SendView $grant $name
+        if (![string]::Equals((Get-SendEditorText $fresh.editor),$body,[StringComparison]::Ordinal)) { throw 'draft-fill' }
+        return @{state='filled'}
+    }
+    $anchor=$packet.draftAnchor
+    $fresh=Read-VisualSessions $grant $handle
+    $matchesByName=@($fresh.rows | Where-Object { [string]::Equals($_.name,$name,[StringComparison]::Ordinal) })
+    if ($matchesByName.Count -ne 1 -or $matchesByName[0].draftAnchor -cne $anchor) { throw 'draft-target' }
+    $frame=[WxWindow]::DraftLayout($handle,$grant.pid,$anchor,$false)
+    if (!$frame) { throw 'draft-target' }
+    if (!$frame.Selected) {
+        if($watching){throw 'chat-changed'}
+        if (![WxWindow]::FocusDraft($handle,$grant.pid,$serial,90,$frame.RowY)) { throw 'draft-target' }
+        Start-Sleep -Milliseconds 350
+    }
+    $frame=[WxWindow]::DraftLayout($handle,$grant.pid,$anchor,$true)
+    $group=$false
+    if (!$frame -or !$frame.Selected -or !(Test-DraftHeading $frame.Title $name ([ref]$group))) { throw 'draft-target' }
+    if ($reading) { return Read-VerifiedBubbles $packet $handle $frame $group }
+    if ($packet.expectedStamp -and (!$frame.Empty -or $frame.ChatStamp -cne $packet.expectedStamp)) { throw 'send-review' }
+    if ($packet.action -ceq 'submit-target-text' -and $frame.SendReady) {
+        return @{state='existing';serial=$serial;heading=$frame.Heading}
+    }
+    if (!$frame.Empty) { throw 'draft-busy' }
+    $check=[WxWindow]::DraftLayout($handle,$grant.pid,$anchor,$false)
+    if (!$check.Selected -or !$check.Empty -or $check.Heading -cne $frame.Heading -or
+        ($packet.expectedStamp -and $check.ChatStamp -cne $packet.expectedStamp) -or
+        $check.EditorX -ne $frame.EditorX -or $check.EditorY -ne $frame.EditorY -or
+        (Resolve-Grant $grant) -ne $handle -or
+        ![WxWindow]::FocusDraft($handle,$grant.pid,$serial,$frame.EditorX,$frame.EditorY)) { throw 'draft-target' }
+    Start-Sleep -Milliseconds 100
+    if (![WxWindow]::PasteDraft($handle,$grant.pid,$serial,$body,$anchor,$frame)) { throw 'draft-fill' }
+    return @{state='paste-requested';heading=$frame.Heading;serial=[WxWindow]::LastInteraction()}
+}
+# Only a one-use desktop send click can enter this path. No automatic retry.
+function Submit-TargetText($packet) {
+    $grant=$packet.window; $anchor=$packet.draftAnchor
+    if ($packet.action -cne 'submit-target-text' -or !$anchor -or $packet.background) { throw 'draft-target' }
+    $handle=Resolve-Grant $grant
+    $prepared=Set-TargetDraft $packet
+    if ($prepared.state -eq 'paste-requested') { Start-Sleep -Milliseconds 200 }
+    $frame=[WxWindow]::DraftLayout($handle,$grant.pid,$anchor,$true)
+    if (!$frame.Selected -or !$frame.SendReady -or $frame.Heading -cne $prepared.heading -or
+        ($packet.expectedStamp -and $frame.ChatStamp -cne $packet.expectedStamp) -or
+        !(Test-DraftHeading $frame.Title $packet.recipient) -or (Resolve-Grant $grant) -ne $handle) { throw 'send-review' }
+    if (![WxWindow]::ReadBackDraft($handle,$grant.pid,$prepared.serial,$packet.text,$anchor,$frame)) { throw 'send-draft' }
+    if ((Resolve-Grant $grant) -ne $handle) { throw 'send-review' }
+    $clicked=[WxWindow]::ClickDraftSend($handle,$grant.pid,$frame.VerifiedAt,$anchor,$frame)
+    if ($clicked -lt 0) { throw 'send-hit' }
+    if ($clicked -eq 1) {
+        for ($i=0;$i -lt 6;$i++) {
+            Start-Sleep -Milliseconds 160
+            $receipt=[WxWindow]::DraftLayout($handle,$grant.pid,$anchor,$false)
+            if (!$receipt.Selected -or $receipt.Heading -cne $frame.Heading) { break }
+            if ($receipt.Empty) { return @{state='submitted'} }
+        }
+    }
+    return @{state='unknown'}
 }
 function Get-WxRowKey($item) {
     $runtime=$item.GetRuntimeId() -join '.'
@@ -1124,8 +1786,14 @@ function Read-Window($grant,[bool]$directory=$false) {
         if ($list) { break }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $readyBy)
+    if (!$list -and $root.Current.ClassName -match '^Qt\d+QWindow') {
+        try {
+            $visual=Read-VisualSessions $grant $handle
+            if ($visual) { return $visual }
+        } catch { } # Older Windows installations may lack WinRT OCR.
+    }
     if (!$list -or $list.Current.ProcessId -ne $grant.pid) {
-        return @{status='未能读取会话列表，请在微信主窗口打开聊天页；当前版本可能未提供无障碍会话信息'}
+        return @{status='未能读取会话列表';notice='请打开微信聊天页，展开左侧会话列表并滚到顶部后点击刷新。若仍失败，微信可能未提供无障碍控件或本机无法识别列表。'}
     }
     if ($directory) {
         try { return @{status='已连接';rows=@((Get-WxPage $grant).rows | Where-Object { !$_.cut })} }
@@ -1439,7 +2107,31 @@ try {
         }
         Assert-WechatKeyboardIdle
     }
-    if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead }
+    if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead $request.offerTargetDraft }
+    elseif ($request.action -eq 'discover') {
+        # A missing window must not start the picker, wake the tray or poll.
+        $choices=@(foreach ($candidate in @(Get-Candidates)) {
+            $handle=Resolve-Grant $candidate
+            if (!$handle -or ![WxWindow]::IsWindowVisible($handle) -or
+                [WxWindow]::ClassName($handle) -in 'WeChatLoginWndForPC','mmui::LoginWindow') { continue }
+            $candidate.minimized=[WxWindow]::IsIconic($handle)
+            $candidate
+        })
+        $value=@{windows=$choices}
+    }
+    elseif ($request.action -ceq 'read-visual-chat') { $value=Set-TargetDraft $request }
+    elseif ($request.action -ceq 'submit-target-text') { $value=Submit-TargetText $request }
+    elseif ($request.action -eq 'fill-target-draft') { $value=Set-TargetDraft $request }
+    elseif ($request.action -eq 'fill-draft') {
+        if ($request.text -isnot [string] -or [string]::IsNullOrWhiteSpace($request.text) -or $request.text.Length -gt 12000 -or
+            $request.text.Contains([char]0) -or $request.background) { throw 'draft-fill' }
+        Enter-SendWindow $request.window $false
+        $handle=Resolve-Grant $request.window
+        if (!$handle) { throw 'gone' }
+        $result=[WxWindow+DraftPalette]::Run($handle,$request.window.pid,$request.text)
+        if ($result -notin 'paste-requested','canceled') { throw 'draft-fill' }
+        $value=@{state=$result}
+    }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window ($request.directory -eq $true) }
     elseif ($request.action -eq 'directory') { $value=Invoke-WindowChat $request }
     elseif ($request.action -eq 'verify-row') {
@@ -1538,6 +2230,9 @@ try {
         'chat-list' { '微信窗口未提供可确认的聊天消息列表，请在已授权窗口中打开目标会话后重试' }
         'window-in-tray' { '未能从系统托盘恢复原微信窗口。请确认托盘中的微信图标可用。本次未执行收发。' }
         'send-denied' { '已取消本条微信消息的发送' }
+        'draft-fill' { '请在微信中核对草稿，未执行发送' }
+        'draft-target' { '未能核对微信会话。请刷新会话列表，或选择手动填入。' }
+        'draft-busy' { '微信已有草稿或无法确认空输入框，请在微信中检查。' }
         'send-timeout' { '本条微信消息的本机确认已超时，未发送' }
         'send-invalid' { '收件人或正文无效，未发送' }
         'send-target' {
@@ -1556,7 +2251,10 @@ try {
         'send-unverified' { '已尝试发送一次，微信未能确认结果。请在该联系人聊天中核对后再决定是否重发' }
         default { 'Windows 未能读取该微信窗口，请在本机显示微信主窗口后重试' }
     }
-    @{ok=$false;error=$message} | ConvertTo-Json -Compress
+    if ($request.action -ceq 'submit-target-text' -and $_.Exception.Message -in
+        'draft-target','draft-fill','draft-busy','send-draft','send-review','send-hit','send-foreground','window-in-tray') {
+        @{ok=$true;value=@{state='blocked';error=$message}} | ConvertTo-Json -Compress
+    } else { @{ok=$false;error=$message} | ConvertTo-Json -Compress }
 } finally {
     if ($null -ne $request.typingEvent -and [WxTyping]::Signal) { [WxTyping]::Signal.Dispose() }
 }

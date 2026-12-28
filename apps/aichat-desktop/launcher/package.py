@@ -19,7 +19,7 @@ MODEL = APPS / "local-model-runtime"
 TARGETS = ("windows-x64", "macos-x64", "macos-arm64")
 
 
-# These are the two scripts the official page needs before rendering its UI.
+# Older pages also load the pinned Tailwind script from the platform archive.
 # The SDK build id is the leading hex digits of that build's sha256 (the CDN cache
 # key), so take it from the page instead of pinning a build that the page may replace.
 SDK_URL = "https://cdn.keepwork.com/sdk/keepworkSDK.iife.js?v="
@@ -29,15 +29,18 @@ TAILWIND = ("https://cdn.keepwork.com/keepwork/cdn/tailwindcss@3.4.16.js",
 
 
 def startup_scripts(page):
-    """Resolve the two startup scripts to the exact builds the page loads."""
+    """Resolve startup assets for both local-CSS and legacy pages."""
     builds = sorted(set(SDK_BUILD.findall(page)))
     if len(builds) != 1:
         raise ValueError("Expected one bundled SDK build in AIChat.html, found " + (", ".join(builds) or "none"))
     sdk = (SDK_URL + builds[0], builds[0])
-    for url, _ in (sdk, TAILWIND):
-        if url not in page:
-            raise ValueError("Review the packaged web startup dependency: " + url)
-    return sdk, TAILWIND
+    if TAILWIND[0] in page:
+        return sdk, TAILWIND
+    if "tailwind" in page.lower() or not all(
+        f'href="css/{name}.css"' in page for name in ("base", "shell", "app")
+    ):
+        raise ValueError("Review the packaged web startup dependency: " + TAILWIND[0])
+    return sdk, None
 
 
 def add_script(archive, name, source):
@@ -124,7 +127,10 @@ def application(a, web, version):
     page = (web / "AIChat.html").read_text(encoding="utf-8")
     sdk, tailwind = startup_scripts(page)
     add_script(a, "sdk.js", sdk)
-    a.metadata("web-libs/assets.json", {sdk[0]: "sdk.js", tailwind[0]: "tailwind.js"})
+    assets = {sdk[0]: "sdk.js"}
+    if tailwind:
+        assets[tailwind[0]] = "tailwind.js"
+    a.metadata("web-libs/assets.json", assets)
     roots = ["AIChat.html", "AIChat_skins.json", "base-manifest.json", "LICENSE", "THIRD_PARTY_NOTICES.md",
              "preview_broker.html", "preview_host.html", "preview_service_worker.js", "preview_debug_bridge.js",
              "audio", "css", "js", "packages", "profiles", "runtime", "skills", "skins", "tools"]

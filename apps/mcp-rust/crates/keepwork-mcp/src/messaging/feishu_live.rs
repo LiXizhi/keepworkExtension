@@ -9,14 +9,13 @@ use tokio::{
 };
 
 const EVENT: &str = "im.message.receive_v1";
-pub(super) const RECENT_MS: i64 = 120_000;
+pub(super) const RECENT_MS: i64 = POLL_INTERVAL + 60_000;
 // API timestamps are server time. With a slow workstation clock, --end now
 // hides genuinely new messages even after their WebSocket event arrives.
 // Extend only the upper bound, never the history or the activation boundary.
 pub(super) fn server_end(local_end: i64) -> i64 {
     local_end.saturating_add(60_000)
 }
-pub(super) const BACKFILL: Duration = Duration::from_secs(120);
 const RECONNECT: Duration = Duration::from_secs(60);
 const MAX_LINE: usize = 512 * 1024;
 
@@ -77,6 +76,17 @@ fn ready(service: &MessagingService, id: &str, generation: u64, value: bool) {
 
 pub(super) fn backoff(service: &MessagingService, id: &str, generation: u64, delay_ms: u64) {
     update(service, id, generation, |state| state.retry_ms = delay_ms);
+}
+
+// Page tokens continue only the existing window. Do not speed up normal
+// polling on activity: overlapping searches often return the same rows.
+pub(super) fn poll_delay(pending: bool, completed_at: Option<i64>, now: i64) -> Duration {
+    let remaining = POLL_INTERVAL - now.saturating_sub(completed_at.unwrap_or(now)).max(0);
+    Duration::from_millis(if pending {
+        30_000
+    } else {
+        remaining.clamp(30_000, POLL_INTERVAL) as u64
+    })
 }
 
 fn update(
@@ -309,6 +319,18 @@ pub(super) async fn group_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn regular_polling_preserves_overlap_and_only_pages_continue_early() {
+        let now = 1_000_000;
+        assert_eq!(poll_delay(false, None, now), Duration::from_secs(600));
+        assert_eq!(poll_delay(true, None, now), Duration::from_secs(30));
+        assert_eq!(
+            poll_delay(false, Some(now - 90_000), now),
+            Duration::from_secs(510)
+        );
+        assert_eq!(poll_delay(false, Some(0), now), Duration::from_secs(30));
+        assert_eq!(RECENT_MS - POLL_INTERVAL, 60_000);
+    }
     #[test]
     fn only_confirmed_group_mentions_wake_the_user_read() {
         let mut groups = Binding {

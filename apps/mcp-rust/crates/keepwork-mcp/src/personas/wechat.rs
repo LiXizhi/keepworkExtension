@@ -31,11 +31,18 @@ mod directory;
 const OTHER: &str = "本机微信已绑定其他分身";
 const UNKNOWN_SEND: &str = "无法确认微信发送结果，请先查看会话，避免重复发送";
 const CHANGED: &str = "微信授权已更改，请重新检查连接";
+const PREVIEW_ONLY: &str = "仅可预览会话";
+
+#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+#[path = "wechat_visual.rs"]
+pub(super) mod visual;
 
 type Native = Box<dyn Fn(Value) -> BoxFuture<'static, Result<Value, PersonaError>> + Send + Sync>;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Window {
+    #[serde(skip)]
+    draft_only: bool,
     hwnd: String,
     pid: u32,
     started: String,
@@ -43,6 +50,8 @@ struct Window {
     send_mode: Option<String>,
     #[serde(rename = "chatReadVersion", skip_serializing_if = "Option::is_none")]
     chat_read_version: Option<u8>,
+    #[serde(rename = "targetDraftVersion", default, skip_serializing_if = "Option::is_none")]
+    target_draft_version: Option<u8>,
     #[serde(rename = "imagePreview", default)]
     image_preview: bool,
 }
@@ -82,6 +91,8 @@ struct Snapshot {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Row {
+    #[serde(rename = "draftAnchor", default, skip_serializing)]
+    draft_anchor: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     key: String,
     name: String,
@@ -540,6 +551,12 @@ pub(super) struct DraftInputs {
 }
 
 struct Binding {
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    draft_session: String,
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    last_submit_click: i64,
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    watch: Option<visual::Watch>,
     directory: directory::Directory,
     owner: String,
     id: String,
@@ -601,6 +618,8 @@ enum WindowPark {
 
 #[derive(Default)]
 struct State {
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    connect_challenge: Option<String>,
     binding: Option<Binding>,
     pending: Option<Pending>,
     /// Set when a background check had to restore a tray or minimized window.
@@ -745,6 +764,9 @@ impl Drop for Operation<'_> {
 }
 
 pub(crate) struct PersonaWechat {
+    mac: bool,
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    click_key: Option<Vec<u8>>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     start_typing: fn() -> Option<typing::Monitor>,
     legacy: PathBuf,
@@ -757,6 +779,14 @@ impl PersonaWechat {
     pub(crate) fn new(dir: &Path) -> Self {
         Self {
             legacy: dir.join("wechat-binding.json"),
+            mac: cfg!(target_os="macos"),
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            click_key: {
+                use base64::Engine;
+                std::env::var("KEEPWORK_WECHAT_CLICK_PUBLIC_KEY").ok()
+                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+                    .filter(|key| key.len() == 32)
+            },
             #[cfg(all(windows, not(target_vendor = "win7")))]
             start_typing: typing::Monitor::start,
             state: Mutex::default(),
@@ -878,11 +908,49 @@ impl PersonaWechat {
             view["status"] = json!(OTHER);
             return view;
         }
-        view["windowsConnectVersion"] = json!(1);
-        view["windowsDirectoryVersion"] = json!(1);
-        view["windowsSendGrantVersion"] = json!(1);
-        view["windowsChatReadVersion"] = json!(1);
-        view["windowsImagePreviewVersion"] = json!(1);
+        if self.mac {
+            view["macWechatVersion"] = json!(1);
+        } else {
+            view["windowsDirectoryVersion"] = json!(1);
+            view["windowsImagePreviewVersion"] = json!(1);
+            view["windowsConnectVersion"] = json!(1);
+            view["windowsSendGrantVersion"] = json!(1);
+            view["windowsChatReadVersion"] = json!(1);
+        }
+        #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+        {
+            view["windowsTargetDraftVersion"] = json!(1);
+            if self.click_key.is_some() && state.binding.as_ref().is_none_or(|b| b.snapshot.expired) {
+                view["windowsDirectConnectVersion"] = json!(1);
+                view["connectChallenge"] = json!(state.connect_challenge
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string()));
+            }
+        }
+        // Targeted drafting has its own native grant. Never infer it from send/read.
+        #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+        if let Some(b) = state.binding.as_ref().filter(|b| {
+            !b.snapshot.expired && matches!(b.snapshot.status.as_str(), PREVIEW_ONLY | "已连接")
+        }) {
+            view["windowsDraftFillVersion"] = json!(1);
+            view["draftSession"] = json!(b.draft_session);
+            view["windowsTargetDraftGranted"] = json!(b.window.target_draft_version == Some(1));
+            if self.click_key.is_some() && b.snapshot.status == PREVIEW_ONLY && b.window.target_draft_version == Some(1) {
+                view["windowsSubmitTextVersion"] = json!(1);
+                view["visualChatVersion"] = json!(1);
+                view["visualWatch"] = b.watch.as_ref().map(visual::Watch::view).unwrap_or(Value::Null);
+            }
+        }
+        if let Some(binding) = state.binding.as_ref().filter(|b| {
+            (b.snapshot.status == PREVIEW_ONLY || b.window.draft_only) && !b.snapshot.expired
+        }) {
+            view["connectionMode"] = json!(if self.mac {"macos"} else {"windows"});
+            view["status"] = json!(binding.snapshot.status);
+            view["draftOnly"] = json!(binding.window.draft_only);
+            view["windowsNotice"] = json!(binding.snapshot.notice);
+            view["rows"] = json!(binding.snapshot.rows);
+            view["last"] = json!(binding.checked);
+            return view;
+        }
         view["windowsAutoReplySettingsVersion"] = json!(1);
         #[cfg(all(windows, not(target_vendor = "win7")))]
         {
@@ -1843,6 +1911,28 @@ impl PersonaWechat {
         )
     }
 
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    fn consume_click(&self, state: &mut State, owner: &str, id: &str, input: &Value) -> Result<(), PersonaError> {
+        use base64::Engine;
+        use ring::signature::{UnparsedPublicKey, ED25519};
+        let denied = || PersonaError::bad("请在桌面端重新点击微信");
+        let key = self.click_key.as_deref().ok_or_else(denied)?;
+        let challenge = state.connect_challenge.as_ref().ok_or_else(denied)?;
+        let time = input["click"]["time"].as_i64().ok_or_else(denied)?;
+        let choice = input["choice"].as_str().ok_or_else(denied)?;
+        if input["windowsDirectConnectVersion"] != 1 || now_ms().abs_diff(time) > 15000
+            || !(choice.is_empty() || (choice.len() == 64 && choice.bytes().all(|b| b.is_ascii_hexdigit())))
+        {
+            return Err(denied());
+        }
+        let sig = input["click"]["signature"].as_str().filter(|s| s.len() == 88).ok_or_else(denied)?;
+        let signature = base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| denied())?;
+        let message = format!("wechat-connect-v1\n{challenge}\n{time}\n{owner}\n{id}\n{choice}");
+        UnparsedPublicKey::new(&ED25519, key).verify(message.as_bytes(), &signature).map_err(|_| denied())?;
+        state.connect_challenge = None;
+        Ok(())
+    }
+
     pub(crate) async fn request(
         &self,
         owner: &str,
@@ -1852,6 +1942,90 @@ impl PersonaWechat {
     ) -> Result<Value, PersonaError> {
         self.ensure_native(&mut self.lock())?;
         let select = match input["action"].as_str() {
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            Some("read-visual-chat" | "watch-visual-chat" | "stop-visual-chat") => {
+                return self.visual_action(owner,id,input,still_exists).await;
+            }
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            Some(action @ ("fill-windows-draft" | "fill-target-draft" | "submit-target-text")) => {
+                let submit = action == "submit-target-text";
+                let text = input["text"].as_str().filter(|s| {
+                    !s.trim().is_empty() && s.encode_utf16().count() <= 12000
+                        && !s.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                }).ok_or_else(|| PersonaError::bad("请填写 1 到 12000 个字符的微信草稿"))?;
+                if input["windowsDraftFillVersion"] != 1 || input.get("background").is_some() {
+                    return Err(PersonaError::bad("请手动选择填入微信"));
+                }
+                let (mut op, packet) = {
+                    let mut state = self.lock();
+                    state.check_idle()?;
+                    let b = state.binding.as_mut().filter(|b| {
+                        b.belongs_to(owner, id) && !b.snapshot.expired
+                            && matches!(b.snapshot.status.as_str(), PREVIEW_ONLY | "已连接")
+                            && input["draftSession"].as_str() == Some(&b.draft_session)
+                    }).ok_or_else(|| PersonaError::bad(CHANGED))?;
+                    let mut packet = json!({"action":"fill-draft","window":b.window,"text":text});
+                    if action == "fill-target-draft" || submit {
+                        if input["windowsTargetDraftVersion"] != 1 || b.window.target_draft_version != Some(1) {
+                            return Err(PersonaError::bad("请重新连接微信并授权切换会话和填入草稿"));
+                        }
+                        let invalid = || PersonaError::bad("会话已变化或无法唯一识别，请刷新列表或手动填入");
+                        if input["snapshotTime"].as_i64() != Some(b.checked) {
+                            return Err(invalid());
+                        }
+                        let name = input["recipient"].as_str().filter(|s| {
+                            !s.trim().is_empty() && !s.contains(['…', '\n', '\r']) && !s.contains("...")
+                        }).ok_or_else(invalid)?;
+                        let mut rows = b.snapshot.rows.iter().flatten().filter(|r| r.name == name);
+                        let row = rows.next().ok_or_else(invalid)?;
+                        if rows.next().is_some() { return Err(invalid()); }
+                        packet["action"] = json!(action);
+                        packet["recipient"] = json!(row.name);
+                        if b.snapshot.status == PREVIEW_ONLY {
+                            let anchor = row.draft_anchor.as_ref().filter(|a| a.len() == 44).ok_or_else(invalid)?;
+                            packet["draftAnchor"] = json!(anchor);
+                        }
+                        if submit {
+                            use base64::Engine;
+                            use ring::signature::{UnparsedPublicKey, ED25519};
+                            let denied = || PersonaError::bad("请在桌面端核对内容后点击「直接发送」");
+                            let key = self.click_key.as_deref().ok_or_else(denied)?;
+                            let time = input["click"]["time"].as_i64().ok_or_else(denied)?;
+                            if input["windowsSubmitTextVersion"] != 1 || b.snapshot.status != PREVIEW_ONLY
+                                || time <= b.last_submit_click || now_ms().abs_diff(time) > 15000
+                                || name.chars().any(char::is_control) {
+                                return Err(denied());
+                            }
+                            let sig = input["click"]["signature"].as_str().filter(|s| s.len()==88).ok_or_else(denied)?;
+                            let signature = base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| denied())?;
+                            let message = format!("wechat-submit-v1\n{}\n{time}\n{owner}\n{id}\n{}\n{name}\n{text}", b.draft_session, b.checked);
+                            UnparsedPublicKey::new(&ED25519,key).verify(message.as_bytes(),&signature).map_err(|_| denied())?;
+                            b.last_submit_click = time;
+                        }
+                        // Any manual intervention takes the active conversation back.
+                        b.watch = None;
+                    }
+                    (self.begin(&mut state, owner, id, true), packet)
+                };
+                if !still_exists() {
+                    return Err(PersonaError::bad(CHANGED));
+                }
+                if submit {
+                    // Once dispatched, even cancellation or timeout may mean a click was delivered.
+                    let result = op.call(packet, UNKNOWN_SEND).await.unwrap_or(Value::Null);
+                    return Ok(match result["state"].as_str() {
+                        Some("submitted") => json!({"state":"submitted"}),
+                        Some("blocked") => json!({"state":"blocked","error":result["error"]}),
+                        _ => json!({"state":"unknown"}),
+                    });
+                }
+                // Draft-only requests never delegate to send or retry.
+                let result = op.call(packet, CHANGED).await?;
+                return match result["state"].as_str() {
+                    Some("paste-requested" | "canceled" | "filled") => Ok(json!({"state":result["state"]})),
+                    _ => Err(PersonaError::bad("请在微信中核对草稿，未执行发送")),
+                };
+            }
             #[cfg(all(windows, not(target_vendor = "win7")))]
             Some("check-group-notice") => {
                 let recipient = input["recipient"]
@@ -2233,16 +2407,18 @@ impl PersonaWechat {
                 state.cancel(owner, id, true);
                 return Ok(self.view_locked(&mut state, owner, id));
             }
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            Some("connect-windows-direct") => true,
+            Some("connect-windows") if !self.mac => true,
             Some(
                 "directory-sync" | "directory-stop" | "directory-read" | "directory-resume"
                 | "directory-send",
-            ) => {
+            ) if !self.mac => {
                 if !still_exists() {
                     return Err(PersonaError::bad(CHANGED));
                 }
                 return self.directory_request(owner, id, input).await;
             }
-            Some("connect-windows") => true,
             Some("check-windows") => false,
             Some("unbind" | "revoke-windows-send") => {
                 let mut state = self.lock();
@@ -2251,6 +2427,8 @@ impl PersonaWechat {
                     if revoke {
                         binding.window.confirm();
                         binding.auto_reply.background_send = false;
+                        #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+                        { binding.watch = None; }
                     } else {
                         state.binding = None;
                     }
@@ -2287,6 +2465,13 @@ impl PersonaWechat {
         let (mut op, current_window) = {
             let mut state = self.lock();
             state.check_idle()?;
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            if input["action"] == "connect-windows-direct" {
+                self.consume_click(&mut state, owner, id, input)?;
+                if state.binding.as_ref().is_some_and(|b| !b.snapshot.expired) {
+                    return Ok(self.view_locked(&mut state, owner, id));
+                }
+            }
             let window = match &state.binding {
                 Some(b) if !b.belongs_to(owner, id) => return Err(PersonaError::bad(OTHER)),
                 Some(b) if !select && b.snapshot.expired => {
@@ -2303,20 +2488,46 @@ impl PersonaWechat {
         if !still_exists() {
             return Err(PersonaError::bad("分身已删除，请重新选择"));
         }
-        let mut window = if select {
+        let mut window = if input["action"] == "connect-windows-direct" {
+            // Discovery returns only signed-client candidates. Never accept an HWND
+            // or permission bits supplied by the browser.
+            let result = op.call(json!({"action":"discover"}), CHANGED).await?;
+            let candidates = result["windows"].as_array().ok_or_else(|| PersonaError::bad(CHANGED))?;
+            let mut choices = Vec::new();
+            let mut selected = None;
+            for entry in candidates {
+                let mut window = Window::from_selection(entry.clone(), false, false)?;
+                let key = super::util::sha256_hex(&[window.pid.to_string().as_bytes(), b":",
+                    window.hwnd.as_bytes(), b":", window.started.as_bytes()]);
+                choices.push(json!({"key":key,"minimized":entry["minimized"] == true}));
+                if input["choice"] == key || (input["choice"] == "" && candidates.len() == 1) {
+                    window.draft_only = true;
+                    window.target_draft_version = Some(1);
+                    selected = Some(window);
+                }
+            }
+            let Some(window) = selected else {
+                let mut state = self.lock();
+                let mut view = self.view_locked(&mut state, owner, id);
+                view["windowChoices"] = json!(choices);
+                return Ok(view);
+            };
+            window
+        } else if select {
             let offered = input["sendGrantVersion"].as_u64() == Some(1);
             let offer_read = input["chatReadVersion"].as_u64() == Some(1);
             let offer_images = offer_read && input["imagePreviewVersion"] == 1;
+            let offer_target = cfg!(all(windows, not(target_vendor = "win7"))) && input["windowsTargetDraftVersion"] == 1;
             let result = op
                 .call(
-                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,
-                        "offerImagePreview":offer_images}),
+                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,"offerTargetDraft":offer_target,"offerImagePreview":offer_images}),
                     CHANGED,
                 )
                 .await?;
-            let mut selected = Window::from_selection(result, offered, offer_read)?;
-            selected.image_preview &= offer_images && selected.chat_read_version == Some(1);
-            selected
+            let mut window = Window::from_selection(result, offered, offer_read)?;
+            window.target_draft_version = window.target_draft_version.filter(|v| offer_target && *v == 1);
+            window.image_preview &= offer_images && window.chat_read_version == Some(1);
+            window
         } else {
             current_window.expect("checked above")
         };
@@ -2330,12 +2541,12 @@ impl PersonaWechat {
             .ok()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_else(|| Snapshot {
-                status: "暂时无法读取所选 Windows 微信窗口，请打开微信主窗口后重新检查".into(),
+                status: "暂时无法读取所选微信窗口，请打开微信主窗口后重新检查".into(),
                 expired: false,
                 rows: None,
                 notice: None,
             });
-        if snapshot.expired {
+        if snapshot.expired || snapshot.status == PREVIEW_ONLY {
             window.confirm();
             window.chat_read_version = None;
             window.image_preview = false;
@@ -2355,6 +2566,21 @@ impl PersonaWechat {
             .as_mut()
             .filter(|binding| !select && binding.belongs_to(owner, id) && !snapshot.expired)
         {
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            if let Some(w) = &binding.watch {
+                if !w.matches(&snapshot) { binding.watch=None; }
+            }
+            if snapshot.status == PREVIEW_ONLY {
+                binding.window = window;
+                binding.recent_recipient = None;
+                binding.auto_reply.enabled = false;
+                binding.auto_reply.background_send = false;
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                {
+                    binding.alerts = Default::default();
+                    binding.typing = None;
+                }
+            }
             if input["directoryVersion"] == 1 {
                 if let Some(rows) = &snapshot.rows {
                     binding.directory.refresh_visible(rows);
@@ -2365,6 +2591,12 @@ impl PersonaWechat {
             return Ok(self.view_locked(&mut state, owner, id));
         }
         state.binding = Some(Binding {
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            draft_session: uuid::Uuid::new_v4().to_string(),
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            last_submit_click: 0,
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            watch: None,
             directory: Default::default(),
             owner: owner.into(),
             id: id.into(),
@@ -2425,6 +2657,12 @@ impl PersonaWechat {
             .ok_or_else(|| PersonaError::bad("请在该分身的微信面板连接账号"))?;
         if !binding.belongs_to(owner, id) {
             return Err(PersonaError::bad(OTHER));
+        }
+        if binding.window.draft_only {
+            return Err(PersonaError::bad("快捷连接仅支持预览和填入草稿，请在微信中手动发送"));
+        }
+        if binding.snapshot.status == PREVIEW_ONLY {
+            return Err(PersonaError::bad("微信当前仅可预览会话，无法核对聊天控件，请恢复无障碍支持后重新连接"));
         }
         if binding.snapshot.status != "已连接" || binding.snapshot.expired {
             return Err(PersonaError::bad("请先在微信面板确认已连接所选窗口"));

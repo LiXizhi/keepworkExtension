@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { dws } from './messagingDingtalk';
+import { FeishuMedia, feishuIdentity, lark } from './messagingFeishu';
 import { dingTalkPeerConversation } from './messagingDingtalkSync';
 import { dingTalkMessageId, Incoming } from './messagingPolicy';
 import { rasterType, maxTaskImageBytes, replyImageCapability } from './messagingImage';
@@ -14,7 +15,7 @@ function invalid(): never {
     throw Error('钉钉未返回可验证的原图，请在钉钉中查看');
 }
 
-// DWS owns filenames. Accept only ordinary files in the private output directory,
+// Accept only ordinary files in the private output directory,
 // never a path supplied by the caller or extracted from message text.
 function readRaster(cwd: string, local: unknown, size: unknown) {
     if (typeof local !== 'string' || !/^images[\\/][^\\/\x00-\x1f:]+$/.test(local)) invalid();
@@ -28,6 +29,35 @@ function readRaster(cwd: string, local: unknown, size: unknown) {
     const mimeType = rasterType(bytes);
     if (!mimeType || bytes.length !== size) invalid();
     return {mimeType, data:bytes.toString('base64')};
+}
+
+export async function downloadFeishuImages(profile:string, row:Incoming & FeishuMedia, check:()=>void) {
+    const keys=row.feishuImageKeys;
+    const failure=()=>Error('飞书未返回可验证的原图，请在飞书中查看');
+    if (!['image','post'].includes(row.feishuType||'') || !/^om_[\w-]+$/.test(row.id) ||
+        !/^oc_[\w-]+$/.test(row.conversation) || !Array.isArray(keys) || !keys.length || keys.length>4 ||
+        keys.some(key=>typeof key!=='string'||!/^img_[\w-]{1,500}$/.test(key))) throw failure();
+    const cwd=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'keepwork-inbox-')));
+    try {
+        check();
+        await feishuIdentity(cwd,profile,lark);
+        fs.mkdirSync(path.join(cwd,'images'));
+        const images=[];
+        let total=0;
+        for (const [index,key] of keys.entries()) {
+            check();
+            const local='images/'+index+'.bin';
+            const result=await lark(['im','+messages-resources-download','--message-id',row.id,
+                '--file-key',key,'--type','image','--output',local,'--as','user',
+                '--profile',profile.split(':')[0],'--format','json'],cwd);
+            const size=(result.data||result).size_bytes;
+            if (!Number.isSafeInteger(size)||size<=0||(total+=size)>maxTaskImageBytes) throw failure();
+            try { images.push(readRaster(cwd,local,size)); } catch { throw failure(); }
+        }
+        await feishuIdentity(cwd,profile,lark);
+        check();
+        return {messageId:row.id,images};
+    } finally { fs.rmSync(cwd,{recursive:true,force:true}); }
 }
 
 /** The caller has already resolved this exact row in the persona's scoped inbox. */

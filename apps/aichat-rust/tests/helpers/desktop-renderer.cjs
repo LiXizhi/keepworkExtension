@@ -212,6 +212,7 @@ function renderer(implementation, platform = "darwin", subframe = false, menuErr
       disconnect() { this.targets = []; }
     },
     setTimeout: config.setTimeout || setTimeout,
+    performance,
     clearTimeout: config.clearTimeout || clearTimeout,
     requestAnimationFrame: callback => callback(),
     getComputedStyle: element => {

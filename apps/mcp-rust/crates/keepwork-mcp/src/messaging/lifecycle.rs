@@ -524,14 +524,26 @@ impl MessagingService {
                 continue;
             }
             let mut view = self.binding_status_view(&inner, run);
+            if matches!(run.binding.channel.as_str(), "dingtalk" | "feishu") {
+                view["inboxMessageActionsVersion"] = json!(1);
+            }
             if run.binding.channel == "feishu" {
                 view["responder"] = json!(super::inbox::binding_responder(&view, owner, agent_id));
+                if agent_id == "default-persona" {
+                    view["feishuInboxHistoryVersion"] = json!(1);
+                    view["feishuImageVersion"] = json!(1);
+                    view["inboxOlderVersion"] = json!(1);
+                }
             }
             if run.binding.channel == "dingtalk" {
+                if agent_id == "default-persona" {
+                    view["inboxCatchupVersion"] = json!(1);
+                }
                 view["inboxReadVersion"] = json!(1);
                 view["inboxImageVersion"] = json!(1);
                 view["inboxRefreshVersion"] = json!(1);
                 view["inboxConversationRefreshVersion"] = json!(1);
+                view["inboxOlderVersion"] = json!(1);
             }
             view["unreadScope"] = json!("all");
             view["groups"] = json!([]);
@@ -1324,7 +1336,8 @@ impl MessagingService {
         if let Err(error) = result {
             let closed = inner.closed;
             let occupied = error.code == Some(DINGTALK_LISTENER_OCCUPIED);
-            let needs_repair = needs_repair_text(&error.message)
+            let needs_repair = error.message == FEISHU_MONTH_LIMIT
+                || needs_repair_text(&error.message)
                 || inner.runs.get(id).is_some_and(|run| {
                     read_rules(&run.binding.root, run.binding.rules_dir.as_deref()).is_err()
                 });
@@ -1410,7 +1423,9 @@ impl MessagingService {
                 run.identity = identity_key;
                 run.owns_identity = true;
                 run.self_id = self_open_id;
-                run.since = 0;
+                // A restored search cursor can predate this listener. Import that
+                // backlog without treating it as a new request for the agent.
+                run.since = now_ms();
                 run.feishu_live = Default::default();
                 if let Some(rules) = &rules {
                     run.subscriptions = subscription_key(&rules.0, all_groups);
@@ -1576,16 +1591,9 @@ impl MessagingService {
                 return Err(dingtalk_listener_occupied());
             }
             // Some DWS versions only expose the organization's user ID.
-            // Resolve that precise profile before admitting native quotes.
-            let open_id = if config.groups.is_empty() {
-                status["identity"]["open_dingtalk_id"]
-                    .as_str()
-                    .or(status["identity"]["openDingTalkId"].as_str())
-                    .unwrap_or("")
-                    .to_owned()
-            } else {
-                super::refresh::history_self(&binding.root, &binding.profile, &status).await?
-            };
+            // Direct messages also need a verified open ID before the first event.
+            let open_id =
+                super::refresh::history_self(&binding.root, &binding.profile, &status).await?;
             {
                 let mut guard = self.lock();
                 let inner: &mut Inner = &mut guard;
@@ -1596,6 +1604,7 @@ impl MessagingService {
                 if inner.identities.contains(&binding.profile) {
                     return Err(MessageError::bad("This account already has a listener"));
                 }
+                self.repair_ding_direct(inner, &binding_id, &open_id);
                 let run = inner.runs.get_mut(&binding_id).unwrap();
                 inner.identities.insert(binding.profile.clone());
                 run.owns_identity = true;
@@ -1894,9 +1903,7 @@ pub(crate) async fn feishu_poll_task(
         hint_tx,
         event_stop,
     ));
-    let cadence = Duration::from_millis(POLL_INTERVAL as u64);
-    let mut next = Instant::now() + cadence;
-    let mut backfill = Instant::now() + live::BACKFILL;
+    let mut next = Instant::now() + live::poll_delay(checkpoint.window.is_some(), None, now_ms());
     let mut group_cursor = 0;
     let mut group_retry = HashMap::<String, Instant>::new();
     let mut failures = 0u32;
@@ -1917,6 +1924,9 @@ pub(crate) async fn feishu_poll_task(
                     if run.generation == generation && run.binding.enabled && !inner.closed =>
                 {
                     let group = hint.clone().or_else(|| {
+                        if checkpoint.window.is_some() {
+                            return None;
+                        }
                         live::next_group(&run.binding.feishu_bot_reply_groups, &mut group_cursor)
                     });
                     (run.binding.root.clone(), run.binding.profile.clone(), group)
@@ -1930,9 +1940,7 @@ pub(crate) async fn feishu_poll_task(
         if wake && group.is_none() {
             continue;
         }
-        let scheduled = Instant::now();
-        let start_backfill = checkpoint.window.is_none() && scheduled >= backfill;
-        let full = checkpoint.window.is_some() || start_backfill;
+        let window_end = checkpoint.window.as_ref().and_then(|w| w["end"].as_i64());
         let work = async {
             let (_, user) = feishu_identity(&root, Some(&profile))
                 .await
@@ -1951,7 +1959,6 @@ pub(crate) async fn feishu_poll_task(
                     &user,
                     &mut checkpoint,
                     &cursor_path,
-                    full,
                 )
                 .await
             };
@@ -1980,10 +1987,8 @@ pub(crate) async fn feishu_poll_task(
         match outcome {
             Ok(()) => {
                 if !wake {
-                    if start_backfill {
-                        backfill = Instant::now() + live::BACKFILL;
-                    }
-                    next = (scheduled + cadence).max(Instant::now() + Duration::from_secs(1));
+                    next = Instant::now()
+                        + live::poll_delay(checkpoint.window.is_some(), window_end, now_ms());
                 }
                 if failures > 0 {
                     failures = 0;
@@ -1994,9 +1999,11 @@ pub(crate) async fn feishu_poll_task(
                 if *stop.borrow() {
                     break;
                 }
-                // Brief network outages and credential renewal should not
-                // turn a five-second check into a five-minute disconnect.
-                let retry = if message == "Feishu login required" && failures == 0 {
+                let retry = if message == FEISHU_MONTH_LIMIT {
+                    None
+                } else if message == FEISHU_RATE_LIMIT {
+                    Some(600u64 << failures.min(2))
+                } else if message == "Feishu login required" && failures == 0 {
                     Some(5)
                 } else if !needs_repair_text(&message) && failures < 3 {
                     Some([10, 30, 60][failures as usize])
@@ -2009,7 +2016,7 @@ pub(crate) async fn feishu_poll_task(
                     live::backoff(&service, &binding_id, generation, seconds * 1000);
                     continue;
                 }
-                if needs_repair_text(&message) {
+                if message == FEISHU_MONTH_LIMIT || needs_repair_text(&message) {
                     let mut guard = service.lock();
                     let inner: &mut Inner = &mut guard;
                     if inner.closed
@@ -2114,7 +2121,7 @@ fn save_feishu_checkpoint(
 
 // Search indexing can lag behind group history. Preserve the legacy 11/22
 // minute recovery windows regardless of how often we check for new messages.
-const FEISHU_RECENT_MS: i64 = 660_000;
+const FEISHU_RECENT_MS: i64 = super::feishu_live::RECENT_MS;
 
 pub(super) fn feishu_search_start(since: i64, end: i64) -> i64 {
     since.max(end.saturating_sub(2 * FEISHU_RECENT_MS))
@@ -2152,7 +2159,6 @@ pub(crate) async fn feishu_sweep(
         &identity.1,
         checkpoint,
         cursor_path,
-        true,
     )
     .await
 }
@@ -2167,24 +2173,17 @@ async fn feishu_search_page(
     user: &str,
     checkpoint: &mut FeishuCheckpoint,
     cursor_path: &Path,
-    full: bool,
 ) -> Result<(), String> {
     let end = now_ms();
     let window = match checkpoint.window.take() {
         Some(window) => window,
         None => {
-            let start = if full {
-                feishu_search_start(checkpoint.since, end)
-            } else {
-                checkpoint.since.max(end - super::feishu_live::RECENT_MS)
-            };
+            let start = feishu_search_start(checkpoint.since, end);
             json!({ "start": start, "end": end, "queryEnd": super::feishu_live::server_end(end), "token": "" })
         }
     };
     checkpoint.window = Some(window.clone());
-    if full {
-        save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
-    }
+    save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
     let start = window["start"].as_i64().unwrap_or(0);
     let end_at = window["end"].as_i64().unwrap_or(end);
     // Older in-flight page tokens must keep the original query bounds.
@@ -2227,11 +2226,24 @@ async fn feishu_search_page(
     if has_more && (token.is_empty() || token == saved_token) {
         return Err("Feishu pagination incomplete".into());
     }
+    let mut display_rows = Vec::new();
     for row in &rows {
         let chat_id = row["chat_id"].as_str().unwrap_or("");
         let chat_type = row["chat_type"].as_str().unwrap_or("");
         if chat_id.is_empty() || !matches!(chat_type, "p2p" | "group") {
             continue;
+        }
+        // Preserve native cards, attachments and rich posts in the inbox.
+        // Only the original live adapter below may admit a reply.
+        if row["msg_type"] != "text" || automated_sender(row) {
+            if let Some(item) = super::feishu_media::inbox_row(row, chat_id, chat_type, user) {
+                if item["time"]
+                    .as_i64()
+                    .is_some_and(|t| (start..=query_end).contains(&t))
+                {
+                    display_rows.push(item);
+                }
+            }
         }
         let bot = service
             .lock()
@@ -2250,6 +2262,29 @@ async fn feishu_search_page(
             .handle_incoming_generation(binding_id, message, false, Some(generation))
             .await;
     }
+    if !display_rows.is_empty() {
+        let owners = {
+            let mut inner = service.lock();
+            if inner.closed
+                || !inner.runs.get(binding_id).is_some_and(|r| {
+                    r.binding.enabled
+                        && r.generation == generation
+                        && r.self_id == user
+                        && r.binding.profile == profile
+                })
+            {
+                return Err("Cancelled".into());
+            }
+            let count = service
+                .store_history(&mut inner, binding_id, display_rows, false)
+                .map_err(|e| e.message)?;
+            (count > 0).then(|| binding_owners(&inner, binding_id))
+        };
+        if let Some(owners) = owners {
+            service.bump_events();
+            service.bump_owners(owners);
+        }
+    }
     if has_more {
         let Some(window) = checkpoint.window.as_mut() else {
             return Ok(());
@@ -2258,9 +2293,7 @@ async fn feishu_search_page(
     } else {
         checkpoint.window = None;
     }
-    if full || has_more {
-        save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
-    }
+    save_feishu_checkpoint(service, binding_id, generation, checkpoint, cursor_path)?;
     let mut inner = service.lock();
     if let Some(run) = inner.runs.get_mut(binding_id) {
         if run.generation == generation && run.binding.enabled {

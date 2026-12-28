@@ -435,6 +435,8 @@ pub(super) fn unsupported_reply_syntax(output: &str, diagnostics: &str) -> bool 
 
 const CROSS_ORG_DENIED: &str = "当前企业无权访问此跨组织会话（CrossOrgPermissionDenied）";
 const DINGTALK_DENIED: &str = "DWS rejected the operation (DingTalk permission denied)";
+pub(super) const FEISHU_RATE_LIMIT: &str = "飞书接口已限流，请稍后重试";
+pub(super) const FEISHU_MONTH_LIMIT: &str = "飞书本月 API 额度已用尽，请在额度恢复后重新开启收件";
 pub(super) const FEISHU_NOT_CONFIGURED: &str =
     "本机尚未配置飞书应用。请先完成应用配置，再授权个人账号。";
 
@@ -450,10 +452,27 @@ pub(crate) fn classify_cli_error(output: &str, diagnostics: &str, feishu: bool) 
             let Ok(value) = serde_json::from_str::<Value>(raw.trim()) else {
                 continue;
             };
+            let error = &value["error"];
+            for code in [
+                &error["code"],
+                &value["code"],
+                &error["api_code"],
+                &error["details"]["code"],
+            ] {
+                let number = code.as_u64().or_else(|| code.as_str()?.parse().ok());
+                let message = match number {
+                    Some(99991403) => FEISHU_MONTH_LIMIT,
+                    Some(99991400 | 1000004 | 1000005 | 429) => FEISHU_RATE_LIMIT,
+                    _ => continue,
+                };
+                return DwsError {
+                    uncertain: true,
+                    message: message.into(),
+                };
+            }
             if value["ok"] != false {
                 continue;
             }
-            let error = &value["error"];
             let message = if error["type"] == "config" && error["message"] == "not configured" {
                 FEISHU_NOT_CONFIGURED
             } else if error["code"] == 230027 || error["code"] == "230027" {

@@ -47,7 +47,7 @@ export async function dingTalkPeerConversation(root:string,profile:string,peer:s
 
 /** One latest page for an already scoped conversation, independent of account backfill. */
 export async function latestDingTalkPage(root:string, profile:string, conversation:string, direct:boolean,
-    peerKey:boolean, check:()=>void, call=dws) {
+    peerKey:boolean, check:()=>void, call=dws, older?:{time:number;cursor:string}) {
     const flags=['--profile',profile,'--format','json'];
     const status=await call(['event','status',...flags],root);
     check();
@@ -59,7 +59,8 @@ export async function latestDingTalkPage(root:string, profile:string, conversati
     check();
     const remote=peerKey ? await dingTalkPeerConversation(root,profile,conversation,call) : conversation;
     check();
-    const value=await call(['chat','+chat-messages','--group',remote,'--limit','50','--order','desc','--no-reactions',...flags],root);
+    const range=older ? ['--time',older.cursor||wallTime(older.time)] : ['--order','desc'];
+    const value=await call(['chat','+chat-messages','--group',remote,'--limit','50',...range,'--no-reactions',...flags],root);
     check();
     if (value?.contractVersion!=='im.message-list.v1' || !Array.isArray(value.messages) || value.messages.length>50 ||
         value.error || value.success===false || value.ok===false || value.partial || value.failedCount || value.failures?.length ||
@@ -79,7 +80,10 @@ export async function latestDingTalkPage(root:string, profile:string, conversati
             automated:automatedSender(row)||automatedText(text)||text==='[非文本消息]'});
     }
     // hasMore alone refers to older pages, not to gaps in the latest window.
-    return {rows,partial:value.truncated===true};
+    const cursor=value.nextPage?.time;
+    const nextOlder=value.hasMore ? (typeof cursor==='string'&&Number.isFinite(Date.parse(cursor))?cursor:undefined) : value.truncated?undefined:'';
+    if(older && nextOlder && nextOlder===older.cursor)throw Error('钉钉分页位置未前进');
+    return {rows,partial:value.truncated===true,self,nextOlder};
 }
 // DWS list-all uses China-local wall times, independent of the daemon's timezone.
 function wallTime(time: number) { return new Date(time + 8 * 3600000).toISOString().slice(0,19).replace('T',' '); }

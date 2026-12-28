@@ -23,6 +23,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MCP_PORT: u16 = 8089;
+
+// Short-lived desktop click receipts. The child gets only the verification key.
+pub(crate) fn wechat_click_key() -> Option<&'static ring::signature::Ed25519KeyPair> {
+    use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
+    static KEY: std::sync::OnceLock<Option<Ed25519KeyPair>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let seed = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).ok()?;
+        Ed25519KeyPair::from_pkcs8(seed.as_ref()).ok()
+    }).as_ref()
+}
 pub const LOCAL_MODEL_PORT: u16 = 18089;
 pub const DEFAULT_MCP_FEED_BASE: &str = "https://cdn.keepwork.com/keepwork/mcp-stable";
 pub const DEFAULT_RUST_MCP_FEED_BASE: &str = "https://cdn.keepwork.com/keepwork/mcp-stable-rs";
@@ -879,6 +889,16 @@ impl RuntimeSupervisor {
             .stderr(Stdio::null());
         if let Some(settings) = self.inherited_settings.lock().unwrap().as_ref() {
             settings.apply(&mut cmd);
+        }
+        #[cfg(any(windows, target_os="macos"))]
+        if manifest.is_rust() {
+            use base64::Engine;
+            use ring::signature::KeyPair;
+            cmd.env_remove("KEEPWORK_WECHAT_CLICK_PUBLIC_KEY");
+            if let Some(key) = wechat_click_key() {
+                cmd.env("KEEPWORK_WECHAT_CLICK_PUBLIC_KEY",
+                    base64::engine::general_purpose::STANDARD.encode(key.public_key().as_ref()));
+            }
         }
 
         #[cfg(windows)]

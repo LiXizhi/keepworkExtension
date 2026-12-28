@@ -25,12 +25,14 @@ mod dingtalk_quote;
 mod enterprise;
 mod feishu;
 mod feishu_live;
+mod feishu_media;
 mod feishu_settings;
 mod http;
 mod image_reply;
 mod inbox;
 mod inbox_images;
 mod lifecycle;
+mod message_actions;
 mod migration;
 pub(crate) mod policy;
 mod read;
@@ -86,7 +88,7 @@ pub(crate) const DING_DEFAULT_PROMPT: &str = r#"你是我的钉钉分身。读�
 pub(crate) const REPLY_HOUR: i64 = 3_600_000;
 pub(crate) const REPLY_MAX_WAIT: i64 = 600_000;
 pub(crate) const RECONNECT_DELAY: i64 = 300_000;
-pub(crate) const POLL_INTERVAL: i64 = 5_000;
+pub(crate) const POLL_INTERVAL: i64 = 600_000;
 pub(crate) const CLI_TIMEOUT_MS: u64 = 45_000;
 pub(crate) const LOGIN_TIMEOUT_MS: u64 = 180_000;
 

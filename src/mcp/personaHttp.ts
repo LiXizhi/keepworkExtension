@@ -74,6 +74,8 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
                 return;
             }
             case 'inbox-refresh':send(200,await messaging.refreshInbox(owner,id,String(input.binding||'')));return;
+            case 'inbox-message':send(200,await messaging.inboxMessageAction(owner,id,input));return;
+            case 'inbox-older':send(200,await messaging.olderInbox(owner,id,input.binding,input.conversation,input.beforeId));return;
             case 'inbox-conversation-refresh':send(200,await messaging.refreshInboxConversation(owner,id,input.binding,input.conversation));return;
             case 'messaging-groups':send(200,{groups:await messaging.agentGroups(owner,id,String(input.binding||''),String(input.query||''))});return;
             case 'messages':send(200,personas.submit(owner,id,input));return;
