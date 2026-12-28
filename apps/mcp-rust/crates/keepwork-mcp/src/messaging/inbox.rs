@@ -1444,11 +1444,12 @@ impl MessagingService {
 
         // Sender targets: every inbound row in the focused window, else each
         // conversation's latest inbound row, deduplicated by the cache key.
-        let sender_rows: Vec<Value> = if !conversation.is_empty() {
+        let mut sender_rows: Vec<Value> = if !conversation.is_empty() {
             view["messages"]
                 .as_array()
                 .map(|rows| {
                     rows.iter()
+                        .rev()
                         .filter(|row| row["direction"].as_str() == Some("in"))
                         .cloned()
                         .collect()
@@ -1466,11 +1467,40 @@ impl MessagingService {
                 })
                 .unwrap_or_default()
         };
+        // When we spoke last, the contact is still the last inbound sender.
+        if conversation.is_empty() && channel == "dingtalk" {
+            let mut missing: HashSet<&str> = view["conversations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| {
+                    row["last"]["kind"] == "direct"
+                        && row["last"]["direction"] == "out"
+                        && row["name"] == row["id"]
+                })
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            if !missing.is_empty() {
+                if let Some(inbox) = self.lock().inbox.get(id) {
+                    for row in inbox.messages.iter().rev() {
+                        if row["direction"] == "in"
+                            && row["kind"] == "direct"
+                            && missing.remove(row["conversation"].as_str().unwrap_or(""))
+                        {
+                            sender_rows.push(row.clone());
+                        }
+                        if missing.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut sender_targets: Vec<(String, Value)> = Vec::new();
         let mut seen = HashSet::new();
         for row in sender_rows {
             let sender = row["sender"].as_str().unwrap_or("");
-            if sender.is_empty() {
+            if sender.is_empty() || row["senderName"].as_str().is_some_and(|s| !s.is_empty()) {
                 continue;
             }
             let key = format!(
@@ -1555,19 +1585,34 @@ impl MessagingService {
         };
         let box_ = inner.inbox.get(id);
         let messages = box_.map(|box_| box_.messages.as_slice()).unwrap_or(&[]);
-        let decorate = |row: &Value| {
-            let mut value = row.clone();
+        let sender_name = |row: &Value| {
+            if let Some(name) = row["senderName"].as_str().filter(|name| !name.is_empty()) {
+                return name.to_owned();
+            }
             let key = format!(
                 "{id}\0{channel}\0{profile}\0{root}\0{}\0{}",
                 row["conversation"].as_str().unwrap_or(""),
                 row["sender"].as_str().unwrap_or("")
             );
-            value["senderName"] = json!(inner
+            inner
                 .sender_names
                 .get(&key)
-                .map(|(name, _)| name.as_str())
-                .unwrap_or(""));
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default()
+        };
+        let decorate = |row: &Value| {
+            let mut value = row.clone();
+            value["senderName"] = json!(sender_name(row));
             value
+        };
+        let name_for = |key: &str, peer: Option<&Value>| {
+            if let Some(name) = peer.map(sender_name).filter(|s| !s.is_empty()) {
+                return name;
+            }
+            Self::inbox_name(&inner, &groups, id, key)
+        };
+        let direct_in = |row: &Value| {
+            channel == "dingtalk" && row["kind"] == "direct" && row["direction"] == "in"
         };
         let paused: HashSet<&str> = box_
             .map(|box_| box_.paused.iter().map(String::as_str).collect())
@@ -1589,7 +1634,7 @@ impl MessagingService {
                 .collect();
             rows.reverse();
             let mut result = json!({
-                "name": Self::inbox_name(&inner, &groups, id, conversation),
+                "name": name_for(conversation, messages.iter().rev().find(|row| row["conversation"] == conversation && direct_in(row))),
                 "messages": rows,
                 "before": if rows.len() == 50 { rows.first().and_then(|row| row["time"].as_i64()) } else { None },
                 "paused": paused.contains(conversation),
@@ -1602,6 +1647,7 @@ impl MessagingService {
         // Preserve first-seen conversation order while aggregating in one pass.
         // Keep references until the result is built: only each last body is cloned.
         let mut positions: HashMap<&str, usize> = HashMap::new();
+        let mut peers = HashMap::new();
         let mut summaries: Vec<(&str, &Value, usize)> = Vec::new();
         for row in messages {
             let key = row["conversation"].as_str().unwrap_or("");
@@ -1616,6 +1662,9 @@ impl MessagingService {
                 summaries.push((key, row, 0));
                 index
             };
+            if direct_in(row) {
+                peers.insert(key, row);
+            }
             summaries[index].1 = row;
             summaries[index].2 += usize::from(inbox_unread(box_, key, row));
         }
@@ -1624,7 +1673,7 @@ impl MessagingService {
             .map(|(key, last, unread)| {
                 json!({
                     "id": key,
-                    "name": Self::inbox_name(&inner, &groups, id, key),
+                    "name": name_for(key, peers.get(key).copied()),
                     "last": decorate(last),
                     "unread": unread,
                     "paused": paused.contains(key),
@@ -2169,12 +2218,10 @@ pub(crate) async fn warm_sender_names(
                     continue;
                 }
                 let sender = row["sender"].as_str().unwrap_or("").to_string();
-                let conversation = row["conversation"].as_str().unwrap_or("").to_string();
-                let kind = row["kind"].as_str().unwrap_or("group").to_string();
                 let read = if channel == "feishu" {
                     feishu_sender_name(&root, &profile, &sender).await
                 } else {
-                    dingtalk_sender_name(&root, &profile, &conversation, &sender, &kind).await
+                    dingtalk_sender_name(&root, &profile, &row).await
                 };
                 let mut inner = service.lock();
                 inner.metadata_reads.remove(&pending);
@@ -2197,12 +2244,20 @@ pub(crate) async fn warm_sender_names(
                             .map(|(name, _)| name.clone())
                             .unwrap_or_default()
                     });
+                let notify = channel == "dingtalk" && row["kind"] == "direct" && !name.is_empty();
+                let owners = if notify {
+                    binding_owners(&inner, binding_id)
+                } else {
+                    Vec::new()
+                };
                 inner.sender_names.insert(key, (name, now_ms()));
                 if inner.sender_names.len() > 1000 {
                     if let Some(first) = inner.sender_names.keys().next().cloned() {
                         inner.sender_names.remove(&first);
                     }
                 }
+                drop(inner);
+                service.bump_owners(owners);
             }
         }));
     }

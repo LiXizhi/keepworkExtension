@@ -167,12 +167,25 @@ fn history_page(
                     .any(|v| kind.eq_ignore_ascii_case(v))
             }) || text == "[非文本消息]"
                 || ding_automated_text(text);
-            messages.push(json!({
+            let mut message = json!({
                 "id":id,"conversation":conversation,"sender":sender,"time":time,
                 "text":text.chars().take(16_000).collect::<String>(),"kind":if direct {"direct"} else {"group"},
                 "direction":if sender == self_id || sender == user_id || row["sender"].as_str() == Some(user_id) {"out"} else {"in"},
                 "automated":automated,"state":"synced",
-            }));
+            });
+            if message["direction"] == "in" {
+                let label =
+                    super::dingtalk::ding_display_name(&row["sender"], sender).or_else(|| {
+                        if !direct || chat["openConversationId"] != conversation {
+                            return None;
+                        }
+                        super::dingtalk::ding_display_name(&chat["title"], sender)
+                    });
+                if let Some(name) = label {
+                    message["senderName"] = json!(name);
+                }
+            }
+            messages.push(message);
         }
     }
     let next = if has_more {
@@ -293,17 +306,25 @@ fn still_current(inner: &Inner, binding: &Binding, generation: u64) -> bool {
         })
 }
 
-fn merge_history(messages: &mut Vec<Value>, rows: impl IntoIterator<Item = Value>) -> usize {
-    let mut keys: HashSet<(String, String)> = messages
+fn merge_history(
+    messages: &mut Vec<Value>,
+    rows: impl IntoIterator<Item = Value>,
+) -> (usize, bool) {
+    let mut keys: HashMap<(String, String), usize> = messages
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
             (
-                row["conversation"].as_str().unwrap_or("").into(),
-                row["id"].as_str().unwrap_or("").into(),
+                (
+                    row["conversation"].as_str().unwrap_or("").into(),
+                    row["id"].as_str().unwrap_or("").into(),
+                ),
+                index,
             )
         })
         .collect();
     let mut added = 0;
+    let mut enriched = false;
     for row in rows {
         if row["direction"] == "out"
             && messages.iter().any(|local| {
@@ -316,10 +337,23 @@ fn merge_history(messages: &mut Vec<Value>, rows: impl IntoIterator<Item = Value
         {
             continue;
         }
-        if keys.insert((
+        let key = (
             row["conversation"].as_str().unwrap().into(),
             row["id"].as_str().unwrap().into(),
-        )) {
+        );
+        if let Some(index) = keys.get(&key) {
+            let local = &mut messages[*index];
+            if local["direction"] == "in"
+                && row["direction"] == "in"
+                && local["sender"] == row["sender"]
+                && row["senderName"].is_string()
+                && local["senderName"] != row["senderName"]
+            {
+                local["senderName"] = row["senderName"].clone();
+                enriched = true;
+            }
+        } else {
+            keys.insert(key, messages.len());
             messages.push(row);
             added += 1;
         }
@@ -332,7 +366,7 @@ fn merge_history(messages: &mut Vec<Value>, rows: impl IntoIterator<Item = Value
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
 
-    added
+    (added, enriched)
 }
 
 impl MessagingService {
@@ -351,12 +385,12 @@ impl MessagingService {
         let messages = box_value["messages"].as_array_mut().unwrap();
 
         // Only the legacy account refresh may remove preexisting image echoes
-        // from other conversations. A focused read only inserts missing rows.
+        // from other conversations. A focused read may also fill sender labels.
         if account_wide {
             super::image_reply::coalesce_image_echoes(messages);
         }
-        let added = merge_history(messages, rows);
-        if !account_wide && added == 0 {
+        let (added, enriched) = merge_history(messages, rows);
+        if !account_wide && added == 0 && !enriched {
             return Ok(0);
         }
         let mut snapshot: serde_json::Map<String, Value> = inner
@@ -686,6 +720,11 @@ fn conversation_rows(
             "direction":if own {"out"} else {"in"},
             "automated":super::policy::automated_sender(row) || text=="[非文本消息]" || ding_automated_text(text),"state":"synced",
         });
+        if !own {
+            if let Some(name) = super::dingtalk::ding_display_name(&row["sender"], sender) {
+                message["senderName"] = json!(name);
+            }
+        }
         if remote != conversation {
             message["remoteConversationId"] = json!(remote);
         }
@@ -833,6 +872,29 @@ mod conversation_tests {
     }
 
     #[test]
+    fn history_enriches_direct_names_without_replacing_existing_messages() {
+        let data = json!({"success":true,"result":{"hasMore":false,"conversationMessagesList":[
+            {"openConversationId":"cid","singleChat":true,"title":"联系人","messages":[
+                {"openMessageId":"old","senderOpenDingTalkId":"peer","sender":"张明","createTime":10,"content":"[文件]"},
+                {"openMessageId":"other","senderOpenDingTalkId":"peer","createTime":11},
+                {"openMessageId":"own","senderOpenDingTalkId":"me","createTime":12}
+            ]}
+        ]}});
+        let (rows, _) = history_page(&data, "me", "user", "corp").unwrap();
+        assert_eq!(rows[0]["senderName"], "张明");
+        assert_eq!(rows[1]["senderName"], "联系人");
+        assert!(rows[2]["senderName"].is_null());
+        let mut stored = vec![
+            json!({"conversation":"cid","id":"old","sender":"peer","direction":"in","text":"original","time":10}),
+        ];
+        assert_eq!(merge_history(&mut stored, rows.clone()), (2, true));
+        assert_eq!(stored[0]["text"], "original");
+        assert_eq!(stored[0]["senderName"], "张明");
+        assert_eq!(merge_history(&mut stored, rows), (0, false));
+        assert_eq!(stored.len(), 3);
+    }
+
+    #[test]
     fn group_scope_accepts_mentions_but_rejects_unassigned_and_mixed_chats() {
         let mut rows = vec![
             json!({"conversation":"cid","kind":"group"}),
@@ -854,8 +916,8 @@ mod conversation_tests {
         let target = scope(&rows, "corp:user", "default-persona", &[], "peer").unwrap();
         assert!(target.peer_alias);
         let next = conversation_rows(&page(), "corp:user", "me", "peer", "cid", &target).unwrap();
-        assert_eq!(merge_history(&mut rows, next.clone()), 1);
-        assert_eq!(merge_history(&mut rows, next), 0);
+        assert_eq!(merge_history(&mut rows, next.clone()), (1, false));
+        assert_eq!(merge_history(&mut rows, next), (0, false));
         assert_eq!(rows[0]["time"], 10);
         assert_eq!(rows[1]["direction"], "out");
         assert_eq!(rows[1]["remoteConversationId"], "cid");

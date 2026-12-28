@@ -507,15 +507,59 @@ pub(crate) fn dingtalk_identity_matches(value: &Value, profile: &str) -> bool {
     }
 }
 
-/// Mirror of Node `dingtalkSenderName`: direct chats supply the single-chat
-/// title, group chats resolve the member record for the exact sender open ID.
+pub(super) fn ding_display_name(value: &Value, sender: &str) -> Option<String> {
+    let name = value.as_str()?.trim();
+    (!name.is_empty() && name != sender && !name.chars().any(char::is_control))
+        .then(|| name.chars().take(128).collect())
+}
+
+// External peers may not appear in the organization's directory. Use the
+// display label on the original message, never a name parsed from its body.
+fn direct_message_name(result: &Value, local: &Value, corp: &str) -> Option<String> {
+    validate_message_list(result).ok()?;
+    let [row] = result["messages"].as_array()?.as_slice() else {
+        return None;
+    };
+    if result["complete"] != true
+        || result["success"] == false
+        || result["ok"] == false
+        || !result["error"].is_null()
+        || !belongs_to_organization(result, corp)
+        || !belongs_to_organization(row, corp)
+        || row["messageId"] != local["id"]
+        || row["conversationId"] != local["conversation"]
+        || row["senderId"] != local["sender"]
+    {
+        return None;
+    }
+    ding_display_name(&row["sender"], local["sender"].as_str()?)
+}
+
+#[test]
+fn direct_label_requires_the_exact_message_and_organization() {
+    let local = json!({"conversation":"cid","id":"mid","sender":"peer"});
+    let data = json!({"contractVersion":"im.message-list.v1","complete":true,
+        "messages":[{"conversationId":"cid","senderId":"peer","messageId":"mid","sender":"张明"}]});
+    let lookup = |result: &Value| direct_message_name(result, &local, "corp");
+    assert_eq!(lookup(&data).as_deref(), Some("张明"));
+    for field in ["conversationId", "senderId", "messageId", "corpId"] {
+        let mut wrong = data.clone();
+        wrong["messages"][0][field] = json!("wrong");
+        assert!(lookup(&wrong).is_none());
+    }
+    let mut partial = data;
+    partial["partial"] = json!(true);
+    assert!(lookup(&partial).is_none());
+}
+
 pub(crate) async fn dingtalk_sender_name(
     root: &str,
     profile: &str,
-    conversation: &str,
-    sender: &str,
-    kind: &str,
+    local: &Value,
 ) -> Result<String, MessageError> {
+    let conversation = local["conversation"].as_str().unwrap_or("");
+    let sender = local["sender"].as_str().unwrap_or("");
+    let kind = local["kind"].as_str().unwrap_or("group");
     let status = dingtalk_status(root, profile).await?;
     if !dingtalk_identity_matches(&status, profile) {
         return Err(MessageError::bad(
@@ -523,6 +567,31 @@ pub(crate) async fn dingtalk_sender_name(
         ));
     }
     let name = if kind == "direct" {
+        if let Some(id) = local["id"].as_str().filter(|id| {
+            local["direction"] == "in"
+                && conversation != sender
+                && super::dingtalk_quote::valid_id(id)
+                && !id.starts_with('-')
+        }) {
+            let args = [
+                "chat".into(),
+                "+messages-mget".into(),
+                "--msg-ids".into(),
+                id.into(),
+                "--no-reactions".into(),
+                "--profile".into(),
+                profile.into(),
+                "-f".into(),
+                "json".into(),
+            ];
+            if let Ok(result) = dingtalk_call_checked(root, &args).await {
+                if let Some(name) =
+                    direct_message_name(&result, local, profile.split(':').next().unwrap_or(""))
+                {
+                    return Ok(name);
+                }
+            }
+        }
         let result = dingtalk_call_checked(
             root,
             &[

@@ -417,8 +417,11 @@ remain compatible with existing clients.
 
 Metadata lookups deduplicate in-flight targets, share a service-wide limit of
 four CLI reads and at most 512 queued/in-flight targets, and cache failed or
-empty names for 30 seconds. Resolved names appear on a later service read; they
-do not trigger a dedicated SSE event or automatic history redraw/read action.
+empty names for 30 seconds. DingTalk history retains incoming display names.
+For cached direct chats without names, a matching message can identify an
+external contact even when the directory lookup fails. A resolved direct name
+notifies the binding owners so the client can update labels without marking
+messages read. Group labels remain available on the next service read.
 AIChat's explicit refresh or expired/invalidated list cache fetches the new names;
 an ordinary reopen can reuse its 60-second snapshot. The Node runtime retains
 its existing five-second name-warming budget; this backend change is Rust-only.
