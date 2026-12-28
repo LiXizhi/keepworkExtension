@@ -168,6 +168,12 @@ function sharedGroupKey(b:Binding, m:Incoming) {
 type GroupDecision = 'reply' | 'duplicate-enterprise' | 'ambiguous-enterprise' | 'cancelled';
 type GroupCandidate = {explicit:boolean; resolve:(decision:GroupDecision)=>void};
 type GroupBallot = {candidates:Map<Runtime,GroupCandidate>; timer:NodeJS.Timeout};
+class DingTalkListenerOccupiedError extends Error {
+    readonly code = 'DINGTALK_LISTENER_OCCUPIED';
+    constructor() {
+        super('已有个人消息桥正在监听此身份，或存在个人事件订阅。请确认其他监听已停止，再点击“启动自动回复”。');
+    }
+}
 export class ChannelOccupiedError extends Error {
     readonly code = 'CHANNEL_OCCUPIED';
     readonly confirmationRequired: boolean;
@@ -1224,7 +1230,7 @@ export class MessagingService {
                     if (!identity?.corp_id || !identity?.user_id) throw new Error('DingTalk login required');
                     if (`${identity.corp_id}:${identity.user_id}` !== r.binding.profile) throw new Error('DWS identity does not match configured profile');
                 }
-                if (dingtalkHasLocalBusConflict(status)) throw new Error('已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅');
+                if (dingtalkHasLocalBusConflict(status)) throw new DingTalkListenerOccupiedError();
                 if (clearStaleSubscriptions && dingtalkHasBlockingSubscriptions(status)) {
                     for (let pass = 0; pass < settleDelaysMs.length; pass++) {
                         const staleIds = dingtalkStaleImSubscriptionIds(status);
@@ -1246,7 +1252,7 @@ export class MessagingService {
                         if (dingtalkHasLocalBusConflict(status) || !dingtalkHasBlockingSubscriptions(status)) break;
                     }
                 }
-                if (dingtalkHasLocalBusConflict(status) || dingtalkHasBlockingSubscriptions(status)) throw new Error('已有个人消息桥正在监听此身份，或存在个人事件订阅；等待占用释放后自动连接，不会抢占或删除订阅');
+                if (dingtalkHasLocalBusConflict(status) || dingtalkHasBlockingSubscriptions(status)) throw new DingTalkListenerOccupiedError();
                 r.identity = r.binding.profile; r.self = identity.open_dingtalk_id || '';
                 // Some DWS profiles expose only corp_id and user_id. Resolve
                 // the open ID before the listener can deliver the first quote.
@@ -1284,6 +1290,11 @@ export class MessagingService {
         } catch(error) {
             this.releaseIdentity(r);
             if (this.closed || !this.canRun(r)) { r.status = 'stopped'; r.error = ''; return; }
+            if (error instanceof DingTalkListenerOccupiedError) {
+                // Only an explicit start may clear stale personal IM subscriptions.
+                this.disable(r, error.message);
+                throw error;
+            }
             r.error = error instanceof Error ? error.message : 'Listener failed';
             if (rulesLoaded && !messagingNeedsRepair(error)) this.scheduleReconnect(r);
             else { clearTimeout(r.retry); r.retry = undefined; r.nextRetryAt = undefined; r.status = 'error'; this.persist(r); }
@@ -1376,9 +1387,12 @@ export class MessagingService {
         this.scheduleReconnect(r);
     }
     stop(id: string) {
-        const r = this.get(id); r.binding.enabled = false;
+        this.disable(this.get(id));
+    }
+    private disable(r: Runtime, reason = '') {
+        r.binding.enabled = false;
         if(this.coordinated(r))this.coordinator(r)?.register(this.resource(r),false,'Channel disabled');
-        this.halt(r); this.persist(r);
+        this.halt(r); r.error = reason; this.persist(r);
     }
     private halt(r: Runtime) {
         this.listeners.delete(r);

@@ -333,7 +333,12 @@ test('parallelism and queue caps reject overflow',async t=>{
     f.service.stop(f.binding.id);await tick();assert.equal(f.sent.length,0);
 });
 test('existing consumer is not stolen, and start failure is visible',async t=>{
-    const f=fixture(t);f.conflict=true;await assert.rejects(f.service.start(f.binding.id),/已有个人消息桥/);assert.equal(f.events.length,0);assert.equal(f.service.view(f.binding.id).status,'reconnecting');
+    const f=fixture(t);f.conflict=true;
+    await assert.rejects(f.service.start(f.binding.id),{code:'DINGTALK_LISTENER_OCCUPIED'});
+    assert.equal(f.events.length,0);
+    const paused=f.service.view(f.binding.id);
+    assert.equal(paused.status,'stopped');assert.equal(paused.autoReply,false);
+    assert.equal(paused.nextRetryAt,null);assert.match(paused.error,/启动自动回复/);
 });
 test('invalid manually edited rules pause reception; no prompt is run',async t=>{
     const f=fixture(t);await f.service.start(f.binding.id);fs.writeFileSync(path.join(f.root,policy.RULE_DIR,'config.json'),'{broken');f.events[0](message());await tick();assert.equal(f.pending.length,0);assert.equal(f.service.view(f.binding.id).status,'error');
@@ -377,10 +382,10 @@ test('late cancelled reply preserves a current listener transport error',async t
     const f=fixture(t);f.deferAbort=true;await f.service.start(f.binding.id);
     f.events[0](message('old-reply'));await tick();f.service.stop(f.binding.id);f.conflict=true;
     await assert.rejects(f.service.start(f.binding.id),/已有个人消息桥/);
-    const transport=f.service.view(f.binding.id);assert.equal(transport.status,'reconnecting');assert.match(transport.error,/已有个人消息桥/);
+    const transport=f.service.view(f.binding.id);assert.equal(transport.status,'stopped');assert.match(transport.error,/已有个人消息桥/);
     f.pending[0].fail(Error('old task late rejection'));await tick();
     const view=f.service.view(f.binding.id);
-    assert.equal(view.status,'reconnecting');assert.equal(view.error,transport.error);assert.equal(view.nextRetryAt,transport.nextRetryAt);
+    assert.equal(view.status,'stopped');assert.equal(view.error,transport.error);assert.equal(view.nextRetryAt,transport.nextRetryAt);
     assert.equal(view.recent[0].state,'cancelled');assert.equal(f.sent.length,0);
 });
 test('DWS listens to configured groups even without keywords, never to every group by default',()=>{
@@ -1188,20 +1193,23 @@ test('disconnect recovery is single-flight and explicit stop cancels recovery',a
     t.mock.timers.tick(600000);await tick();assert.equal(f.events.length,2);
     assert.equal(f.service.view(f.binding.id).status,'stopped');
 });
-test('restart restores enabled disk bindings without AIChat and waits for an existing listener to exit',async t=>{
+test('restart leaves occupied DingTalk bindings off until a single explicit start',async t=>{
     t.mock.timers.enable({apis:['setTimeout']});
     const f=fixture(t);await f.service.start(f.binding.id);
     const paused=f.service.configure({root:f.root,profile:'corp:paused',config:policy.defaultMessageConfig(),prompt:policy.DEFAULT_PROMPT});
     f.service.close();f.conflict=true;
     const restored=f.createService();restored.resume();await tick();
-    assert.equal(restored.view(f.binding.id).status,'reconnecting');
-    assert.equal(restored.view(f.binding.id).enabled,true);
+    assert.equal(restored.view(f.binding.id).status,'stopped');
+    assert.equal(restored.view(f.binding.id).enabled,false);
+    assert.equal(restored.view(f.binding.id).nextRetryAt,null);
     assert.equal(restored.view(f.binding.id).needsRepair,false);
     assert.equal(restored.view(paused.id).enabled,false);
     assert.equal(f.events.length,1,'does not displace the previous listener');
-    t.mock.timers.tick(300000);await tick();
-    assert.equal(f.events.length,1,'only checks occupancy while another listener exists');
-    f.conflict=false;t.mock.timers.tick(300000);await tick();
+    const checks=f.statusChecks;
+    f.conflict=false;t.mock.timers.tick(600000);await tick();
+    assert.equal(f.statusChecks,checks,'no passive retry even after the old listener exits');
+    assert.equal(f.events.length,1);
+    await restored.start(f.binding.id);
     assert.equal(restored.view(f.binding.id).listening,true);
     assert.equal(f.events.length,2);
     assert.equal(restored.view(paused.id).status,'stopped');
@@ -2437,6 +2445,11 @@ test('explicit DingTalk connect clears stale remote IM subscriptions when no loc
 
     // Passive resume/reconnect does not delete remote subscriptions.
     await assert.rejects(service.start(binding.id, { clearStaleSubscriptions: false }), /已有个人消息桥/);
+    const paused = service.view(binding.id);
+    assert.equal(paused.status, 'stopped');
+    assert.equal(paused.autoReply, false);
+    assert.equal(paused.nextRetryAt, null);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'state', 'bindings.json'), 'utf8'))[0].enabled, false);
     assert.equal(stopped.length, 0);
     assert.equal(listens, 0);
 
@@ -2459,6 +2472,8 @@ test('explicit DingTalk connect clears stale remote IM subscriptions when no loc
     assert.ok(stopped.every(args => args.includes('--profile') && args.includes('corp:user') && args.includes('--yes')));
     assert.deepEqual(subscriptions.map(s => s.subscribe_id), ['subId-cal']);
     assert.equal(service.view(binding.id).status, 'listening');
+    assert.equal(service.view(binding.id).autoReply, true);
+    assert.equal(service.view(binding.id).error, '');
     assert.equal(listens, 1);
 
     // Unidentified or unsafe subscription IDs are never deleted and remain blocking.

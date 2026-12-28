@@ -253,6 +253,23 @@ test('DingTalk enterprises authorize separately, listen in parallel and survive 
   await states(true, true);
   assert.equal(pid(1), firstPid);
 
+  // Only B has a stale IM subscription. Passive recovery must neither
+  // delete it nor leave B enabled with a retry timer across restarts.
+  fs.writeFileSync(marker('stale'), '1');
+  await restart();
+  await eventually(() => states(true, false));
+  const paused = (await status()).find(row => row.id === b.id);
+  assert.equal(paused.status, 'stopped');
+  assert.equal(paused.nextRetryAt, null);
+  assert.equal(fs.existsSync(marker('stale')), true);
+  await restart();
+  await eventually(() => states(true, false));
+  const healthyPid = pid(1);
+  await request(agent + '/channel-start', { binding: b.id });
+  await states(true, true);
+  assert.equal(pid(1), healthyPid);
+  assert.equal(fs.existsSync(marker('stale')), false);
+
   await restart();
   await eventually(() => states(true, true));
   const secondPid = pid(2);

@@ -37,6 +37,15 @@ fn multi_enterprise(args: &[String], command: &str, subcommand: &str) {
         _ => panic!("missing or unknown --profile"),
     };
     match (command, subcommand) {
+        ("event", "status") if n == 2 && Path::new(".dws-stale").exists() => {
+            println!(
+                r#"{{"identity":{{"corpId":"corp2","userId":"user2","openDingTalkId":"oid-2"}},"bus":{{"live":{{"consumers":[]}}}},"subscriptions":[{{"subscribe_id":"stale-2","event_key":"user_im_message_receive_at","status":"active"}}]}}"#
+            );
+        }
+        ("event", "stop") if n == 2 && args[2] == "stale-2" => {
+            fs::remove_file(".dws-stale").unwrap();
+            println!("{{}}");
+        }
         ("event", "status") if Path::new(".dws-thread-page.json").exists() => {
             println!(r#"{{"identity":{{"corpId":"corp{n}","userId":"user{n}","openDingTalkId":"oid-{n}","corp_id":"corp{n}","user_id":"user{n}","open_dingtalk_id":"oid-{n}"}},"bus":{{"live":{{"consumers":[]}}}},"subscriptions":[]}}"#);
         }

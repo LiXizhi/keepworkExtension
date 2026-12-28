@@ -209,11 +209,12 @@ applications' consumers, delete unknown subscriptions, or automatically adopt hi
 orphans without verified ownership. Client/server contracts and persisted messaging
 records are unchanged; recovery never replays model work or uncertain message sends.
 
-Transport failures and occupied listeners retain the enabled flag and retry every five minutes.
-Startup still attempts connection immediately. DingTalk checks status before starting a consumer:
-existing live local consumers (`bus.live.consumers`, or a running local bus with unknown live state)
-are always left untouched until the account is free, and passive background resume/reconnect never
-deletes remote subscriptions. When the user explicitly connects or starts DingTalk and no live local
+Startup immediately resumes enabled accounts. Transient transport failures keep the enabled flag
+and retry every five minutes. If DingTalk detects a local consumer (`bus.live.consumers`, or a
+running bus with unknown live state) or a blocking subscription remains, only that binding stops.
+MCP persists `enabled=false`, clears the retry timer and reports `stopped` with `autoReply=false`.
+The user can choose **启动自动回复** directly. Passive resume/reconnect never deletes subscriptions
+or takes over a live consumer. When the user explicitly connects or starts DingTalk and no live local
 consumer is running (including `not_running` or `orphan` local bus states), MCP automatically clears
 stale remote IM subscriptions (`user_im_message_receive_*` with a valid `subscribe_id`) via
 `dws event stop <subscribe_id> --profile <profile> --yes -f json` across up to three convergence
