@@ -57,6 +57,7 @@ fn task_model(input: &Value) -> Result<Option<&str>, PersonaError> {
 pub struct PersonaStore {
     pub(crate) dir: PathBuf,
     pub(super) wechat: wechat::PersonaWechat,
+    pub(super) wecom: wecom::Sessions,
     pub(crate) inner: Mutex<Inner>,
     /// Attached by the host once both stores exist. Unit tests build the store
     /// bare; every consumer treats this as optional and projects Node-empty
@@ -80,6 +81,7 @@ impl PersonaStore {
         }
         let store = Arc::new(Self {
             wechat: wechat::PersonaWechat::new(&dir),
+            wecom: Default::default(),
             dir,
             inner: Mutex::new(Inner {
                 rows: HashMap::new(),
@@ -534,6 +536,7 @@ impl PersonaStore {
             return Err(PersonaError::bad("分身不存在"));
         }
         self.wechat.remove(owner, id);
+        self.wecom.remove(owner, id);
         if let Some(tx) = inner.cancels.remove(&key) {
             let _ = tx.send(true);
         }
@@ -1300,6 +1303,7 @@ impl PersonaStore {
             return;
         };
         let state = self.wechat.view(owner, &id);
+        self.wecom.decorate(owner, &id, view);
         view["wechatStatus"] = state["status"].clone();
         if state["connectionMode"] == "windows" && state["status"] == "已连接" {
             view["wechatContextVersion"] = json!(1);

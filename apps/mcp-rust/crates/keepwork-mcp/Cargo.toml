@@ -1,6 +1,6 @@
 [package]
 name = "keepwork-mcp"
-version = "0.2.284"
+version = "0.2.287"
 description = "Keepwork local MCP daemon (Rust)"
 edition.workspace = true
 license.workspace = true
@@ -25,6 +25,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
 encoding_rs = "0.8"
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gethostname = "0.5"
 percent-encoding = "2"
@@ -34,6 +35,7 @@ ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "gzip", "brotli", "deflate"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"] }
 tokio-stream = { version = "0.1", features = ["time"] }
 url = "2"

@@ -24,6 +24,7 @@ mod util;
 mod view;
 mod vision;
 mod wechat;
+mod wecom;
 mod wechat_command;
 mod wechat_identity;
 mod wechat_native;
