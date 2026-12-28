@@ -35,7 +35,16 @@ class StartupScripts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected one bundled SDK build"):
             packager.startup_scripts(page() + page("a" * 12))
 
-    def test_rejects_a_page_that_dropped_tailwind(self):
+    def test_local_styles_do_not_require_the_legacy_cdn_script(self):
+        styles = ''.join(f'<link rel="stylesheet" href="css/{name}.css">' for name in ("base", "shell", "app"))
+        local_page = page(tailwind=False).replace("</head>", styles + "</head>")
+        sdk, tailwind = packager.startup_scripts(local_page)
+        self.assertEqual(sdk[1], "0123456789ab")
+        self.assertIsNone(tailwind)
+        with self.assertRaisesRegex(ValueError, "tailwindcss"):
+            packager.startup_scripts(local_page + '<script src="https://cdn.tailwindcss.com"></script>')
+
+    def test_rejects_a_page_without_known_styles(self):
         with self.assertRaisesRegex(ValueError, "tailwindcss"):
             packager.startup_scripts(page(tailwind=False))
 
