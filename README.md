@@ -41,6 +41,8 @@ The `computer_use` MCP tool adds Windows primary-screen computer use with revoca
 
 This repository contains the shared Keepwork MCP runtime and its separately packaged applications.
 
+Optional Rust MCP SSH read-only files support independently authorized folders, members, expiry and explicit relay consent. [Setup, privacy, limits and tests](docs/remote-ssh-files-design.md).
+
 ## Repository layout
 
 - `src/core` and `src/mcp`: shared local capabilities and MCP server

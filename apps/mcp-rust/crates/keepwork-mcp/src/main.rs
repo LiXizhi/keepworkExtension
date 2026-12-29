@@ -19,6 +19,20 @@ fn main() {
         println!("{}", cli::USAGE);
         return;
     }
+    if let Some(policy) = &args.ssh_files_policy {
+        if args.port.is_some()
+            || args.root.is_some()
+            || args.agent_tool_proxy.is_some()
+            || args.build_info
+            || args.require_auth.is_some()
+        {
+            eprintln!("SSH file service cannot start a daemon or another adapter");
+            std::process::exit(2);
+        }
+        std::process::exit(keepwork_mcp::ssh_files::serve_stdio(std::path::Path::new(
+            policy,
+        )));
+    }
     if args.build_info {
         println!("{}", keepwork_mcp::identity::build_info_document());
         return;
@@ -140,7 +154,9 @@ async fn run(args: cli::Args) -> i32 {
     ));
 
     #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
-    tokio::spawn(keepwork_mcp::personas::run_visual_replies(Arc::clone(&state)));
+    tokio::spawn(keepwork_mcp::personas::run_visual_replies(Arc::clone(
+        &state,
+    )));
 
     // Messaging pump + binding resume runs for the process lifetime.
     tokio::spawn(keepwork_mcp::personas::run_circles_background(Arc::clone(

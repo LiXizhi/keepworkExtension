@@ -26,6 +26,7 @@ pub mod paths;
 pub mod personas;
 pub mod presence;
 pub mod shell;
+pub mod ssh_files;
 pub mod terminal;
 pub mod tools;
 pub mod web;
