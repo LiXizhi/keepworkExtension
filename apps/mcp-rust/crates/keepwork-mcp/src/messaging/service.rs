@@ -395,6 +395,11 @@ impl MessagingService {
         } else {
             write_json_private(&home.join("channel-roots.json"), &json!(channel_paths));
         }
+        let dingtalk_avatars = if recovery_failed {
+            HashMap::new()
+        } else {
+            super::avatar_cache::load(&home)
+        };
         let service = Arc::new(Self {
             home: home.clone(),
             personas,
@@ -410,7 +415,7 @@ impl MessagingService {
                 closed: recovery_failed,
                 group_names: HashMap::new(),
                 sender_names: HashMap::new(),
-                dingtalk_avatars: HashMap::new(),
+                dingtalk_avatars,
                 older_pages: HashMap::new(),
                 metadata_reads: HashSet::new(),
             }),

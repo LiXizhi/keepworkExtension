@@ -14,6 +14,7 @@ export interface DesktopCapabilities {
   readonly desktopScreenshotVersion?: 1;
   readonly desktopScreenshotFullAccessVersion?: 1;
   readonly desktopScreenshotToolPolicyVersion?: 1;
+  readonly desktopScreenshotPresentationVersion?: 1;
   readonly classroomTeacherVersion?: 1;
   readonly bumiClassroomVersion?: 1;
   readonly bumiBoxReadAloudVersion?: 1;
@@ -197,6 +198,7 @@ export interface AIChatDesktopBridge {
   startBumiBoxMicrophone?(onEvent: (event: BumiBoxMicrophoneEvent) => void): Promise<{ stop(): Promise<void> } | null>;
   bumiBoxReadAloud?(request: BumiBoxReadAloudRequest): Promise<BumiBoxReadAloudResult>;
   captureScreenshot?(options?: { fullAccess: true }): Promise<DesktopScreenshot>;
+  presentScreenshotEditor?(id: string, active: boolean): Promise<boolean>;
   getScreenshotPermission?(): Promise<ScreenshotPermission>;
   setScreenshotPermission?(enabled: boolean): Promise<ScreenshotPermission>;
   revealPetApproval?(options?: { returnToPet?: boolean }): Promise<boolean>;

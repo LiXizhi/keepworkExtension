@@ -654,6 +654,7 @@ pub fn run() {
                     super::remote_phone_view::sync(window.app_handle());
                     core_for_page_load.pet_approval_return.lock().unwrap().take();
                     core_for_page_load.launch_intents.lock().unwrap().invalidate_document();
+                    super::screenshot::close_screenshot_presentation(window.app_handle());
                     #[cfg(any(target_os = "macos", windows))]
                     crate::remote_voice::teacher_keys::dismiss();
                     super::bumi::chat::invalidate_main(window.app_handle());
@@ -864,6 +865,7 @@ pub fn run() {
             super::bumi::voice_input::bumi_voice_input,
             super::browser_surface::desktop_browser_surface,
             super::screenshot::desktop_capture_screenshot,
+            super::screenshot::desktop_present_screenshot_editor,
             super::screenshot::desktop_get_screenshot_permission,
             super::screenshot::desktop_set_screenshot_permission,
             super::pet_approval::desktop_return_to_pet_after_approval,

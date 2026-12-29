@@ -237,7 +237,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     petDictationAudioVersion: 1,
     petVoiceAudioVersion: 1,
     startupSignIn: true,
-    ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1, desktopScreenshotFullAccessVersion: 1, desktopScreenshotToolPolicyVersion: 1, bumiClassroomVersion: 1, bumiBoxReadAloudVersion: 1, bumiBoxReadAloudStreamVersion: 1, bumiBoxSpeechGestureVersion: 1, classroomLayoutVersion: 1, bumiCountedWalkVersion: 1, bumiWalkIntentVersion: 1 }} : {{}}),
+    ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1, desktopScreenshotFullAccessVersion: 1, desktopScreenshotToolPolicyVersion: 1, desktopScreenshotPresentationVersion: 1, bumiClassroomVersion: 1, bumiBoxReadAloudVersion: 1, bumiBoxReadAloudStreamVersion: 1, bumiBoxSpeechGestureVersion: 1, classroomLayoutVersion: 1, bumiCountedWalkVersion: 1, bumiWalkIntentVersion: 1 }} : {{}}),
     ...(launchEnabled && bootstrap.platform === "darwin" ? {{ petCameraPresentationVersion: 1 }} : {{}}),
     ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1 }} : {{}}),
     ...(launchEnabled && ["win32","darwin"].includes(bootstrap.platform) ? {{ wechatConnectVersion: 1, wechatSubmitTextVersion: 1, wechatVisualVersion: 1 }} : {{}}),
@@ -300,6 +300,9 @@ pub fn build_main_window_init_script_with_launch_capability(
         }},
         getScreenshotPermission: () => invokeLaunch("desktop_get_screenshot_permission"),
         setScreenshotPermission: (enabled) => invokeLaunch("desktop_set_screenshot_permission", {{ enabled }}),
+      }} : {{}}),
+      ...(capabilities.desktopScreenshotPresentationVersion === 1 ? {{
+        presentScreenshotEditor: (id, active) => invokeLaunch("desktop_present_screenshot_editor", {{ id, active }}),
       }} : {{}}),
       ...(launchEnabled ? {{
         revealPetApproval: (options) => invokeLaunch("desktop_reveal_pet_approval", options?.returnToPet === true ? {{ returnToPet: true }} : {{}}),

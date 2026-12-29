@@ -619,6 +619,34 @@ real account, clean-machine and published-feed checks remain separate pending ga
 - Do not advertise an API string in `/health` before its routes exist.
 - Bump `crates/keepwork-mcp/Cargo.toml` version and keep its `Cargo.lock` in sync.
 
+DingTalk inbox summaries may include an optional `avatarUrl`. Personal portraits
+are downloaded from their verified contact CDN URL and normalized to an 80×80
+inline PNG. Group chats use an 80×80 inline PNG assembled
+from at most three usable member portraits, discovered from the existing bound
+conversation without asking for a group number. Missing, invalid or failed images
+are skipped; one or two usable portraits are sufficient. Reads run in the bounded
+background metadata queue and leave history, unread markers and sending alone.
+Image bytes persist in the private `messaging-v1/dingtalk-avatars-v1/` directory
+under the MCP data home. Records use hashes scoped to binding, root, profile and
+contact/group, contain no contact names or credentials, and load on daemon startup
+for offline reuse. Successful local images refresh in the background after six
+hours, empty results after fifteen minutes, with at most 1,000 shared contact/group
+entries. Failed refreshes retain an existing image. Invalid, oversized or symlinked
+records are ignored; unavailable storage leaves ordinary messaging usable. Files
+are replaced atomically (0600 files / 0700 directory on Unix). If an initial personal
+image download fails, its verified legacy CDN URL remains a display fallback and
+is not treated as a locally cached image.
+Member discovery stops at five pages (up to 100 missing member details per page)
+or twelve image download attempts, with a fifteen-second overall lookup budget;
+images are fetched only from generated
+DingTalk CDN URLs without redirects, capped at 256 KiB and 512×512 when decoded.
+Older or unsupported CLIs and clients retain the ordinary initial-avatar fallback.
+
+Focused avatar tests cover raster validation, bounded member discovery, private
+disk writes, malformed records, restarts without native lookups, and account
+isolation. They use synthetic PNGs and temporary fake CLIs; real-account download
+and installed-desktop verification remain separate from these fixtures.
+
 
 For a DingTalk persona binding advertising `inboxConversationRefreshVersion: 1`, opening an existing chat can call `POST /agents/personas/:id/inbox-conversation-refresh` with `{binding,conversation}`. The service verifies the account and conversation, then merges the latest 50 DWS messages by conversation and message ID. A `current` result covers that window only. The response includes `conversation` and `imported`. Explicit truncation returns `partial`. This operation leaves read markers, reply policy and account history cursors alone. It never queues a reply. The same capability allows validated remote outbound images through the image endpoint.
 

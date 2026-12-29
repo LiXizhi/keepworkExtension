@@ -1,7 +1,7 @@
-//! Capture-only, document-bound access for the native desktop bridge.
+//! Document-bound screenshot capture and presentation for the native desktop bridge.
 use base64::Engine;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 use super::{launch::trusted_main_document_origin, state::AppCore};
@@ -10,6 +10,36 @@ const MAX_JPEG: usize = 3 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct ScreenshotAccess {
     busy: tokio::sync::Mutex<()>,
+    presentation: Mutex<Option<Presentation>>,
+}
+
+struct Presentation {
+    document: String,
+    id: String,
+    entered_fullscreen: bool,
+    was_always_on_top: bool,
+}
+
+impl Presentation {
+    fn restore(self, window: &WebviewWindow) {
+        if self.entered_fullscreen {
+            let _ = window.set_simple_fullscreen(false);
+        }
+        let _ = window.set_always_on_top(self.was_always_on_top);
+    }
+}
+
+pub(super) fn close_screenshot_presentation(app: &AppHandle) {
+    let (Some(access), Some(window)) = (
+        app.try_state::<ScreenshotAccess>(),
+        app.get_webview_window("main"),
+    ) else {
+        return;
+    };
+    let mut presentation = access.presentation.lock().unwrap();
+    if let Some(current) = presentation.take() {
+        current.restore(&window);
+    }
 }
 
 // Old pages may still call the removed permission API. Its response describes
@@ -56,6 +86,88 @@ impl Caller {
         }
         Ok(())
     }
+}
+
+#[tauri::command]
+pub(super) async fn desktop_present_screenshot_editor(
+    window: WebviewWindow,
+    document: String,
+    token: String,
+    id: String,
+    active: bool,
+) -> Result<bool, String> {
+    if !cfg!(any(target_os = "macos", windows))
+        || id.len() != 36
+        || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+    {
+        return Ok(false);
+    }
+    let caller = Caller::bind(window, document, &token)?;
+    let app = caller.app.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    super::main_window::run_on_window_thread(&app, move || {
+        let _ = sender.send(present_on_window_thread(&caller, id, active));
+    })
+    .map_err(|error| error.to_string())?;
+    receiver.await.map_err(|error| error.to_string())?
+}
+
+fn present_on_window_thread(caller: &Caller, id: String, active: bool) -> Result<bool, String> {
+    caller.validate()?;
+    let access = caller.app.state::<ScreenshotAccess>();
+    let mut presentation = access.presentation.lock().unwrap();
+    if let Some(current) = presentation.as_ref() {
+        if current.document != caller.document || current.id != id {
+            return Ok(false);
+        }
+        if !active {
+            presentation.take().unwrap().restore(&caller.window);
+        }
+        return Ok(true);
+    }
+    let window = &caller.window;
+    if !active || !window.is_focused().unwrap_or(false) {
+        return Ok(false);
+    }
+    let (Some(primary), Some(current)) = (
+        window
+            .primary_monitor()
+            .map_err(|error| error.to_string())?,
+        window
+            .current_monitor()
+            .map_err(|error| error.to_string())?,
+    ) else {
+        return Ok(false);
+    };
+    let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
+    // Simple fullscreen on macOS uses the window's current display. Preserve
+    // the user's Space and geometry if the app is on another display.
+    if primary.position() != current.position() && (cfg!(target_os = "macos") || fullscreen) {
+        return Ok(false);
+    }
+    let was_always_on_top = window
+        .is_always_on_top()
+        .map_err(|error| error.to_string())?;
+    window
+        .set_always_on_top(true)
+        .map_err(|error| error.to_string())?;
+    if !fullscreen {
+        #[cfg(windows)]
+        let result = window.set_fullscreen_on_monitor(primary.position().cast());
+        #[cfg(not(windows))]
+        let result = window.set_simple_fullscreen(true);
+        if let Err(error) = result {
+            let _ = window.set_always_on_top(was_always_on_top);
+            return Err(error.to_string());
+        }
+    }
+    *presentation = Some(Presentation {
+        document: caller.document.clone(),
+        id,
+        entered_fullscreen: !fullscreen,
+        was_always_on_top,
+    });
+    Ok(true)
 }
 
 #[tauri::command]

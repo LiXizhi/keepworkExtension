@@ -19,9 +19,12 @@
 //!   receive-only DingTalk inbox refresh is available separately. Unsupported surfaces
 //!   keep their `UNSUPPORTED_FEATURE` errors instead of degrading silently.
 
+mod avatar_cache;
+mod avatar_image;
 mod cli;
 mod dingtalk;
 mod dingtalk_avatar;
+mod dingtalk_group_avatar;
 mod dingtalk_quote;
 mod enterprise;
 mod feishu;

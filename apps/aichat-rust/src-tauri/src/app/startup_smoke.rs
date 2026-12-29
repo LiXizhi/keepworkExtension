@@ -1019,6 +1019,86 @@ async fn check_screenshot_bridge(
     Ok(())
 }
 
+async fn check_screenshot_editor(app: &AppHandle, fixture: &FixtureState) -> Result<(), String> {
+    type Geometry = (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>, bool);
+    fn geometry(window: &tauri::WebviewWindow) -> tauri::Result<Geometry> {
+        Ok((
+            window.outer_position()?,
+            window.outer_size()?,
+            window.is_always_on_top()?,
+        ))
+    }
+    let (original, fullscreen) = ui(app, |app, _| {
+        let window = app
+            .get_webview_window("main")
+            .ok_or("Missing main window")?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        let primary = window
+            .primary_monitor()
+            .map_err(|e| e.to_string())?
+            .ok_or("Missing primary screen")?;
+        Ok((
+            geometry(&window).map_err(|e| e.to_string())?,
+            (*primary.position(), *primary.size(), true),
+        ))
+    })
+    .await?;
+    for (active, expected) in [(true, fullscreen), (false, original)] {
+        let prior = fixture.screenshot_checks.load(Ordering::Relaxed);
+        remote_ui(app, move |app, core| {
+            let main = app.get_webview_window("main").ok_or("Missing main window")?;
+            let script = if active {
+                let token = core.launch_intents.lock().unwrap().capability().to_owned();
+                crate::bridge::build_main_window_init_script_with_launch_capability(
+                    "darwin", "", &main_window::current_entry_url(core), &token,
+                )
+            } else {
+                String::new()
+            };
+            main.eval(format!(r#"{script}
+                (async () => {{
+                    const bridge = window.aichatDesktop;
+                    if (bridge?.capabilities?.desktopScreenshotPresentationVersion !== 1) return;
+                    const id = '8e473dca-2ed8-47c3-9811-59550877d9ee';
+                    if (!await bridge.presentScreenshotEditor(id, {active})) return;
+                    if (await bridge.presentScreenshotEditor('5d4f6bda-fbb7-4e70-9ed4-92b84a2b713d', false)) return;
+                    await fetch('/screenshot-checked');
+                }})();"#)).map_err(|e| e.to_string())
+        }).await?;
+        wait_count(
+            &fixture.screenshot_checks,
+            prior + 1,
+            "screenshot presentation IPC",
+        )
+        .await?;
+        let mut matched = false;
+        for _ in 0..30 {
+            let actual = ui(app, |app, _| {
+                let main = app
+                    .get_webview_window("main")
+                    .ok_or("Missing main window")?;
+                geometry(&main).map_err(|e| e.to_string())
+            })
+            .await?;
+            if actual == expected {
+                matched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        if !matched {
+            return Err(format!(
+                "Screenshot editor did not apply window geometry (active={active})"
+            ));
+        }
+    }
+    println!(
+        "{}",
+        json!({"case":"native-screenshot-editor-fullscreen-and-restore"})
+    );
+    Ok(())
+}
+
 async fn check_direct_main_composer(app: &AppHandle) -> Result<(), String> {
     use crate::remote_voice::ComposerDelivery;
     let main = app
@@ -1467,6 +1547,7 @@ async fn exercise(
     fixture: Arc<FixtureState>,
     home_overlay: bool,
     pet_focus: bool,
+    screenshot_editor: bool,
 ) -> Result<(), String> {
     wait_count(&fixture.statuses, 1, "private status IPC").await?;
     wait_count(&fixture.retries, 1, "coalesced private retry IPC").await?;
@@ -1537,6 +1618,9 @@ async fn exercise(
     .await?;
     wait_view(&app, "foreground-ready", Phase::Ready, true, Some(false), 8).await?;
 
+    if screenshot_editor {
+        return check_screenshot_editor(&app, &fixture).await;
+    }
     if pet_focus {
         return exercise_pet_focus(&app).await;
     }
@@ -1775,7 +1859,8 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
         context.config_mut().build.dev_url = Some(fixture.origin.parse().unwrap());
         let home_overlay = std::env::args().any(|arg| arg == "--home-overlay");
         let pet_focus = std::env::args().any(|arg| arg == "--pet-focus");
-        let foreground = home_overlay || pet_focus;
+        let screenshot_editor = std::env::args().any(|arg| arg == "--screenshot-editor");
+        let foreground = home_overlay || pet_focus || screenshot_editor;
         let app = tauri::Builder::default()
             .activate_ignoring_other_apps(foreground)
             .enable_macos_default_menu(false)
@@ -1783,6 +1868,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
             .manage(super::screenshot::ScreenshotAccess::default())
             .invoke_handler(tauri::generate_handler![
                 super::screenshot::desktop_capture_screenshot,
+                super::screenshot::desktop_present_screenshot_editor,
                 super::screenshot::desktop_get_screenshot_permission,
                 super::screenshot::desktop_set_screenshot_permission,
                 pet_host::desktop_publish_pet_state,
@@ -1904,7 +1990,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 let test_app = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let code =
-                        match exercise(test_app.clone(), state, home_overlay, pet_focus).await {
+                        match exercise(test_app.clone(), state, home_overlay, pet_focus, screenshot_editor).await {
                             Ok(()) => 0,
                             Err(error) => {
                                 eprintln!("startup-smoke: FAILED: {error}");

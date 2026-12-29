@@ -399,12 +399,16 @@ impl MessagingService {
                     "unread": unread,
                     "paused": paused.contains(key),
                 });
-                if channel == "dingtalk" && last["kind"] == "direct" {
-                    if let Some(url) = peer
-                        .and_then(|row| row["sender"].as_str())
-                        .and_then(|peer| {
-                            inner.dingtalk_avatars.get(&avatar_key(id, &root, &profile, peer))
-                        })
+                if channel == "dingtalk" {
+                    let cache_key = if last["kind"] == "direct" {
+                        peer.and_then(|row| row["sender"].as_str())
+                            .map(|peer| avatar_key(id, &root, &profile, peer))
+                    } else {
+                        Some(group_avatar_key(id, &root, &profile, key))
+                    };
+                    if let Some(url) = cache_key
+                        .as_ref()
+                        .and_then(|key| inner.dingtalk_avatars.get(key))
                         .and_then(|(url, _)| url.as_ref())
                     {
                         summary["avatarUrl"] = json!(url);

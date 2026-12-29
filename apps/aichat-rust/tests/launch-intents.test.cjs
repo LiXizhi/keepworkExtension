@@ -271,6 +271,13 @@ for (const implementation of ['injected', 'typescript']) {
     assert.equal(bridge.capabilities.desktopScreenshotVersion, 1);
     assert.equal(bridge.capabilities.desktopScreenshotFullAccessVersion, 1);
     assert.equal(bridge.capabilities.desktopScreenshotToolPolicyVersion, 1);
+    assert.equal(bridge.capabilities.desktopScreenshotPresentationVersion, 1);
+    const id = '8e473dca-2ed8-47c3-9811-59550877d9ee';
+    await bridge.presentScreenshotEditor(id, true);
+    await bridge.presentScreenshotEditor(id, false);
+    assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.slice(-2))), [true, false].map(active => ({
+      command: 'desktop_present_screenshot_editor', args: { document: documentId, token: 'fixture-launch-token', id, active },
+    })));
     await bridge.captureScreenshot({ fullAccess: true, token: 'ignored', document: 'ignored' });
     assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.at(-1))), {
       command: 'desktop_capture_screenshot', args: { document: documentId, token: 'fixture-launch-token', fullAccess: true },
@@ -289,6 +296,7 @@ for (const implementation of ['injected', 'typescript']) {
     else fixture.pagehide();
     await assert.rejects(pending, /no longer active/);
     await assert.rejects(bridge.captureScreenshot(), /no longer active/);
+    await assert.rejects(bridge.presentScreenshotEditor(id, true), /no longer active/);
   });
 
   test(`${implementation} connection pages and subframes receive no launch-intent capability`, () => {
@@ -299,6 +307,7 @@ for (const implementation of ['injected', 'typescript']) {
     assert.equal(shell.window.aichatDesktop.getLaunchIntent, undefined);
     assert.equal(shell.window.aichatDesktop.capabilities.desktopScreenshotVersion, undefined);
     assert.equal(shell.window.aichatDesktop.capabilities.desktopScreenshotFullAccessVersion, undefined);
+    assert.equal(shell.window.aichatDesktop.capabilities.desktopScreenshotPresentationVersion, undefined);
     assert.equal(shell.window.aichatDesktop.capabilities.desktopScreenshotToolPolicyVersion, undefined);
     assert.equal(shell.window.aichatDesktop.captureScreenshot, undefined);
     assert.equal(shell.window.aichatDesktop.bumiClassroom, undefined);

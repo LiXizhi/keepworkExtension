@@ -1,10 +1,35 @@
 fn unclassified_denial(row: &Value) -> bool {
-    row["direction"] == "out" && row["kind"] != "direct" && row["state"] == "failed"
-        && row["error"] == FEISHU_DENIED && row["feishuExternalDenied"].is_null()
+    row["direction"] == "out"
+        && row["kind"] != "direct"
+        && row["state"] == "failed"
+        && row["error"] == FEISHU_DENIED
+        && row["feishuExternalDenied"].is_null()
 }
 
 fn avatar_key(id: &str, root: &str, profile: &str, peer: &str) -> String {
-    format!("{id}\0{root}\0{profile}\0{peer}")
+    sha256_hex(&[format!("{id}\0{root}\0{profile}\0{peer}").as_bytes()])
+}
+
+fn group_avatar_key(id: &str, root: &str, profile: &str, group: &str) -> String {
+    avatar_key(id, root, profile, &format!("group\0{group}"))
+}
+
+enum DingAvatar {
+    Direct(String, String),
+    Group(String),
+}
+
+fn avatar_fresh(entry: &(Option<String>, i64)) -> bool {
+    let ttl = if entry
+        .0
+        .as_deref()
+        .is_some_and(|image| image.starts_with("data:image/png;base64,"))
+    {
+        21_600_000
+    } else {
+        900_000
+    };
+    now_ms() - entry.1 < ttl
 }
 
 impl MessagingService {
@@ -16,9 +41,6 @@ impl MessagingService {
             .filter(|row| row["last"]["kind"] == "direct" && row["name"] != row["id"])
             .filter_map(|row| Some((row["id"].as_str()?, row["name"].as_str()?)))
             .collect();
-        if names.is_empty() {
-            return;
-        }
         let still_bound = |inner: &Inner, id: &str, root: &str, profile: &str| {
             !inner.closed
                 && inner.runs.get(id).is_some_and(|run| {
@@ -40,7 +62,7 @@ impl MessagingService {
                 return;
             };
             let mut seen = HashSet::new();
-            let targets: Vec<_> = inbox
+            let mut targets: Vec<_> = inbox
                 .messages
                 .iter()
                 .rev()
@@ -50,16 +72,37 @@ impl MessagingService {
                     let peer = row["sender"].as_str()?;
                     let name = ding_display_name(&json!(name), peer)?;
                     let key = avatar_key(id, root, profile, peer);
-                    seen
-                        .insert(key.clone())
-                        .then(|| (key, peer.to_owned(), name))
+                    seen.insert(key.clone())
+                        .then(|| (key, DingAvatar::Direct(peer.to_owned(), name)))
                 })
-                .filter(|(key, _, _)| {
-                    inner.dingtalk_avatars.get(key).is_none_or(|(url, time)| {
-                        now_ms() - *time >= if url.is_some() { 21_600_000 } else { 900_000 }
-                    })
+                .filter(|(key, _)| {
+                    inner
+                        .dingtalk_avatars
+                        .get(key)
+                        .is_none_or(|entry| !avatar_fresh(entry))
                 })
                 .collect();
+            targets.extend(
+                view["conversations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row["last"]["kind"] != "direct")
+                    .filter_map(|row| row["id"].as_str())
+                    .take(100)
+                    .map(|group| {
+                        (
+                            group_avatar_key(id, root, profile, group),
+                            DingAvatar::Group(group.to_owned()),
+                        )
+                    })
+                    .filter(|(key, _)| {
+                        inner
+                            .dingtalk_avatars
+                            .get(key)
+                            .is_none_or(|entry| !avatar_fresh(entry))
+                    }),
+            );
             if targets.is_empty() {
                 return;
             }
@@ -69,46 +112,103 @@ impl MessagingService {
         let service = Arc::clone(self);
         let (id, root, profile) = (id.to_owned(), root.to_owned(), profile.to_owned());
         tokio::spawn(async move {
-            for (key, peer, name) in targets {
+            for (key, target) in targets {
                 let Ok(_permit) = service.metadata_gate.acquire().await else {
                     break;
                 };
                 if !still_bound(&service.lock(), &id, &root, &profile) {
                     break;
                 }
-                let url = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    super::dingtalk_avatar::lookup(&root, &profile, &peer, &name),
-                )
+                let url = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    match target {
+                        DingAvatar::Direct(peer, name) => {
+                            let source = super::dingtalk_avatar::lookup(
+                                &root,
+                                &profile,
+                                &peer,
+                                &name,
+                                || still_bound(&service.lock(), &id, &root, &profile),
+                            )
+                            .await?;
+                            if !still_bound(&service.lock(), &id, &root, &profile) {
+                                return None;
+                            }
+                            super::avatar_image::from_cdn(source.clone())
+                                .await
+                                .or(Some(source))
+                        }
+                        DingAvatar::Group(group) => {
+                            super::dingtalk_group_avatar::lookup(&root, &profile, &group, || {
+                                still_bound(&service.lock(), &id, &root, &profile)
+                            })
+                            .await
+                        }
+                    }
+                })
                 .await
                 .ok()
                 .flatten();
-                let mut inner = service.lock();
-                if !still_bound(&inner, &id, &root, &profile) {
-                    break;
-                }
-                let cached = inner.dingtalk_avatars.get(&key);
-                let changed =
-                    url.is_some() && cached.and_then(|(url, _)| url.as_ref()) != url.as_ref();
-                let url = url.or_else(|| cached.and_then(|(url, _)| url.clone()));
-                if cached.is_none() && inner.dingtalk_avatars.len() >= 1000 {
-                    if let Some(oldest) = inner
-                        .dingtalk_avatars
-                        .iter()
-                        .min_by_key(|(_, (_, time))| *time)
-                        .map(|(key, _)| key.clone())
-                    {
-                        inner.dingtalk_avatars.remove(&oldest);
+                let (url, checked_at, evicted, owners) = {
+                    let mut inner = service.lock();
+                    if !still_bound(&inner, &id, &root, &profile) {
+                        break;
                     }
-                }
-                inner.dingtalk_avatars.insert(key, (url, now_ms()));
-                let owners = if changed {
-                    binding_owners(&inner, &id)
-                } else {
-                    Vec::new()
+                    let cached = inner.dingtalk_avatars.get(&key);
+                    // A transient download failure must not replace cached local bytes
+                    // with an online-only URL.
+                    let url = if cached
+                        .and_then(|(url, _)| url.as_deref())
+                        .is_some_and(|image| image.starts_with("data:image/png;base64,"))
+                        && url
+                            .as_deref()
+                            .is_none_or(|image| !image.starts_with("data:image/png;base64,"))
+                    {
+                        cached.and_then(|(url, _)| url.clone())
+                    } else {
+                        url.or_else(|| cached.and_then(|(url, _)| url.clone()))
+                    };
+                    let changed =
+                        url.is_some() && cached.and_then(|(url, _)| url.as_ref()) != url.as_ref();
+                    let evicted = if cached.is_none()
+                        && inner.dingtalk_avatars.len() >= super::avatar_cache::LIMIT
+                    {
+                        inner
+                            .dingtalk_avatars
+                            .iter()
+                            .min_by_key(|(_, (_, time))| *time)
+                            .map(|(key, _)| key.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(oldest) = &evicted {
+                        inner.dingtalk_avatars.remove(oldest);
+                    }
+                    let checked_at = now_ms();
+                    inner
+                        .dingtalk_avatars
+                        .insert(key.clone(), (url.clone(), checked_at));
+                    let owners = if changed {
+                        binding_owners(&inner, &id)
+                    } else {
+                        Vec::new()
+                    };
+                    (url, checked_at, evicted, owners)
                 };
-                drop(inner);
                 service.bump_owners(owners);
+                let home = service.home.clone();
+                // Only image bytes and negative entries persist. A legacy CDN
+                // fallback remains usable but is never mistaken for local bytes.
+                let image = url.filter(|image| image.starts_with("data:image/png;base64,"));
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::avatar_cache::save(
+                        &home,
+                        &key,
+                        image.as_deref(),
+                        checked_at,
+                        evicted.as_deref(),
+                    );
+                })
+                .await;
             }
             service.lock().metadata_reads.remove(&pending);
         });
@@ -167,9 +267,14 @@ pub(crate) async fn warm_group_names(
                     continue;
                 }
                 let (read, external) = if channel == "feishu" {
-                    feishu_group_metadata(&root, &profile, &group).await.unwrap_or_default()
+                    feishu_group_metadata(&root, &profile, &group)
+                        .await
+                        .unwrap_or_default()
                 } else {
-                    (dingtalk_group_name(&root, &profile, &group).await.ok(), false)
+                    (
+                        dingtalk_group_name(&root, &profile, &group).await.ok(),
+                        false,
+                    )
                 };
                 let mut inner = service.lock();
                 inner.metadata_reads.remove(&pending);
@@ -193,15 +298,13 @@ pub(crate) async fn warm_group_names(
                         }
                     }
                 }
-                let name = read
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| {
-                        inner
-                            .group_names
-                            .get(&key)
-                            .map(|(name, _)| name.clone())
-                            .unwrap_or_default()
-                    });
+                let name = read.filter(|name| !name.is_empty()).unwrap_or_else(|| {
+                    inner
+                        .group_names
+                        .get(&key)
+                        .map(|(name, _)| name.clone())
+                        .unwrap_or_default()
+                });
                 inner.group_names.insert(key, (name, now_ms()));
                 if inner.group_names.len() > 1000 {
                     if let Some(first) = inner.group_names.keys().next().cloned() {
@@ -311,4 +414,3 @@ pub(crate) async fn warm_sender_names(
         let _ = worker.await;
     }
 }
-

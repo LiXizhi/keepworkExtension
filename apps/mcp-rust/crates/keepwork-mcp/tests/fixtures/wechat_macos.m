@@ -1,5 +1,4 @@
-// Run the real sender against a synthetic AX tree. No WindowServer, keyboard,
-// clipboard, Accessibility permissions or signed-in WeChat account required.
+// Exercise the native sender with synthetic controls, clipboard and input.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <assert.h>
@@ -8,6 +7,28 @@ static NSString *draft, *buttonTitle;
 static int writes, presses, clicks;
 static BOOL opaque, wrongWindow, disabled, disabledEditor, editTimeout, changedChat, pressTimeout, keepDraft;
 static BOOL changedText, revoked, noHitTesting;
+static BOOL captureUnavailable, missingRow, changedChatAfterPress, visualClearBeforeAX;
+static int clearAfterCaptures, confirmationCaptures;
+static BOOL axOnly, staleCopy, attachment, clipboardChanged, userInput, editorMoved, sendObscured;
+static int pastes, copies, sent, selected, inputSerial;
+static NSString *clipboard;
+static NSInteger clipboardCount;
+
+@interface FixturePasteboard : NSObject
+@end
+@implementation FixturePasteboard
++ (instancetype)generalPasteboard { return [self new]; }
+- (NSInteger)changeCount { return clipboardCount; }
+- (NSInteger)clearContents { clipboard = nil; return ++clipboardCount; }
+- (BOOL)setString:(NSString *)text forType:(NSString *)type {
+    assert([type isEqual:NSPasteboardTypeString]);
+    clipboard = text;
+    clipboardCount++;
+    return YES;
+}
+- (NSString *)stringForType:(NSString *)type { return clipboard; }
+- (NSString *)availableTypeFromArray:(NSArray *)types { return attachment ? NSPasteboardTypePNG : nil; }
+@end
 
 static AXError fixtureAttribute(AXUIElementRef ref, CFStringRef name, CFTypeRef *out) {
     NSString *element = (__bridge NSString *)ref;
@@ -44,7 +65,7 @@ static AXError writeValue(AXUIElementRef ref, CFStringRef name, CFTypeRef value)
 static AXError press(AXUIElementRef ref, CFStringRef action) {
     assert(CFEqual(ref, CFSTR("send")) && CFEqual(action, kAXPressAction));
     presses++;
-    if (!keepDraft) draft = @"";
+    if (!keepDraft && !clearAfterCaptures) draft = @"";
     return pressTimeout ? kAXErrorCannotComplete : kAXErrorSuccess;
 }
 
@@ -65,7 +86,9 @@ static AXError hitTest(AXUIElementRef app, float x, float y, AXUIElementRef *hit
 #define AXUIElementCopyActionNames(button, names) (*(names) = (CFArrayRef)CFBridgingRetain(@[@"AXPress"]), kAXErrorSuccess)
 #define AXUIElementSetAttributeValue writeValue
 #define AXUIElementPerformAction press
+#define CGEventSourceCreate(state) ((CGEventSourceRef)CFBridgingRetain(@"private source"))
 #define CGEventPostToPid(pid, event) abort()
+#define NSPasteboard FixturePasteboard
 #define usleep(delay) ((void)0)
 #import "../../src/personas/wechat_macos.m"
 
@@ -123,30 +146,134 @@ static void checkList(void) API_AVAILABLE(macos(14.0)) {
 @interface FakeWindow : KWChatWindow
 @end
 @implementation FakeWindow
-- (BOOL)capture { return YES; }
+- (BOOL)capture {
+    if ((presses || sent) && ++confirmationCaptures == clearAfterCaptures) draft = @"";
+    if (copies && !sent && clipboardChanged) clipboardCount++;
+    if (copies && !sent && userInput) inputSerial++;
+    if (copies && !sent && editorMoved) self.editor = 410;
+    return !captureUnavailable;
+}
 - (BOOL)layout { return YES; }
-- (BOOL)front { return !revoked || !writes; }
+- (NSData *)inputState { return [NSData dataWithBytes:&inputSerial length:sizeof(inputSerial)]; }
+- (BOOL)front { return (!revoked || !writes) && [self unchangedInput]; }
 - (BOOL)ownsScreenPoint:(CGPoint)point { return CGRectContainsPoint(self.frame, point); }
 - (BOOL)quiet:(double)seconds { return YES; }
-- (NSDictionary *)unique:(NSDictionary *)packet { return packet; }
-- (NSString *)heading:(NSString *)target { return changedChat && writes ? @"another" : target; }
+- (NSDictionary *)unique:(NSDictionary *)packet { return missingRow ? nil : @{@"cy":@140}; }
+- (NSString *)heading:(NSString *)target {
+    return (changedChat && (writes || copies)) || (changedChatAfterPress && (presses || sent)) ? @"another" : target;
+}
 - (NSString *)stamp { return @"snapshot"; }
-- (BOOL)emptyEditor { return draft.length == 0; }
+- (BOOL)emptyEditor { return draft.length == 0 || (visualClearBeforeAX && presses); }
 - (CGPoint)sendPoint:(BOOL)active { return active == (draft.length > 0) ? CGPointMake(750,570) : CGPointZero; }
-// Stop the legacy path at its first click, before reaching the clipboard.
-- (BOOL)click:(CGPoint)point { clicks++; return NO; }
+- (BOOL)click:(CGPoint)point {
+    if (![self front]) return NO;
+    if (sendObscured && CGPointEqualToPoint(point, CGPointMake(750, 570))) return NO;
+    clicks++;
+    if (CGPointEqualToPoint(point, CGPointMake(255, 140))) {
+        selected++;
+    } else if (CGPointEqualToPoint(point, CGPointMake(750, 570))) {
+        sent++;
+        if (!keepDraft && !clearAfterCaptures) draft = @"";
+    } else {
+        assert(CGPointEqualToPoint(point, CGPointMake(550, 426)));
+    }
+    return YES;
+}
+- (BOOL)key:(CGKeyCode)key {
+    assert([self front]);
+    if (key == 9) {
+        assert(!draft.length);
+        pastes++;
+        draft = clipboard;
+    } else if (key == 8) {
+        copies++;
+        if (!staleCopy) {
+            clipboard = draft;
+            clipboardCount++;
+        }
+    } else {
+        assert(key == 0);
+    }
+    return YES;
+}
 @end
 
-static void check(NSString *action, NSString *expected, int edits, int sends, int fallback) API_AVAILABLE(macos(14.0)) {
+static NSDictionary *check(NSString *action, NSString *expected, int edits, int axPresses, int mouseClicks) API_AVAILABLE(macos(14.0)) {
     FakeWindow *window = [FakeWindow new];
     window.app = (NSRunningApplication *)[FakeApp new];
     window.frame = CGRectMake(100,100,800,600);
     window.w = 800; window.h = 600; window.editor = 400; window.edge = 300;
     NSDictionary *packet = @{@"action":action, @"recipient":@"fixture", @"draftAnchor":@"avatar", @"text":@"你好\n🌱"};
-    writes = presses = clicks = 0;
-    NSDictionary *reply = [window act:packet];
-    assert([reply[@"state"] isEqual:expected]);
-    assert(writes == edits && presses == sends && clicks == fallback);
+    writes = presses = clicks = confirmationCaptures = pastes = copies = sent = selected = inputSerial = 0;
+    clipboard = nil;
+    NSDictionary *reply = axOnly ? [window applyControls:packet title:@"fixture" stamp:@"snapshot" empty:[window emptyEditor]] : [window act:packet];
+    assert(expected ? [reply[@"state"] isEqual:expected] : !reply[@"state"]);
+    assert(writes == edits && presses == axPresses && clicks == mouseClicks);
+    return reply;
+}
+
+static void checkDirectSend(void) API_AVAILABLE(macos(14.0)) {
+    NSString *send = @"submit-target-text", *body = @"你好\n🌱";
+    // This control advertises AXPress, but a direct send must never call it.
+    draft = @"";
+    check(send, @"submitted", 0, 0, 4);
+    assert(selected == 1 && pastes == 1 && copies == 1 && sent == 1);
+    draft = body;
+    check(send, @"submitted", 0, 0, 3);
+    assert(selected == 1 && !pastes && copies == 1 && sent == 1);
+    draft = @"你好\r\n🌱";
+    check(send, @"submitted", 0, 0, 3);
+    assert(!pastes && sent == 1);
+    draft = @"my existing draft";
+    check(send, @"blocked", 0, 0, 3);
+    assert(!pastes && copies == 1 && !sent && [draft isEqual:@"my existing draft"]);
+    draft = @"";
+    staleCopy = YES;
+    check(send, @"blocked", 0, 0, 4);
+    assert(pastes == 1 && copies == 1 && !sent && [clipboard isEqual:body]);
+    staleCopy = NO;
+    attachment = YES;
+    check(send, @"blocked", 0, 0, 3);
+    assert(!pastes && copies == 1 && !sent);
+    attachment = NO;
+    clipboardChanged = YES;
+    check(send, @"blocked", 0, 0, 2);
+    assert(copies == 1 && !sent);
+    clipboardChanged = NO;
+    userInput = YES;
+    check(send, @"blocked", 0, 0, 2);
+    assert(copies == 1 && !sent);
+    userInput = NO;
+    editorMoved = YES;
+    check(send, @"blocked", 0, 0, 2);
+    assert(copies == 1 && !sent);
+    editorMoved = NO;
+    sendObscured = YES;
+    check(send, @"blocked", 0, 0, 2);
+    assert(copies == 1 && !sent);
+    sendObscured = NO;
+    changedChat = YES;
+    check(send, @"blocked", 0, 0, 2);
+    assert(copies == 1 && !sent);
+    changedChat = NO;
+    clearAfterCaptures = 3;
+    check(send, @"submitted", 0, 0, 3);
+    assert(copies == 1 && sent == 1 && confirmationCaptures == 3);
+    draft = body;
+    changedChatAfterPress = YES;
+    check(send, @"unknown", 0, 0, 3);
+    assert(copies == 1 && sent == 1 && confirmationCaptures == 1);
+    changedChatAfterPress = NO;
+    clearAfterCaptures = 0;
+    keepDraft = YES;
+    check(send, @"unknown", 0, 0, 3);
+    assert(copies == 1 && sent == 1 && confirmationCaptures == 4);
+    keepDraft = NO;
+    draft = @"";
+    opaque = YES;
+    check(@"fill-target-draft", @"paste-requested", 0, 0, 1);
+    assert(!selected && pastes == 1 && !copies && !sent);
+    opaque = NO;
 }
 
 int main(void) {
@@ -156,9 +283,34 @@ int main(void) {
             NSString *send = @"submit-target-text";
             buttonTitle = @"发送";
             draft = @"";
+            captureUnavailable = YES;
+            NSDictionary *failure = check(send, @"blocked", 0, 0, 0);
+            assert([failure[@"error"] containsString:@"无法截取微信窗口"]);
+            assert([check(@"read", nil, 0, 0, 0)[@"error"] isEqual:failure[@"error"]]);
+            captureUnavailable = NO;
+            missingRow = YES;
+            failure = check(send, @"blocked", 0, 0, 0);
+            assert([failure[@"error"] containsString:@"请刷新微信会话列表"]);
+            assert([check(@"fill-target-draft", nil, 0, 0, 0)[@"error"] isEqual:failure[@"error"]]);
+            missingRow = NO;
+            checkDirectSend();
+            draft = @"";
             check(@"fill-target-draft", @"filled", 1, 0, 0);
+            axOnly = YES;
             check(send, @"submitted", 0, 1, 0);
             check(send, @"submitted", 1, 1, 0);
+            clearAfterCaptures = 3;
+            check(send, @"submitted", 1, 1, 0);
+            assert(confirmationCaptures == 3);
+            visualClearBeforeAX = YES;
+            check(send, @"submitted", 1, 1, 0);
+            assert(confirmationCaptures == 3);
+            visualClearBeforeAX = NO;
+            changedChatAfterPress = YES;
+            check(send, @"unknown", 1, 1, 0);
+            assert(confirmationCaptures == 1);
+            changedChatAfterPress = NO;
+            clearAfterCaptures = 0;
             draft = @"existing";
             check(send, @"blocked", 0, 0, 0);
             assert([draft isEqual:@"existing"]);
@@ -173,10 +325,10 @@ int main(void) {
             check(send, @"blocked", 0, 0, 0);
             buttonTitle = @"Send";
             opaque = YES;
-            check(send, @"blocked", 0, 0, 1);
+            check(send, nil, 0, 0, 0);
             opaque = NO;
             noHitTesting = YES;
-            check(send, @"blocked", 0, 0, 1);
+            check(send, nil, 0, 0, 0);
             noHitTesting = NO;
             editTimeout = YES;
             check(send, @"blocked", 1, 0, 0);
@@ -201,6 +353,7 @@ int main(void) {
             pressTimeout = NO;
             keepDraft = YES;
             check(send, @"unknown", 1, 1, 0);
+            assert(confirmationCaptures == 4);
         }
     }
     return 0;

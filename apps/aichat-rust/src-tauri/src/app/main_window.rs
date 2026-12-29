@@ -122,6 +122,7 @@ pub(super) fn dismiss_main_window(app: &AppHandle, core: &Arc<AppCore>, action: 
     if core.quitting.load(Ordering::Relaxed) {
         return;
     }
+    super::screenshot::close_screenshot_presentation(app);
     let show_pet = core.settings().pet_visible;
     if !show_pet {
         sync_main_window_voice_state(app, core);

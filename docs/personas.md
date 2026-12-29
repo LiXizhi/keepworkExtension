@@ -16,7 +16,7 @@ For an open private chat, **开启自动回复 → 确认开启** grants the cur
 
 The Mac adapter requires macOS 14 or later, a signed WeChat application, Screen Recording permission and Accessibility permission. It uses ScreenCaptureKit for a single window and Vision for local recognition. Use the standard light chat layout with the session sidebar expanded. Unrecognized layouts stop the action. Check the connection and sending workflow with File Transfer Assistant on the target Mac before enabling replies.
 
-In the Mac desktop app, open **分身 → 微信**, select a visible conversation, then choose **填入微信** to leave a draft or **直接发送** to submit the reviewed text once. When WeChat exposes accessible controls, the helper writes and reads back the editor's AXValue and invokes AXPress on the verified Send button. If the controls are unavailable before editing, it can use the clipboard and a verified click. A different draft blocks submission. After a write or press attempt the helper never retries through the clipboard. A cleared editor confirms local submission only.
+In the Mac desktop app, open **分身 → 微信** and select a visible conversation. **填入微信** leaves a draft for manual sending. **直接发送** selects the verified conversation, pastes into an empty editor, and reads the text back through the clipboard before clicking Send once. An existing draft can be sent if its text matches exactly. Keep the keyboard and mouse idle while the helper verifies the conversation and text. This can replace the clipboard. A cleared editor confirms local submission only. Check WeChat if the result is uncertain.
 
 ### Clearing WeChat messages in Keepwork
 
