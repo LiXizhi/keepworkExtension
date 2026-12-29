@@ -253,6 +253,7 @@ impl Mock {
         match packet["action"].as_str().unwrap() {
             "discover" => json!({"windows":self.selection}),
             "select" => self.selection.clone(),
+            "confirm-local-unbind" => self.receipt.clone().unwrap_or_else(|| json!({"approved":false})),
             "read-visual-chat" => self.receipt.clone().unwrap_or_else(||json!({
                 "stamp":"s".repeat(44),"group":false,"atTail":true,"empty":true,
                 "messages":[{"id":"i".repeat(44),"text":"历史消息","direction":"in"}]
@@ -578,6 +579,8 @@ impl Fixture {
         let target = mock.clone();
         let service = Arc::new(PersonaWechat {
             mac:false,
+            #[cfg(windows)]
+            unbind_prompt: Default::default(),
             #[cfg(any(target_os="macos", all(windows, not(target_vendor = "win7"))))]
             click_key: None,
             #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -769,6 +772,54 @@ async fn negotiates_native_grants_without_offering_web_login_or_leaking_window_i
         .map(|p| p["window"]["sendMode"].as_str().unwrap())
         .collect();
     assert_eq!(modes, ["session", "confirm", "confirm"]);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_unbind_requires_native_approval_and_never_transfers_a_grant() {
+    let f = Fixture::new();
+    let wx = &f.service;
+    assert!(wx.view("owner", "persona")["localUnbindVersion"].is_null());
+    f.connect().await;
+    assert!(wx.request_local_unbind("owner", "persona", || true).await.is_err());
+    let other = wx.view("second", "persona");
+    assert_eq!(other["localUnbindVersion"], 1);
+    for field in ["rows", "autoReply", "directoryId", "windowsConnectVersion", "draftSession"] {
+        assert!(other[field].is_null());
+    }
+    assert!(wx.request_local_unbind("second", "persona", || true).await.is_err());
+    assert_eq!(wx.view("owner", "persona")["windowsSendMode"], "session");
+    {
+        let mut mock = f.mock.lock().unwrap();
+        assert_eq!(mock.calls.last().unwrap(), &json!({"action":"confirm-local-unbind"}));
+        mock.receipt = Some(json!({"approved":true}));
+    }
+    let (view, previous) = wx.request_local_unbind("second", "persona", || true).await.unwrap();
+    assert_eq!(previous, "owner");
+    assert_eq!(view["status"], "未绑定");
+    assert_eq!(view["windowsConnectVersion"], 1);
+    assert!(view["rows"].is_null() && view["windowsSendVersion"].is_null());
+    assert_eq!(wx.view("owner", "persona")["status"], "未绑定");
+    assert!(wx.request_local_unbind("second", "persona", || true).await.is_err());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_unbind_rejects_overlapping_prompts_and_stale_approval_after_reconnect() {
+    let f = Fixture::new();
+    f.connect().await;
+    f.mock.lock().unwrap().receipt = Some(json!({"approved":true}));
+    let (started, resume) = f.gate("confirm-local-unbind");
+    let wx = f.service.clone();
+    let pending = tokio::spawn(async move {
+        wx.request_local_unbind("owner", "other", || true).await
+    });
+    started.await.unwrap();
+    assert!(f.service.request_local_unbind("other", "persona", || true).await.is_err());
+    f.connect().await;
+    resume.send(()).unwrap();
+    assert_eq!(pending.await.unwrap().unwrap_err().message, CHANGED);
+    assert_eq!(f.service.view("owner", "persona")["status"], "已连接");
 }
 
 #[tokio::test]
@@ -1152,6 +1203,53 @@ async fn directory_image_previews_require_matching_offer_grant_and_read_request(
             read["includeImagePreviews"] == true,
             offer && grant && request
         );
+    }
+}
+
+#[tokio::test]
+async fn directory_history_requires_an_offer_grant_and_explicit_read_request() {
+    for (offer, grant, request) in [(1, true, 2), (2, false, 2), (2, true, 1), (2, true, 2)] {
+        let allowed = offer == 2 && grant && request == 2;
+        let f = Fixture::new();
+        {
+            let mut mock = f.mock.lock().unwrap();
+            mock.selection["chatReadVersion"] = json!(1);
+            mock.selection["history"] = json!(grant);
+            mock.snapshot["rows"][0]["key"] = json!("8.2");
+            let mut receipt = json!({"recipient":"合成会话","verified":true,"messages":[]});
+            if allowed {
+                receipt["history"] = json!({"version":2,"maxMessages":100,"screens":17,
+                    "reason":"limit","visibleCount":3,"restored":true});
+                receipt["messages"] = json!(vec![json!({"text":"重复"}); 100]);
+            }
+            mock.receipt = Some(receipt);
+        }
+        let view = f
+            .action(
+                json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1,
+                "historyVersion":offer}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(view["windowsHistoryVersion"], 2);
+        assert_eq!(view["windowsHistoryGranted"] == true, offer == 2 && grant);
+        let read = json!({"action":"directory-read","directoryId":view["directoryId"],
+            "recipient":"合成会话","rowKey":"8.2","historyVersion":request});
+        let result = f.action(read.clone()).await.unwrap();
+        assert_eq!(
+            f.mock.lock().unwrap().calls.last().unwrap()["includeHistory"] == true,
+            allowed
+        );
+        if allowed {
+            assert_eq!(result["messages"].as_array().unwrap().len(), 100);
+            let mut oversized = result;
+            oversized["messages"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"text":"多余"}));
+            f.mock.lock().unwrap().receipt = Some(oversized);
+            assert!(f.action(read).await.is_err());
+        }
     }
 }
 

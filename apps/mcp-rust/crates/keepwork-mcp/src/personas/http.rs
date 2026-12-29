@@ -362,6 +362,17 @@ async fn post_action_inner(
             Ok(json!({ "ok": true }))
         }
         "wechat" => {
+            #[cfg(windows)]
+            if input["action"] == "request-local-unbind" {
+                let (view, previous) = store.wechat.request_local_unbind(owner, id, || {
+                    store.contains_persona(owner, id)
+                }).await?;
+                store.notify(&previous);
+                if previous != owner {
+                    store.notify(owner);
+                }
+                return Ok(view);
+            }
             #[cfg(all(windows, not(target_vendor = "win7")))]
             if input["action"] == "preview-auto-reply" {
                 return auto_reply::preview(&state, owner, id, input, None).await;

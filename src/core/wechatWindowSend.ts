@@ -136,7 +136,7 @@ function Invoke-WindowChat($packet) {
     if (!$handle) { throw 'gone' }
     $foreground=[WxWindow]::GetForegroundWindow()
     try {
-        if ($packet.action -eq 'read-chat') { return Read-ChatWindow $packet }
+        if ($packet.action -eq 'read-chat') { return Read-ChatWindow $packet $foreground }
         if ($packet.action -eq 'directory') {
             Restore-WxReadWindow $grant $handle $true
             return Read-WxDirectory $grant $null
@@ -154,7 +154,9 @@ function Invoke-WindowChat($packet) {
     } finally {
         try {
             # A background reply must stay in the chat it just verified.
-            if ($packet.stayInChat -eq $true) { throw 'stay' }
+            # History hands focus back before scrolling. Never take it back
+            # from a user who chose to interact with WeChat during the read.
+            if ($packet.stayInChat -eq $true -or ($packet.action -eq 'read-chat' -and $packet.includeHistory -eq $true)) { throw 'stay' }
             if ((Resolve-Grant $grant) -eq $handle -and [WxWindow]::GetForegroundWindow() -eq $handle) {
                 if ($foreground -ne $handle -and $foreground -ne [IntPtr]::Zero) {
                     [WxWindow]::ActivateWindow($foreground,$handle)

@@ -11,6 +11,7 @@ class WxWindow {
     static [bool] IsIconic([IntPtr]$handle) { return [WxWindow]::iconic }
     static [bool] IsWindowVisible([IntPtr]$handle) { return ![WxWindow]::hidden }
     static [IntPtr] $foreground
+    static [uint32] InputTick() {return 1}
     static [int] $wakes
     static [IntPtr] GetForegroundWindow() {return [WxWindow]::foreground}
     static [void] ActivateWindow([IntPtr]$handle,[IntPtr]$prior) { [WxWindow]::foreground=$handle }
@@ -73,6 +74,7 @@ function Open-ClassicWechatTray($candidates) {
 function Get-TrayWechatIcon {}
 function Get-ShellTrayRoot {}
 function Get-WxPage($grant) {
+    if ($case -eq 'history-focus') { [WxWindow]::foreground=[IntPtr]3 }
     if ([WxWindow]::iconic -or [WxWindow]::hidden) { throw 'gone' }
     if ($case -eq 'tray' -and !$script:delayed) { $script:delayed=$true; throw 'chat-list' }
     $script:pages++
@@ -88,6 +90,14 @@ function Open-SendRecipient($grant,$name) {
     if ($case -ne 'stale-rows') { $script:rows=$targetRows }
 }
 function Start-Sleep($Milliseconds) { [FixtureUia]::now=[FixtureUia]::now.AddSeconds(1) }
+function Read-WxHistory($packet,$list,$result,$ids,$deadline) {
+    $result.history=@{front=[int][WxWindow]::foreground;covered=[WxWindow]::covered}
+    if ($case -eq 'history-takeover') {
+        [WxWindow]::foreground=[IntPtr]3
+        $result.history.reason='interrupted'
+    }
+    return $result
+}
 
 # NATIVE_TEST_FUNCTIONS
 
@@ -112,6 +122,7 @@ $targetRows+=@($hidden,$clipped,$stranger,$nonText)
 $out=foreach ($case in 'exact','suffix','ambiguous','duplicate-exact','exact-preferred','one-letter','stale-rows','changed-title',
         'no-list','empty','long','no-grant','string-grant','bool-grant','forged-grant','wrong-id','directions',
         'minimized','tray','blocked-tray','replaced','stale-key','hidden-no-grant','directory',
+        'history-focus','history-covered','history-takeover',
         'image-ok','image-denied','image-legacy','image-tool','image-unknown','image-moved','image-out','image-limit') {
     [WxWindow]::captures=0
     $script:reads=0; $script:lookups=0; $script:switches=0
@@ -131,6 +142,13 @@ $out=foreach ($case in 'exact','suffix','ambiguous','duplicate-exact','exact-pre
         if ($case -eq 'directory') { $packet=@{action='directory';window=@{pid=12}} }
     }
     switch ($case) {
+        { $_ -like 'history-*' } {
+            $packet.action='read-chat'
+            $packet.rowKey='sample'
+            $packet.window.history=$true
+            $packet.includeHistory=$true
+            [WxWindow]::covered=$case -eq 'history-covered'
+        }
         { $_ -like 'image-*' } {
             $packet.rowKey='sample'
             $packet.window.imagePreview=$true

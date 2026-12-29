@@ -190,6 +190,9 @@ impl PersonaWechat {
                         if binding.window.image_preview && input["imagePreviewVersion"] == 1 {
                             packet["includeImagePreviews"] = json!(true);
                         }
+                        if binding.window.history && input["historyVersion"] == 2 {
+                            packet["includeHistory"] = json!(true);
+                        }
                     }
                     "directory-send" => {
                         if uuid::Uuid::parse_str(request_id).is_err() {
@@ -256,6 +259,7 @@ impl PersonaWechat {
         } else {
             None
         };
+        let history = packet["includeHistory"] == true;
         let result = op
             .call(packet, if send { UNKNOWN_SEND } else { CHANGED })
             .await;
@@ -369,6 +373,11 @@ impl PersonaWechat {
         if value["verified"] != true
             || value["recipient"] != recipient
             || !value["messages"].is_array()
+            || history != value["history"].is_object()
+            || (history
+                && (value["history"]["version"] != 2
+                    || value["history"]["maxMessages"] != 100
+                    || value["messages"].as_array().is_some_and(|m| m.len() > 100)))
         {
             return Err(PersonaError::bad("无法确认微信会话，未显示正文"));
         }

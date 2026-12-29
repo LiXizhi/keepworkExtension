@@ -198,10 +198,12 @@ export class PersonaWechat {
         const windowsSendGrantVersion=windowsConnectVersion && this.windows?.send && this.windows.sendGrantVersion===1 ? 1 : undefined;
         const windowsChatReadVersion=windowsConnectVersion && this.windows?.readChat && this.windows.chatReadVersion===1 ? 1 : undefined;
         const windowsImagePreviewVersion=windowsDirectoryVersion && windowsChatReadVersion && this.windows?.imagePreviewVersion===1 ? 1 : undefined;
+        const windowsHistoryVersion=windowsDirectoryVersion && windowsChatReadVersion && this.windows?.historyVersion===2 ? 2 : undefined;
         if(this.desktop){
             const {state,checked,window}=this.desktop;
             return {machine:web.machine,enabled:false,connectionMode:'windows',windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,
-                windowsDirectoryVersion,windowsImagePreviewVersion,
+                windowsDirectoryVersion,windowsImagePreviewVersion,windowsHistoryVersion,
+                windowsHistoryGranted:windowsHistoryVersion && window.history===true && window.chatReadVersion===1 && !state.expired ? true : undefined,
                 windowsImagePreviewGranted:windowsImagePreviewVersion && window.imagePreview===true && window.chatReadVersion===1 && !state.expired ? true : undefined,
                 directoryId:!state.expired ? this.desktop.directoryId : undefined,
                 directoryRows:!state.expired ? this.desktop.directory?.rows??state.rows : undefined,
@@ -212,9 +214,9 @@ export class PersonaWechat {
                 windowsSendVersion:this.windows?.send && state.status==='已连接' && !state.expired ? 1 : undefined,
                 status:state.status,rows:!state.expired && (state.status==='已连接' || state.status==='仅可预览会话') ? state.rows : undefined,windowsNotice:state.notice,last:state.rows ? checked : undefined};
         }
-        if(!b)return {...web,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,windowsDirectoryVersion,windowsImagePreviewVersion,enabled:false,status:'未绑定'};
+        if(!b)return {...web,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,windowsDirectoryVersion,windowsImagePreviewVersion,windowsHistoryVersion,enabled:false,status:'未绑定'};
         const {owner:_,id:__,profileId:___,...state}=b;
-        return {...web,...state,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,windowsDirectoryVersion,windowsImagePreviewVersion};
+        return {...web,...state,windowsConnectVersion,windowsSendGrantVersion,windowsChatReadVersion,windowsDirectoryVersion,windowsImagePreviewVersion,windowsHistoryVersion};
     }
     private save() {
         if(!this.binding)return;
@@ -377,11 +379,14 @@ export class PersonaWechat {
             this.busy=true;this.readingChat=controller;
             try{
                 const images=adapter.imagePreviewVersion===1 && b.window.imagePreview===true && input.imagePreviewVersion===1;
+                const history=adapter.historyVersion===2 && b.window.history===true && input.historyVersion===2;
                 const index=rows.indexOf(target);
                 const context=b.directory?.complete && b.directory.restored
                     ? [-2,-1,0,1,2].map(delta=>rows[index+delta]?.key??'') : undefined;
-                const snap=await adapter.readChat(b.window,target.name,controller.signal,target.key,images,context);
+                const snap=await adapter.readChat(b.window,target.name,controller.signal,target.key,images,context,history);
                 if(this.desktop!==b||!snap.verified||snap.recipient!==target.name)throw Error('无法确认微信会话');
+                if(history!==!!snap.history || (history && (snap.history?.version!==2 || snap.history.maxMessages!==100 || snap.messages.length>100)))
+                    throw Error('无法确认微信历史消息范围，请重新连接');
                 return snap;
             } finally {this.busy=false;this.readingChat=undefined;}
         }
@@ -406,7 +411,7 @@ export class PersonaWechat {
         }finally{this.busy=false;this.readingChat=this.sessionSend=undefined;}
         return this.receipts.get(requestId);
     }
-    private async windowsRequest(owner:string,id:string,select:boolean,sendGrantVersion?:number,chatReadVersion?:number,directoryVersion?:number,imagePreviewVersion?:number) {
+    private async windowsRequest(owner:string,id:string,select:boolean,sendGrantVersion?:number,chatReadVersion?:number,directoryVersion?:number,imagePreviewVersion?:number,historyVersion?:number) {
         const adapter=this.windows;
         const current=this.desktop;
         if(!adapter || this.view(owner,id).windowsConnectVersion!==1 || (!select && !current))
@@ -421,7 +426,9 @@ export class PersonaWechat {
                 const offerSessionSend=sendGrantVersion===1 && adapter.sendGrantVersion===1 && !!adapter.send;
                 const offerChatRead=chatReadVersion===1 && adapter.chatReadVersion===1 && !!adapter.readChat;
                 const images=offerChatRead && imagePreviewVersion===1 && adapter.imagePreviewVersion===1;
-                window=await adapter.select(id,offerSessionSend,offerChatRead,images);
+                const history=offerChatRead && directoryVersion===1 && historyVersion===2 && adapter.historyVersion===2;
+                window=await adapter.select(id,offerSessionSend,offerChatRead,images,history);
+                if(!history && window.history) { window={...window}; delete window.history; }
                 if(!images && window.imagePreview) { window={...window}; delete window.imagePreview; }
                 if(!offerSessionSend && window.sendMode==='session')window={...window,sendMode:'confirm'};
                 if(!offerChatRead && window.chatReadVersion!==undefined){window={...window};delete window.chatReadVersion;}
@@ -446,7 +453,7 @@ export class PersonaWechat {
             return this.view(owner,id);
         }finally{this.busy=false;this.checkingWindow=undefined;}
     }
-    async request(owner:string,id:string,action:string,code?:string,conversation?:string,includeQr=false,sendGrantVersion?:number,chatReadVersion?:number,directoryVersion?:number,imagePreviewVersion?:number) {
+    async request(owner:string,id:string,action:string,code?:string,conversation?:string,includeQr=false,sendGrantVersion?:number,chatReadVersion?:number,directoryVersion?:number,imagePreviewVersion?:number,historyVersion?:number) {
         if(action==='unbind' && this.readingChat && this.desktop?.owner===owner && this.desktop.id===id){
             this.remove(owner,id);this.change(owner);return this.view(owner,id);
         }
@@ -476,7 +483,7 @@ export class PersonaWechat {
                 return this.view(owner,id);
             }finally{this.awaitingLocalApproval=false;}
         }
-        if(action==='connect-windows' || action==='check-windows')return this.windowsRequest(owner,id,action==='connect-windows',sendGrantVersion,chatReadVersion,directoryVersion,imagePreviewVersion);
+        if(action==='connect-windows' || action==='check-windows')return this.windowsRequest(owner,id,action==='connect-windows',sendGrantVersion,chatReadVersion,directoryVersion,imagePreviewVersion,historyVersion);
         if(this.desktop){
             if(this.desktop.owner!==owner || this.desktop.id!==id)throw Error('当前分身未绑定本机微信');
             if(action==='unbind'){

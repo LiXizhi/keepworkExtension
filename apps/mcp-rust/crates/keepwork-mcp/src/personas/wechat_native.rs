@@ -52,6 +52,13 @@ mod windows {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/wechat-window.ps1"));
+    // Local yes/no dialog, default No. Timeout and close are denials.
+    const CONFIRM_UNBIND: &str = r#"
+$ErrorActionPreference='Stop'
+$dialog=New-Object -ComObject WScript.Shell
+$answer=$dialog.Popup('是否解除此电脑上原分身的微信连接？原分身将停止读取微信和自动回复。新分身仍需重新连接。若非本人操作，请选“否”。',90,'Keepwork · 解除本机微信绑定',0x10124)
+@{ok=$true;value=@{approved=($answer -eq 6)}} | ConvertTo-Json -Compress
+"#;
     const BOOTSTRAP: &str = concat!(
         "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);",
         "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);",
@@ -290,6 +297,7 @@ try {
     async fn request_script(input: &Value) -> Result<Value, PersonaError> {
         let action = input["action"].as_str().unwrap_or("");
         let seconds = match action {
+            "confirm-local-unbind" => 100,
             "select" => 125,
             "discover" => 10,
             "fill-draft" => 75,
@@ -303,17 +311,22 @@ try {
             "send" => 150,
             _ => return Err(PersonaError::bad("未知的微信窗口操作")),
         };
-        let failure = if matches!(action, "send" | "submit-target-text") {
+        let failure = if action == "confirm-local-unbind" {
+            "未能完成本机解绑确认，请重新检查微信连接"
+        } else if matches!(action, "send" | "submit-target-text") {
             UNKNOWN_SEND
         } else if matches!(action, "fill-draft" | "fill-target-draft") {
             "请在微信中核对草稿，未执行发送"
         } else {
             WINDOW_FAILED
         };
-        let packet = serde_json::to_vec(&json!({"script":SCRIPT,"request":input}))
+        let script = if action == "confirm-local-unbind" { CONFIRM_UNBIND } else { SCRIPT };
+        let packet = serde_json::to_vec(&json!({"script":script,"request":input}))
             .map_err(|_| PersonaError::bad(failure))?;
         let limit = if action == "directory" {
             8 * 1024 * 1024
+        } else if action == "read-chat" && input["includeHistory"] == true {
+            2 * 1024 * 1024
         } else {
             MAX_OUTPUT
         };
@@ -352,6 +365,22 @@ try {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn local_unbind_dialog_only_accepts_the_native_yes_result() {
+            // Replace the interactive COM dialog, keeping the real PowerShell transport.
+            for answer in [6, 7, -1] {
+                let script = CONFIRM_UNBIND.lines().map(|line| {
+                    if line.starts_with("$answer=") { format!("$answer={answer}") }
+                    else { line.to_owned() }
+                }).collect::<Vec<_>>().join("\n");
+                assert!(!script.contains(".Popup("));
+                let packet = json!({"script":script,"request":{"approved":true}});
+                let output = exchange(serde_json::to_vec(&packet).unwrap(), MAX_OUTPUT).await.unwrap();
+                let response: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(response["value"]["approved"], answer == 6);
+            }
+        }
 
         // Requires a logged-in official WeChat with exactly one visible main window.
         // Exercise the shipped timer and selection controls; close before consent.

@@ -767,6 +767,8 @@ impl Drop for Operation<'_> {
 
 pub(crate) struct PersonaWechat {
     mac: bool,
+    #[cfg(windows)]
+    unbind_prompt: tokio::sync::Mutex<()>,
     #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
     click_key: Option<Vec<u8>>,
     #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -781,6 +783,8 @@ impl PersonaWechat {
     pub(crate) fn new(dir: &Path) -> Self {
         Self {
             legacy: dir.join("wechat-binding.json"),
+            #[cfg(windows)]
+            unbind_prompt: Default::default(),
             mac: cfg!(target_os="macos"),
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
             click_key: {
@@ -908,6 +912,10 @@ impl PersonaWechat {
             .is_some_and(|b| !b.belongs_to(owner, id))
         {
             view["status"] = json!(OTHER);
+            #[cfg(windows)]
+            if !self.mac {
+                view["localUnbindVersion"] = json!(1);
+            }
             return view;
         }
         if self.mac {
@@ -1007,6 +1015,47 @@ impl PersonaWechat {
             }
         }
         view
+    }
+
+    // The prompt revokes one specific local grant. Never transfer its data or
+    // permissions, and don't block the original owner's actions while waiting.
+    #[cfg(windows)]
+    pub(super) async fn request_local_unbind(
+        &self,
+        owner: &str,
+        id: &str,
+        still_exists: impl Fn() -> bool + Send,
+    ) -> Result<(Value, String), PersonaError> {
+        let _prompt = self.unbind_prompt.try_lock()
+            .map_err(|_| PersonaError::bad("本机已有解绑确认窗口，请先处理"))?;
+        if self.mac || !still_exists() {
+            return Err(PersonaError::bad(CHANGED));
+        }
+        let grant = {
+            let mut state = self.lock();
+            self.ensure_native(&mut state)?;
+            state.check_idle()?;
+            state.binding.as_ref().filter(|b| !b.belongs_to(owner, id))
+                .ok_or_else(|| PersonaError::bad(CHANGED))?.directory.id.clone()
+        };
+        // Only the native dialog can approve. Never forward browser input.
+        let result = (self.native)(json!({"action":"confirm-local-unbind"})).await?;
+        if result["approved"] != true {
+            return Err(PersonaError::bad("本机未确认解绑，原绑定已保留"));
+        }
+        if !still_exists() {
+            return Err(PersonaError::bad(CHANGED));
+        }
+        let mut state = self.lock();
+        self.ensure_native(&mut state)?;
+        state.check_idle()?;
+        let previous = state.binding.as_ref()
+            .filter(|b| b.directory.id == grant && !b.belongs_to(owner, id))
+            .ok_or_else(|| PersonaError::bad(CHANGED))?.owner.clone();
+        state.binding = None;
+        #[cfg(not(target_vendor = "win7"))]
+        { state.connect_challenge = None; }
+        Ok((self.view_locked(&mut state, owner, id), previous))
     }
 
     pub(crate) fn remove(&self, owner: &str, id: &str) {

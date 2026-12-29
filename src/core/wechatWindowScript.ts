@@ -57,6 +57,56 @@ public static class WxWindow {
     }
     return scanInterrupted=true;
   }
+  // Per-read state. No hooks or keyboard capture. GetLastInputInfo alone
+  // cannot tell typing in another app from scrolling an inactive window.
+  public sealed class TranscriptInput {
+    readonly IntPtr target;
+    Point cursor;
+    uint tick;
+    bool active, stopped;
+    public bool VerifyPosition;
+    public TranscriptInput(IntPtr hwnd) {
+      target=hwnd;
+      tick=InputTick();
+      active=GetForegroundWindow()==target;
+      stopped=target==IntPtr.Zero || !GetPhysicalCursorPos(out cursor);
+    }
+    public bool Changed() {
+      if (stopped || !IsWindowVisible(target) || IsIconic(target)) return stopped=true;
+      Point next;
+      uint now=InputTick();
+      IntPtr front=GetForegroundWindow();
+      if (!GetPhysicalCursorPos(out next)) return stopped=true;
+      bool moved=next.X!=cursor.X || next.Y!=cursor.Y;
+      bool input=now!=tick;
+      bool focused=front==target;
+      // Don't treat a keyboard focus transition (e.g. switching apps) as
+      // typing in the transcript. A new click/focus on WeChat takes over.
+      if (focused && !active) return stopped=true;
+      if (input || moved) {
+        IntPtr hit=WindowFromPhysicalPoint(next);
+        bool over=hit==target || (hit!=IntPtr.Zero && GetAncestor(hit,2)==target);
+        if (over && (GetAsyncKeyState(1)<0 || GetAsyncKeyState(2)<0 || GetAsyncKeyState(4)<0))
+          return stopped=true;
+        if (input && !moved && focused) {
+          Thread.Sleep(90);
+          Point after;
+          if (!GetPhysicalCursorPos(out after)) return stopped=true;
+          focused=GetForegroundWindow()==target;
+          if (focused && next.X==after.X && next.Y==after.Y) return stopped=true;
+        }
+        // If the cursor is parked above inactive WeChat, the user's input
+        // may be a wheel gesture or typing elsewhere. Recheck before moving.
+        if (input && over && !focused && !moved) VerifyPosition=true;
+      }
+      // Advance the baseline even for unrelated input. A later hover must
+      // never revive an old keystroke or a mouse move in another application.
+      tick=now;
+      cursor=next;
+      active=focused;
+      return false;
+    }
+  }
   public static bool WheelList(IntPtr hwnd,int x,int y,int units) {
     IntPtr result;
     return SendWheel(hwnd,0x020a,new IntPtr((-units)<<16),new IntPtr((y<<16)|(x&0xffff)),2,600,out result)!=IntPtr.Zero;
@@ -749,9 +799,90 @@ public static class WxWindow {
       if (!SlotVisible(main,x1,y,w,h) || !SlotVisible(main,x2,y,w,h)) return "covered";
       int a=SlotColors(x1,y,w,h), b=SlotColors(x2,y,w,h);
       if (!SlotVisible(main,x1,y,w,h) || !SlotVisible(main,x2,y,w,h)) return "covered";
-      if (a>=20 && b>=1 && b<=4) return "incoming";
-      if (b>=20 && a>=1 && a<=4) return "outgoing";
+      return AvatarSide(a,b);
     } catch (Exception) { /* Missing DPI support or an unavailable display. */ }
+    return null;
+  }
+  [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h,out uint affinity);
+  [DllImport("gdi32.dll")] static extern int SelectClipRgn(IntPtr dc,IntPtr region);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+
+  // The history reader can run behind another application. Ask the authorized
+  // client to paint the paired avatar slots together for a verified viewport.
+  // Never sample the desktop through an occluder or return pixel data.
+  public static string[] HistoryBubbleDirections(IntPtr main,int[] rows) {
+    if (rows==null || rows.Length==0 || rows.Length%4!=0 || rows.Length>512) return null;
+    try {
+      uint affinity;
+      Rect bounds;
+      Point origin=new Point();
+      int dpi=(int)GetDpiForWindow(main);
+      if (main==IntPtr.Zero || !IsWindowVisible(main) || IsIconic(main) || dpi<96 || dpi>240 ||
+          (GetWindowDisplayAffinity(main,out affinity) && affinity!=0) ||
+          !GetClientRect(main,out bounds) || !ScreenToClient(main,ref origin) ||
+          bounds.Right<=0 || bounds.Bottom<=0 || (long)bounds.Right*bounds.Bottom>24000000) return null;
+      Func<int,int> scale=n=>(n*dpi+48)/96;
+      int w=scale(52)-scale(20),h=scale(38)-scale(6);
+      var slots=new System.Drawing.Rectangle[rows.Length/2];
+      using (var mask=new System.Drawing.Region()) {
+        mask.MakeEmpty();
+        int width=0,height=0;
+        for (int i=0;i<rows.Length;i+=4) {
+          int left=rows[i]+origin.X,top=rows[i+1]+origin.Y,right=rows[i+2]+origin.X;
+          if (left<0 || top<0 || right>bounds.Right || rows[i+3]+origin.Y>bounds.Bottom ||
+              right-left<scale(180) || rows[i+3]-rows[i+1]<scale(38)) continue;
+          var a=new System.Drawing.Rectangle(left+scale(20),top+scale(6),w,h);
+          var b=new System.Drawing.Rectangle(right-scale(52),a.Y,w,h);
+          slots[i/2]=a; slots[i/2+1]=b;
+          mask.Union(a); mask.Union(b);
+          width=Math.Max(width,b.Right); height=Math.Max(height,b.Bottom);
+        }
+        if (width<=0 || height<=0) return null;
+        // Some renderers acknowledge PW_RENDERFULLCONTENT but paint a
+        // blank surface. Retry that viewport with plain PW_CLIENTONLY.
+        foreach (uint flags in new uint[]{3,1})
+        using (var bitmap=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format24bppRgb)) {
+          using (var graphics=System.Drawing.Graphics.FromImage(bitmap)) {
+            graphics.Clear(System.Drawing.Color.Magenta);
+            IntPtr region=mask.GetHrgn(graphics);
+            try {
+              IntPtr dc=graphics.GetHdc();
+              try {
+                if (SelectClipRgn(dc,region)<=1) return null;
+                if (!PrintWindow(main,dc,flags)) continue;
+              } finally { graphics.ReleaseHdc(dc); }
+            } finally { DeleteObject(region); }
+          }
+          Point check=new Point(); Rect size;
+          if (!ScreenToClient(main,ref check) || check.X!=origin.X || check.Y!=origin.Y ||
+              !GetClientRect(main,out size) || size.Right!=bounds.Right || size.Bottom!=bounds.Bottom ||
+              !IsWindowVisible(main) || IsIconic(main)) return null;
+          var sides=new string[rows.Length/4];
+          bool textured=false;
+          for (int i=0;i<sides.Length;i++) {
+            if (slots[i*2].IsEmpty) continue;
+            int a=RenderedSlotColors(bitmap,slots[i*2]), b=RenderedSlotColors(bitmap,slots[i*2+1]);
+            if (a>4 || b>4) textured=true;
+            sides[i]=AvatarSide(a,b);
+          }
+          if (textured) return sides;
+        }
+        return null;
+      }
+    } catch (Exception) { return null; }
+  }
+  static int RenderedSlotColors(System.Drawing.Bitmap bitmap,System.Drawing.Rectangle slot) {
+    var colors=new HashSet<int>();
+    for (int y=slot.Top;y<slot.Bottom;y+=2) for (int x=slot.Left;x<slot.Right;x+=2) {
+      int color=bitmap.GetPixel(x,y).ToArgb();
+      if (color==System.Drawing.Color.Magenta.ToArgb()) return 0;
+      if (colors.Count<20) colors.Add(color);
+    }
+    return colors.Count;
+  }
+  static string AvatarSide(int left,int right) {
+    if (left>=20 && right>=1 && right<=4) return "incoming";
+    if (right>=20 && left>=1 && left<=4) return "outgoing";
     return null;
   }
   [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
@@ -1123,6 +1254,15 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
             }
             $form.Height+=76; $allow.Top+=76; $cancel.Top+=76
             $form.Controls.AddRange(@($chatOption,$chatDetails))
+            if ([object]::Equals($request.offerHistory,$true)) {
+                $historyOption=New-Object Windows.Forms.CheckBox -Property @{
+                    Name='AllowHistory';Left=20;Top=$allow.Top;Width=457;Height=26
+                    Text='同步最近 100 条消息（打开指定会话时自动滚动，不限日期）';Checked=$true;UseMnemonic=$false
+                }
+                $chatOption.add_CheckedChanged({$historyOption.Enabled=$chatOption.Checked})
+                $form.Height+=34; $allow.Top+=34; $cancel.Top+=34
+                $form.Controls.Add($historyOption)
+            }
             if ([object]::Equals($request.offerImagePreview,$true)) {
                 $imageOption=New-Object Windows.Forms.CheckBox -Property @{
                     Name='AllowImagePreview';Left=20;Top=$allow.Top;Width=457;Height=26
@@ -1212,6 +1352,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
         }
         if ([object]::Equals($offerChatRead,$true) -and $chatOption.Checked) {
             $grant.chatReadVersion=1
+            if ($historyOption -and $historyOption.Checked) { $grant.history=$true }
             if ($imageOption -and $imageOption.Checked) { $grant.imagePreview=$true }
         }
         if ([object]::Equals($offerTargetDraft,$true) -and $targetOption.Checked) { $grant.targetDraftVersion=1 }
@@ -1908,7 +2049,559 @@ function Add-ChatImagePreviews($packet,$handle,$list,$images) {
     }
     Assert-WxSelected $packet
 }
-function Read-ChatWindow($packet) {
+function Test-WxHistoryStamp([string]$text) {
+    # Match only a whole label on a time separator, never a message body.
+    $day='(?:今天|昨天|前天|(?:星期|周)[日一二三四五六天]|(?:\d{4}[年./-])?\d{1,2}[月./-]\d{1,2}日?(?:\s*(?:星期|周)[日一二三四五六天])?)'
+    $clock='(?:凌晨|早上|上午|中午|下午|晚上)?\s*(?:[01]?\d|2[0-3])[:：][0-5]\d(?:[:：][0-5]\d)?'
+    return $text -match "^($day(\s*$clock)?|$clock)$"
+}
+function New-WxHistoryGuard($packet,$list) {
+    $handle=Resolve-Grant $packet.window
+    if (!$handle) { throw 'gone' }
+    return @{input=[WxWindow+TranscriptInput]::new($handle);until=[DateTime]::UtcNow.AddSeconds(90);repeat=1}
+}
+function Assert-WxHistoryList($packet,$list) {
+    Assert-WxSelected $packet
+    $root=Get-SendRoot $packet.window
+    $current=Find-ChatTranscript $root $packet.window.pid
+    if (!$current -or ![Windows.Automation.Automation]::Compare($list,$current)) { throw 'chat-changed' }
+}
+function Get-WxHistoryPage($packet,$list) {
+    Assert-WxHistoryList $packet $list
+    $handle=Resolve-Grant $packet.window
+    if (!$handle) { throw 'gone' }
+    $area=$list.Current.BoundingRectangle
+    if ($area.IsEmpty -or $area.Height -lt 36 -or $area.Width -lt 32) { throw 'chat-list' }
+    $rows=@(); $covered=@(); $slots=[Collections.Generic.List[int]]::new()
+    $items=$list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
+    foreach ($item in $items) {
+        $c=$item.Current
+        $rect=$c.BoundingRectangle
+        if ($c.ProcessId -ne $packet.window.pid -or $c.IsOffscreen -or $rect.IsEmpty -or
+            $rect.Bottom -le $area.Top -or $rect.Top -ge $area.Bottom -or $rect.Width -le 0 -or $rect.Height -le 0 -or
+            $rect.Left -lt $area.Left-1 -or $rect.Right -gt $area.Right+1) { continue }
+        $id=$item.GetRuntimeId() -join '.'
+        if (!$id) { throw 'chat-changed' }
+        $row=@{id=$id;top=[int]($rect.Top-$area.Top);bottom=[int]($rect.Bottom-$area.Top);kind=$c.ClassName}
+        if ($c.ClassName -ceq 'mmui::ChatItemView') {
+            # System notices also have this class. Only accept a whole time label.
+            $label=([string]$c.Name).Trim()
+            if ($label.Length -le 48 -and (Test-WxHistoryStamp $label)) { $row.stamp=$label }
+        } elseif ($c.ClassName -cin 'mmui::ChatTextItemView','mmui::ChatImageItemView' -and
+                  $c.AutomationId -cmatch '(?:^|\.)chat_bubble_item_view$') {
+            $row.sawTop=$rect.Top -ge $area.Top-1
+            $row.sawBottom=$rect.Bottom -le $area.Bottom+1
+            $body=if ($c.ClassName -ceq 'mmui::ChatImageItemView') { '[图片]' } else { $c.Name }
+            if ([string]::IsNullOrWhiteSpace($body)) {
+                # Keep the geometry when a clipped control has not exposed
+                # its value yet. Never synthesize a body for it.
+                if ($row.sawTop -and $row.sawBottom) { continue }
+            } elseif ($row.sawTop -and $row.sawBottom) {
+                $row.message=@{text=$body}
+            } else {
+                # An upper edge may show the avatar of an oversized bubble.
+                # A partial row never grants preview or reply access.
+                $row.partial=@{text=$body}
+            }
+            $end=[Math]::Min([double]$area.Bottom,[double]$rect.Bottom)
+            if ($row.sawTop -and $end-$rect.Top -ge 38 -and ($row.message -or $row.partial)) {
+                $value=if ($row.message) { $row.message } else { $row.partial }
+                $side=[WxWindow]::BubbleDirection($handle,$rect.Left,$rect.Top,$rect.Right,$end)
+                if ($side -cin 'incoming','outgoing') { $value.direction=$side }
+                elseif ($side -ceq 'covered') {
+                    $slots.AddRange([int[]]@($rect.Left,$rect.Top,$rect.Right,$end))
+                    $covered+=@{value=$value;item=$item;rect=$rect;id=$id;kind=$row.kind}
+                }
+            }
+        } elseif ($c.ClassName -cnotmatch '^mmui::Chat[A-Za-z]+ItemView$') { continue }
+        # Retain unsupported cells as geometry-only anchors. Their text never
+        # enters the result or the message count.
+        $rows+=$row
+    }
+    Assert-WxHistoryList $packet $list
+    if ($covered.Count -and (Resolve-Grant $packet.window) -eq $handle -and $list.Current.BoundingRectangle -eq $area) {
+        $sides=[WxWindow]::HistoryBubbleDirections($handle,$slots.ToArray())
+        if ($sides -and $sides.Length -eq $covered.Count) {
+            for ($i=0; $i -lt $covered.Count; $i++) {
+                if ($sides[$i] -cnotin 'incoming','outgoing') { continue }
+                $record=$covered[$i]
+                try {
+                    $current=$record.item.Current
+                    if ($current.ProcessId -ne $packet.window.pid -or $current.IsOffscreen -or
+                        $current.BoundingRectangle -ne $record.rect -or $current.ClassName -cne $record.kind -or
+                        ($record.item.GetRuntimeId() -join '.') -cne $record.id -or
+                        ($record.kind -ceq 'mmui::ChatTextItemView' -and $current.Name -cne $record.value.text)) { continue }
+                    $record.value.direction=$sides[$i]
+                } catch { continue } # Scrolled out during rendering. Leave the direction unset.
+            }
+        }
+        Assert-WxHistoryList $packet $list
+    }
+    $rows=@($rows | Sort-Object { $_.top })
+    # Qt recycles runtime ids. A position match after restoration must survive
+    # new ids, but changes to text, type or coordinates must invalidate it.
+    $mark=($rows | ForEach-Object { "$($_.top)/$($_.bottom)/$($_.kind)/$($_.stamp)/$($_.message.text.Length)/$($_.message.text)/$($_.partial.text)" }) -join '|'
+    $atTop=$rows.Count -gt 0 -and [Math]::Abs($rows[0].top) -le 1
+    $fits=$atTop -and $rows[-1].bottom -lt $area.Height-2
+    $cutBottom=$rows.Count -gt 0 -and $rows[-1].bottom -gt $area.Height+1
+    return @{rows=$rows;mark=$mark;area=$area;handle=$handle;atTop=$atTop;fits=$fits;seekLatest=$true;cutBottom=$cutBottom}
+}
+function Move-WxHistoryPage($packet,$list,$page,[int]$direction,$guard) {
+    if ([DateTime]::UtcNow -ge $guard.until) { throw 'scan-timeout' }
+    Assert-WxHistoryList $packet $list
+    $area=$list.Current.BoundingRectangle
+    if ($area -ne $page.area -or (Resolve-Grant $packet.window) -ne $page.handle) { throw 'chat-changed' }
+    if ($guard.input.Changed()) { throw 'scan-user' }
+    if ($guard.input.VerifyPosition) {
+        $guard.input.VerifyPosition=$false
+        $check=Get-WxHistoryPage $packet $list
+        if ($check.mark -cne $page.mark -or $check.area -ne $area -or $check.handle -ne $page.handle) { throw 'scan-user' }
+    }
+    # Qt can treat a large wheel delta as a single 50px step. Use short
+    # guarded batches and check the resulting overlap every time.
+    for ($i=0; $i -lt $guard.repeat; $i++) {
+        if ($i) {
+            Start-Sleep -Milliseconds 10
+            if ($area -ne $list.Current.BoundingRectangle -or (Resolve-Grant $packet.window) -ne $page.handle) { throw 'chat-changed' }
+            if ($i%4 -eq 0) { Assert-WxHistoryList $packet $list }
+        }
+        if ($guard.input.Changed()) { throw 'scan-user' }
+        if (![WxWindow]::WheelList($page.handle,[int]($area.Left+$area.Width*0.5),[int]($area.Top+$area.Height*0.5),($direction*120))) { throw 'scan-scroll' }
+    }
+    Start-Sleep -Milliseconds 210
+    $next=Get-WxHistoryPage $packet $list
+    if ($next.mark -ceq $page.mark) {
+        Start-Sleep -Milliseconds 210
+        $next=Get-WxHistoryPage $packet $list
+    }
+    if ($guard.input.Changed()) { throw 'scan-user' }
+    return $next
+}
+function Read-WxHistoryAgain($packet,$list,$page,$guard) {
+    # The first UIA snapshot can fall between two Qt layouts while WeChat
+    # loads an older block. Wait in place before trying any reverse motion.
+    if ([DateTime]::UtcNow -ge $guard.until) { throw 'scan-timeout' }
+    if ($guard.input.Changed()) { throw 'scan-user' }
+    Start-Sleep -Milliseconds 320
+    $next=Get-WxHistoryPage $packet $list
+    if ($page.area -ne $next.area -or $page.handle -ne $next.handle) { throw 'chat-changed' }
+    if ($guard.input.Changed()) { throw 'scan-user' }
+    return $next
+}
+function Get-WxHistoryOverlap($older,$newer,[bool]$samePosition=$false) {
+    # Match an ordered suffix/prefix, never globally deduplicate bodies or Qt ids.
+    $rebuilt=0
+    for ($n=[Math]::Min($older.Count,$newer.Count); $n -gt 0; $n--) {
+        if ($samePosition -and $n -ne $newer.Count) { break }
+        $valid=$true; $same=0
+        for ($i=0; $i -lt $n; $i++) {
+            $a=$older[$older.Count-$n+$i]; $b=$newer[$i]
+            if ($a.id -ceq $b.id) { $same++ }
+            $sideA=if ($a.message) { $a.message.direction } else { $a.partial.direction }
+            $sideB=if ($b.message) { $b.message.direction } else { $b.partial.direction }
+            if ($a.kind -cne $b.kind -or $a.stamp -cne $b.stamp -or
+                ($sideA -and $sideB -and $sideA -cne 'unknown' -and $sideB -cne 'unknown' -and $sideA -cne $sideB) -or
+                ($a.partial -and $b.partial -and $a.partial.text -cne $b.partial.text) -or
+                ($a.partial -and $b.message -and $a.partial.text -cne $b.message.text) -or
+                ($b.partial -and $a.message -and $b.partial.text -cne $a.message.text) -or
+                ($a.message -and $b.message -and $a.message.text -cne $b.message.text)) {
+                $valid=$false; break
+            }
+        }
+        if (!$valid) { continue }
+        if ($same -eq $n) { return $n }
+        # Qt can rebuild some or all cells when it loads an older block.
+        # Accept a unique alignment only with two distinct complete texts
+        # and the same positive displacement of every edge, including clips.
+        if ($n -lt 2) { continue }
+        $dy=$older[$older.Count-$n].top-$newer[0].top
+        if ($dy -lt 0 -or (!$samePosition -and !$dy) -or ($samePosition -and $dy)) { continue }
+        $texts=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        for ($i=0; $i -lt $n; $i++) {
+            $a=$older[$older.Count-$n+$i]; $b=$newer[$i]
+            if ([Math]::Abs($a.top-$b.top-$dy) -gt 1 -or [Math]::Abs($a.bottom-$b.bottom-$dy) -gt 1) {
+                $valid=$false; break
+            }
+            if ($a.kind -ceq 'mmui::ChatTextItemView' -and $a.message -and $b.message) {
+                [void]$texts.Add($a.message.text)
+            }
+        }
+        if ($valid -and $texts.Count -ge 2) {
+            if ($rebuilt) { return 0 }
+            $rebuilt=$n
+        }
+    }
+    return $rebuilt
+}
+function Find-WxHistoryAnchor($rows,$known) {
+    # Loading another block can rebuild every Qt id. A reverse wheel step
+    # need not land on the old pixel offset. Look for a unique, complete
+    # viewport inside the verified run, never just a matching row or id.
+    $texts=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($row in $rows) {
+        if ($row.kind -ceq 'mmui::ChatTextItemView' -and $row.message) { [void]$texts.Add($row.message.text) }
+    }
+    if ($texts.Count -lt 2) { return }
+    $match=$null
+    for ($start=0; $start -le $known.Count-$rows.Count; $start++) {
+        $valid=$true
+        for ($i=0; $i -lt $rows.Count; $i++) {
+            $a=$rows[$i]; $b=$known[$start+$i]
+            # Verified rows came from different screens. Compare heights,
+            # not their absolute positions or the recycled control ids.
+            if ($a.kind -cne $b.kind -or $a.stamp -cne $b.stamp -or
+                [Math]::Abs(($a.bottom-$a.top)-($b.bottom-$b.top)) -gt 1 -or
+                ($i -and [Math]::Abs($a.top-$rows[$i-1].bottom) -gt 1)) { $valid=$false; break }
+            $value=if ($a.message) { $a.message } else { $a.partial }
+            if ($value) {
+                if (!$b.message -or $value.text -cne $b.message.text -or
+                    ($value.direction -cin 'incoming','outgoing' -and $b.message.direction -cin 'incoming','outgoing' -and
+                     $value.direction -cne $b.message.direction)) { $valid=$false; break }
+            } elseif ($b.message -or $b.partial) { $valid=$false; break }
+        }
+        if ($valid) {
+            if ($null -ne $match) { return }
+            $match=$start
+        }
+    }
+    return $match
+}
+function Repair-WxHistoryGap($packet,$list,$page,$previous,$guard,$probe,$known) {
+    # A large batch may cross a whole page while older rows are loading.
+    # Recheck the same window first, then walk toward the last verified page.
+    # The page count, retry count and overall request deadline are all bounded.
+    $guard.repeat=1
+    $height=$previous.area.Height
+    $stride=if ($probe -gt 0) { $probe } else { $height/10 }
+    $budget=[Math]::Min(32,[Math]::Max(12,[int][Math]::Ceiling(2.5*$height/$stride)))
+    $until=[DateTime]::UtcNow.AddSeconds(16)
+    $retries=0
+    $page=Read-WxHistoryAgain $packet $list $page $guard
+    for ($i=0; $i -le $budget -and [DateTime]::UtcNow -lt $until; $i++) {
+        if ($page.mark -ceq $previous.mark) {
+            # A reload can replace even the controls of the old viewport.
+            # Require an exact, stable match before using the new IDs. Never
+            # append these rows twice or trust an all-image rebuild.
+            if ($retries -ge 2 -or $i -eq $budget) { break }
+            $page=Read-WxHistoryAgain $packet $list $page $guard
+            if ($page.mark -ceq $previous.mark) {
+                if (!$page.rows.Count -or $page.rows.Count -ne $previous.rows.Count -or
+                    (Get-WxHistoryOverlap $page.rows $previous.rows $true) -ne $previous.rows.Count) { break }
+                $previous=$page
+                $retries++
+                $page=Move-WxHistoryPage $packet $list $previous -1 $guard
+                continue
+            }
+        }
+        $join=Get-WxHistoryOverlap $page.rows $previous.rows
+        if ($join) {
+            $dy=$page.rows[$page.rows.Count-$join].top-$previous.rows[0].top
+            if ($dy -le 0) { break }
+            if ($dy -le $height*0.65) {
+                return @{page=$page;overlap=$join}
+            }
+        }
+        if ($i -and !$join -and $known) {
+            $anchor=Find-WxHistoryAnchor $page.rows $known
+            if ($null -ne $anchor) {
+                $check=Read-WxHistoryAgain $packet $list $page $guard
+                if ($check.mark -ceq $page.mark -and (Find-WxHistoryAnchor $check.rows $known) -eq $anchor) {
+                    return @{page=$check;anchor=$anchor}
+                }
+                $page=$check
+                continue
+            }
+        }
+        if ($i -eq $budget -or (!$join -and !$known -and (Get-WxHistoryOverlap $previous.rows $page.rows))) { break }
+        $next=Move-WxHistoryPage $packet $list $page 1 $guard
+        if ($next.mark -ceq $page.mark) { break }
+        $page=$next
+    }
+    return @{page=$page;overlap=0}
+}
+function Get-WxHistoryOffset($page,$target) {
+    # The starting position may be on either side of the current view.
+    # A shared row gives the signed distance even when a wheel batch was
+    # clipped at the newest edge. Never use this estimate to merge messages.
+    $n=Get-WxHistoryOverlap $page.rows $target.rows
+    if ($n) { return $page.rows[$page.rows.Count-$n].top-$target.rows[0].top }
+    $n=Get-WxHistoryOverlap $target.rows $page.rows
+    if ($n) { return $page.rows[0].top-$target.rows[$target.rows.Count-$n].top }
+}
+function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow.AddSeconds(110)) {
+    $guard=New-WxHistoryGuard $packet $list
+    if ($guard.until -gt $deadline.AddSeconds(-15)) { $guard.until=$deadline.AddSeconds(-15) }
+    $first=Get-WxHistoryPage $packet $list
+    $h=@{version=2;maxMessages=100;screens=1;visibleCount=0;restored=$true;reason='unverified'}
+    $unverifiedReason='empty'
+    # Bind previews and delegated reply context to the original stable viewport
+    # by id. The Qt provider can enumerate its children out of visual order.
+    $byId=@{}
+    foreach ($row in $first.rows) {
+        if (!$row.message) { continue }
+        if ($byId.ContainsKey($row.id)) { throw 'chat-changed' }
+        $byId[$row.id]=$row
+    }
+    if ($byId.Count -ne $initial.messages.Count -and !$initial.truncated) { throw 'chat-changed' }
+    for ($i=0; $i -lt $initial.messages.Count; $i++) {
+        $row=$byId[$ids[$i]]; $m=$initial.messages[$i]
+        if (!$row -or $row.visible) { throw 'chat-changed' }
+        if ($row.message.text -cne $m.text) {
+            if (!$initial.truncated -or !$row.message.text.StartsWith($m.text,[StringComparison]::Ordinal)) { throw 'chat-changed' }
+            continue
+        }
+        if ($row.message.direction -cin 'incoming','outgoing') {
+            if ($m.direction -cin 'incoming','outgoing' -and $m.direction -cne $row.message.direction) { throw 'chat-changed' }
+            $m.direction=$row.message.direction
+        }
+        $row.message=$m; $row.visible=$true
+    }
+
+    $page=$first; $seek=0; $steps=@(); $all=@(); $unit=0; $probe=0; $slow=0
+    $fallback=@(); $lastAnchorCount=-1
+    $guard.repeat=1
+    try {
+        # A newly opened Qt list may still be empty. Give it time to bind,
+        # then request older rows once before seeking the newest edge. Rows
+        # loaded this way were not in the original visible/reply context.
+        if ($first.seekLatest -and !$first.rows.Count) {
+            $page=Read-WxHistoryAgain $packet $list $page $guard
+            if (!$page.rows.Count) {
+                $page=Move-WxHistoryPage $packet $list $page -1 $guard
+                $page=Read-WxHistoryAgain $packet $list $page $guard
+            }
+            if ($page.rows.Count) { $first=$page }
+        }
+        # The user may have left this conversation scrolled up. Seek the
+        # newest edge before counting. Never append the intervening pages.
+        if ($first.seekLatest) {
+            while ($true) {
+                $next=Move-WxHistoryPage $packet $list $page 1 $guard
+                if ($next.mark -ceq $page.mark) {
+                    if ($next.cutBottom) { throw 'scan-bottom' }
+                    break
+                }
+                $taken=$guard.repeat
+                $overlap=Get-WxHistoryOverlap $page.rows $next.rows
+                if ($overlap) {
+                    $shift=$page.rows[$page.rows.Count-$overlap].top-$next.rows[0].top
+                    if (!$seek) { $unit=$shift }
+                    elseif ($unit -gt 0 -and $shift -gt 0 -and $shift%$unit -eq 0) {
+                        $taken=[Math]::Min($taken,[int]($shift/$unit))
+                    }
+                }
+                $page=$next; $seek+=$taken; $h.restored=$false
+                # Skip in larger batches only while seeking the newest edge.
+                if ($page.area) { $guard.repeat=12 }
+            }
+        }
+        $guard.repeat=1
+        $latest=$page.mark
+        $all=@($page.rows)
+        while ($all.Count) {
+            # Count verified bubbles after merging, never per page.
+            $count=0; $total=0
+            foreach ($row in $all) {
+                if ($row.message) { $count++; $total+=$row.message.text.Length }
+            }
+            if ($count -ge $h.maxMessages) { $h.reason='limit'; break }
+            if ($total -gt 120000) { $h.reason='size'; break }
+            $next=Move-WxHistoryPage $packet $list $page -1 $guard
+            if ($next.mark -ceq $page.mark -and $page.area -and !$page.fits) {
+                $next=Read-WxHistoryAgain $packet $list $page $guard
+                if ($next.mark -ceq $page.mark) {
+                    # Probe a stalled page once. Do not leave a long read in
+                    # single-tick mode after the client resumes loading.
+                    if ($guard.repeat -gt 1) { $slow=3 }
+                    $guard.repeat=1
+                    $next=Move-WxHistoryPage $packet $list $page -1 $guard
+                }
+            }
+            if ($next.mark -ceq $page.mark) {
+                if ($page.fits -or ($h.screens -gt 1 -and $page.atTop)) { $h.reason='start' }
+                else { $unverifiedReason='stationary' }
+                break
+            }
+            $steps+=$guard.repeat
+            $previous=$page; $page=$next
+            $h.restored=$page.mark -ceq $first.mark
+            # Use actual adjacent viewports. Merged rows may carry positions
+            # from earlier pages, especially for bubbles clipped at the edges.
+            $n=Get-WxHistoryOverlap $next.rows $previous.rows
+            if ($n -and $previous.area) {
+                # A single oversized row can share a runtime ID even when
+                # the two windows have no pixels in common.
+                $dy=$next.rows[$next.rows.Count-$n].top-$previous.rows[0].top
+                if ($dy -le 0 -or $dy -ge $previous.area.Height) { $n=0 }
+            }
+            if (!$n -and $previous.area) {
+                $known=if ($all.Count -gt $lastAnchorCount) { ,$all }
+                $repair=Repair-WxHistoryGap $packet $list $page $previous $guard $probe $known
+                $page=$repair.page
+                $n=$repair.overlap
+                $slow=3
+                $h.restored=$page.mark -ceq $first.mark
+                $next=$page
+                if ($null -ne $repair.anchor) {
+                    # Replay the discarded prefix with fresh ids. Keep the
+                    # previous verified result if the replay is interrupted.
+                    $lastAnchorCount=$all.Count
+                    $fallback=$all
+                    $all=@($all[$repair.anchor..($all.Count-1)])
+                    $guard.repeat=1
+                    continue
+                }
+            }
+            if (!$n) { $unverifiedReason='gap'; break }
+            $prefix=$next.rows.Count-$n
+            # A row may appear on three or more pages. A missing observation
+            # in the middle cannot erase an earlier verified direction.
+            for ($i=0; $i -lt $n; $i++) {
+                $known=$all[$i]; $fresh=$next.rows[$prefix+$i]
+                $a=if ($known.message) { $known.message.direction } else { $known.partial.direction }
+                $b=if ($fresh.message) { $fresh.message.direction } else { $fresh.partial.direction }
+                if ($a -cin 'incoming','outgoing' -and $b -cin 'incoming','outgoing' -and $a -cne $b) {
+                    $unverifiedReason='gap'; $n=0; break
+                }
+            }
+            if (!$n) { break }
+            $pixels=$page.rows[$prefix].top-$previous.rows[0].top
+            if ($slow) {
+                $slow--
+                $guard.repeat=if ($slow) { 1 } else { 2 }
+            } elseif ($page.area -and $pixels -gt 0) {
+                # Start with a conservative allowance for acceleration.
+                # A 37px probe can become 205px for three ticks. Then use
+                # observed displacement to adjust to the actual wheel speed.
+                if ($guard.repeat -eq 1) {
+                    $probe=$pixels
+                    $stride=[Math]::Max(84,2*$probe)
+                    $extra=[int][Math]::Floor(($page.area.Height*0.55-$probe)/$stride)
+                    $guard.repeat=[Math]::Max(1,[Math]::Min(6,1+$extra))
+                } elseif ($pixels -gt $page.area.Height*0.65) {
+                    $guard.repeat--
+                } elseif ($guard.repeat -lt 8 -and $probe -gt 0) {
+                    $stride=[Math]::Max([double]$probe,($pixels-$probe)/($guard.repeat-1))
+                    if ($pixels+$stride -le $page.area.Height*0.63) { $guard.repeat++ }
+                }
+            }
+            for ($i=0; $i -lt $n; $i++) {
+                $known=$all[$i]; $fresh=$next.rows[$prefix+$i]
+                if ($known.message) {
+                    $side=if ($fresh.message) { $fresh.message.direction } else { $fresh.partial.direction }
+                    if ($known.message.direction -cnotin 'incoming','outgoing' -and $side -cin 'incoming','outgoing') {
+                        $known.message.direction=$side
+                    }
+                    continue
+                }
+                if ($fresh.message) {
+                    if ($fresh.message.direction -cnotin 'incoming','outgoing' -and $known.partial.direction -cin 'incoming','outgoing') {
+                        $fresh.message.direction=$known.partial.direction
+                    }
+                    $all[$i]=$fresh
+                } elseif ($known.partial -and $fresh.partial) {
+                    # A tall bubble may never fit on one screen. Count it
+                    # once after both edges were seen in a continuous run.
+                    $prior=$previous.rows[$i]
+                    if ($known.id -cne $fresh.id -or $known.partial.text -cne $fresh.partial.text -or
+                        [Math]::Abs(($known.bottom-$known.top)-($fresh.bottom-$fresh.top)) -gt 1 -or
+                        $fresh.top-$prior.top -ge $page.area.Height) {
+                        $all[$i]=$fresh
+                    } elseif ($known.sawBottom -and $fresh.sawTop) {
+                        $all[$i]=$fresh.Clone()
+                        $all[$i].message=$fresh.partial
+                    }
+                }
+            }
+            if ($prefix) { $all=@($next.rows[0..($prefix-1)])+$all }
+            $h.screens++
+        }
+    } catch {
+        switch ($_.Exception.Message) {
+            'scan-user' { $h.reason='interrupted'; $h.restored=$false }
+            'scan-timeout' { $h.reason='timeout' }
+            'scan-bottom' { $unverifiedReason='bottom' }
+            'scan-scroll' { $unverifiedReason='scroll' }
+            default { throw }
+        }
+    }
+    if ($fallback.Count -gt $all.Count) { $all=$fallback }
+    if (!$h.restored -and $h.reason -ne 'interrupted') {
+        $guard.until=[DateTime]::UtcNow.AddSeconds(36)
+        if ($guard.until -gt $deadline) { $guard.until=$deadline }
+        try {
+            # Qt clips the last step at the top. If reversing it overshoots
+            # the original position, the verified newest edge is our anchor.
+            for ($i=$steps.Count-1; $i -ge 0; $i--) {
+                # Long scans must leave time for the return trip too.
+                $guard.repeat=if ($page.area -and $steps.Count -gt 4) { 12 } else { $steps[$i] }
+                $next=Move-WxHistoryPage $packet $list $page 1 $guard
+                if ($next.mark -ceq $first.mark) { $h.restored=$true; break }
+                if ($next.mark -ceq $page.mark) { break }
+                $page=$next
+                if ($page.mark -ceq $latest) { break }
+            }
+            if (!$h.restored -and $seek -and (!$steps.Count -or $page.mark -ceq $latest)) {
+                $remaining=$seek; $corrections=0; $distance=[double]::PositiveInfinity
+                while ($true) {
+                    $offset=if ($unit -gt 0 -and $page.area) { Get-WxHistoryOffset $page $first }
+                    if ($null -ne $offset) {
+                        # Prefer the nearest reachable wheel position over
+                        # replaying an accelerated or partly clipped batch.
+                        if ([Math]::Abs($offset) -le $unit/2 -or [Math]::Abs($offset) -ge $distance -or $corrections -ge 18) { break }
+                        $distance=[Math]::Abs($offset)
+                        $corrections++
+                        $direction=[Math]::Sign($offset)
+                        $guard.repeat=[Math]::Max(1,[Math]::Min(6,[int][Math]::Floor($distance/(2.5*$unit))))
+                    } elseif ($remaining -gt 0 -and !$corrections) {
+                        $direction=-1
+                        $guard.repeat=[Math]::Min(12,$remaining)
+                        $remaining-=$guard.repeat
+                    } else { break }
+                    $next=Move-WxHistoryPage $packet $list $page $direction $guard
+                    if ($next.mark -ceq $first.mark) { $h.restored=$true; break }
+                    if ($next.mark -ceq $page.mark) { break }
+                    $page=$next
+                }
+            }
+        } catch {
+            if ($_.Exception.Message -eq 'scan-user') { $h.reason='interrupted' }
+            elseif ($_.Exception.Message -notin 'scan-timeout','scan-scroll') { throw }
+        }
+    }
+    Assert-WxSelected $packet
+
+    # A separator labels subsequent bubbles across page boundaries. It never
+    # consumes a slot or establishes a date cutoff.
+    $messages=@(); $stamp=$null; $clipped=$false
+    foreach ($row in $all) {
+        if ($row.stamp) { $stamp=$row.stamp }
+        elseif ($row.message) {
+            if ($stamp) { $row.message.time=$stamp }
+            if ($row.visible) { $h.visibleCount++ } else { $h.visibleCount=0 }
+            $messages+=$row.message
+        } elseif ($row.kind -cin 'mmui::ChatTextItemView','mmui::ChatImageItemView') { $clipped=$true }
+    }
+    # The last scroll can add several rows beyond the cap. Keep the newest
+    # suffix in chronological order, also respecting the native pipe budget.
+    $keep=0; $length=0
+    for ($i=$messages.Count-1; $i -ge 0 -and $keep -lt $h.maxMessages; $i--) {
+        $length+=$messages[$i].text.Length
+        if ($length -gt 120000) { $h.reason='size'; break }
+        $keep++
+    }
+    if (!$keep) { $messages=@() }
+    elseif ($keep -lt $messages.Count) { $messages=@($messages[($messages.Count-$keep)..($messages.Count-1)]) }
+    $h.visibleCount=[Math]::Min($keep,$h.visibleCount)
+    if ($h.reason -eq 'unverified') { $h.unverifiedReason=$unverifiedReason }
+    $initial.messages=$messages
+    $initial.truncated=$clipped -or $h.reason -ne 'start'
+    $initial.history=$h
+    return $initial
+}
+function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
+    # Leave headroom for serialization under the 125s native call timeout.
+    $readDeadline=[DateTime]::UtcNow.AddSeconds(115)
     $grant=$packet.window; $recipient=$packet.recipient
     # ConvertFrom-Json can materialize a JSON integer as Int32 or Int64.
     if (!([object]::Equals($grant.chatReadVersion,1) -or [object]::Equals($grant.chatReadVersion,[long]1))) { throw 'chat-permission' }
@@ -1916,6 +2609,9 @@ function Read-ChatWindow($packet) {
         $recipient -match '[\p{Cc}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069]') { throw 'chat-name' }
     $handle=Resolve-Grant $grant
     if (!$handle) { throw 'gone' }
+    $historyRead=$packet.rowKey -and $packet.action -ceq 'read-chat' -and
+        [object]::Equals($grant.history,$true) -and [object]::Equals($packet.includeHistory,$true)
+    if ($historyRead) { $initialInput=[WxWindow]::InputTick() }
     Restore-WxReadWindow $grant $handle ([bool]$packet.rowKey)
     if ($packet.rowKey) { Assert-WxTarget $packet $true }
     try { $root=Get-SendRoot $grant } catch { throw 'chat-foreground' }
@@ -1966,7 +2662,7 @@ function Read-ChatWindow($packet) {
             if ($packet.rowKey) {
                 $rect=$rows[$i].rect
                 $side=[WxWindow]::BubbleDirection($handle,$rect.Left,$rect.Top,$rect.Right,$rect.Bottom)
-                if ($side -ceq 'covered' -and !$triedFocus -and [WxWindow]::GetForegroundWindow() -ne $handle) {
+                if (!$historyRead -and $side -ceq 'covered' -and !$triedFocus -and [WxWindow]::GetForegroundWindow() -ne $handle) {
                     # A refresh can start with Keepwork covering the current conversation.
                     # Focus only the verified transcript. The outer scope restores foreground.
                     Assert-WxSelected $packet
@@ -1998,6 +2694,15 @@ function Read-ChatWindow($packet) {
                 if (!(Resolve-Grant $grant)) { throw 'gone' }
                 if ($packet.rowKey) { Assert-WxSelected $packet }
                 if ($images.Count) { Add-ChatImagePreviews $packet $handle $list $images }
+                if ($historyRead) {
+                    # Opening a different row may briefly require the foreground.
+                    # Give it back before the long scan, unless the user acted.
+                    if ($returnTo -ne [IntPtr]::Zero -and $returnTo -ne $handle -and
+                        [WxWindow]::GetForegroundWindow() -eq $handle -and $initialInput -eq [WxWindow]::InputTick()) {
+                        [WxWindow]::ActivateWindow($returnTo,$handle)
+                    }
+                    return Read-WxHistory $packet $list $result $ids $readDeadline
+                }
                 return $result
             }
             $previous=$signature; $previousList=$list
