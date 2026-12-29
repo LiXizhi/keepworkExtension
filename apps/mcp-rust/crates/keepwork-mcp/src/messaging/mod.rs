@@ -36,6 +36,7 @@ mod message_actions;
 mod migration;
 pub(crate) mod policy;
 mod read;
+mod read_receipts;
 mod refresh;
 mod rule_backup;
 mod service;

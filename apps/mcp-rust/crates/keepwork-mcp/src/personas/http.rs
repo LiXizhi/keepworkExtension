@@ -259,6 +259,10 @@ async fn post_action_inner(
             messaging.set_agent_prompt(owner, id, &agent_prompt());
             Ok(store.read(owner, id, i64::MAX)?)
         }
+        "inbox-message-read-status" => messaging
+            .inbox_message_read_status(owner, id, input)
+            .await
+            .map_err(|error| error.into_persona_error()),
         "inbox-message" => messaging
             .inbox_message_action(owner, id, input)
             .await

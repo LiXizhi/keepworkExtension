@@ -6,15 +6,15 @@ fn key(chat: &str, id: &str) -> String {
     policy::sha256_hex(&[json!([chat, id]).to_string().as_bytes()])
 }
 
-fn invalid() -> MessageError {
+pub(super) fn invalid() -> MessageError {
     MessageError::bad("消息不存在或状态已变化，请刷新会话。")
 }
 
-fn checked(id: &str) -> bool {
+pub(super) fn checked(id: &str) -> bool {
     !id.starts_with('-') && dingtalk_quote::valid_id(id)
 }
 
-fn remote_id<'a>(channel: &str, row: &'a Value) -> Option<&'a str> {
+pub(super) fn remote_id<'a>(channel: &str, row: &'a Value) -> Option<&'a str> {
     if row["direction"] != "out"
         || row["sentAs"] == "bot"
         || matches!(
@@ -39,11 +39,62 @@ fn remote_id<'a>(channel: &str, row: &'a Value) -> Option<&'a str> {
         .then_some(id)
 }
 
-fn remote_chat(row: &Value) -> &str {
+pub(super) fn remote_chat(row: &Value) -> &str {
     row["remoteConversationId"]
         .as_str()
         .or_else(|| row["conversation"].as_str())
         .unwrap_or("")
+}
+
+/// The same owned local row selects every single-message remote operation.
+pub(super) fn locate_message(
+    inner: &Inner,
+    groups: &[Value],
+    agent: &str,
+    input: &Value,
+) -> Result<(Binding, Value), MessageError> {
+    let field = |name: &str| {
+        input[name]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)
+    };
+    let (id, chat, mid) = (
+        field("binding")?,
+        field("conversation")?,
+        field("messageId")?,
+    );
+    if !checked(chat) || !checked(mid) || input["time"].as_i64().is_none() {
+        return Err(invalid());
+    }
+    let binding = &inner.runs.get(id).ok_or_else(invalid)?.binding;
+    if inner.closed
+        || !matches!(binding.channel.as_str(), "feishu" | "dingtalk")
+        || input["channel"] != binding.channel
+    {
+        return Err(invalid());
+    }
+    let store = inner.inbox.get(id).ok_or_else(invalid)?;
+    let mut matches = store
+        .messages
+        .iter()
+        .filter(|r| r["id"] == mid && r["conversation"] == chat);
+    let row = matches.next().ok_or_else(invalid)?;
+    if matches.next().is_some()
+        || row["time"] != input["time"]
+        || row["direction"] != input["direction"]
+        || matches!(row["state"].as_str(), Some("sending" | "pending"))
+        || (agent != "default-persona"
+            && (row["kind"] == "direct"
+                || !groups.iter().any(|g| {
+                    g["id"] == chat
+                        && g["channel"] == binding.channel
+                        && g["account"] == binding.profile
+                })))
+    {
+        return Err(invalid());
+    }
+    Ok((binding.clone(), row.clone()))
 }
 
 impl InboxStore {
@@ -64,6 +115,9 @@ impl InboxStore {
     }
 
     pub(super) fn decorate_message_action(&self, channel: &str, row: &mut Value) {
+        if super::read_receipts::read_status_target(channel, row).is_some() {
+            row["canReadStatus"] = json!(true);
+        }
         if let Some(id) = remote_id(channel, row) {
             let claimed = self
                 .message_actions
@@ -215,39 +269,9 @@ impl MessagingService {
         {
             return Err(invalid());
         }
-        let locate = |inner: &Inner, groups: &[Value]| {
-            let binding = &inner.runs.get(id).ok_or_else(invalid)?.binding;
-            if inner.closed
-                || !matches!(binding.channel.as_str(), "feishu" | "dingtalk")
-                || input["channel"] != binding.channel
-            {
-                return Err(invalid());
-            }
-            let store = inner.inbox.get(id).ok_or_else(invalid)?;
-            let mut matches = store
-                .messages
-                .iter()
-                .filter(|r| r["id"] == mid && r["conversation"] == chat);
-            let row = matches.next().ok_or_else(invalid)?;
-            if matches.next().is_some()
-                || row["time"] != input["time"]
-                || row["direction"] != input["direction"]
-                || matches!(row["state"].as_str(), Some("sending" | "pending"))
-                || (agent != "default-persona"
-                    && (row["kind"] == "direct"
-                        || !groups.iter().any(|g| {
-                            g["id"] == chat
-                                && g["channel"] == binding.channel
-                                && g["account"] == binding.profile
-                        })))
-            {
-                return Err(invalid());
-            }
-            Ok((binding.clone(), row.clone()))
-        };
         self.assert_agent_binding(owner, agent, id)?;
         let groups = self.personas.persona_messaging_groups(owner, agent);
-        let (binding, row) = locate(&self.lock(), &groups)?;
+        let (binding, row) = locate_message(&self.lock(), &groups, agent, input)?;
         let remote = remote_id(&binding.channel, &row);
         let remote_key = remote.map(|native| key(remote_chat(&row), native));
         if action == "recall" {
@@ -266,7 +290,7 @@ impl MessagingService {
             let groups = self.personas.persona_messaging_groups(owner, agent);
             {
                 let mut inner = self.lock();
-                let (live, current) = locate(&inner, &groups)?;
+                let (live, current) = locate_message(&inner, &groups, agent, input)?;
                 if live.profile != binding.profile || live.root != binding.root || current != row {
                     return Err(invalid());
                 }
