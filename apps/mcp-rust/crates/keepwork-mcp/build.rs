@@ -124,21 +124,32 @@ fn main() {
         let text = std::fs::read_to_string(&path).expect("read shared WeChat script");
         ((format!("shared/{relative}"), path), text)
     };
-    let (main_entry, main_source) = read_wechat("wechatWindowScript");
-    let (send_entry, send_source) = read_wechat("wechatWindowSend");
-    // Resolve only this existing, static import. Reject every other interpolation.
-    let script_source = main_source.replacen(
-        "${wechatWindowSend}",
-        shared_literal(&send_source, "wechatWindowSend"),
-        1,
-    );
+    let (main_entry, mut script_source) = read_wechat("wechatWindowScript");
+    entries.push(main_entry);
+    // Resolve only these fixed static resources, once each. Never evaluate JS,
+    // follow arbitrary imports, or accept interpolation inside a resource part.
+    for name in [
+        "wechatWindowNative",
+        "wechatWindowDirectory",
+        "wechatWindowHistory",
+        "wechatWindowSend",
+    ] {
+        let (entry, source) = read_wechat(name);
+        let placeholder = format!("${{{name}}}");
+        assert_eq!(
+            script_source.matches(&placeholder).count(),
+            1,
+            "Shared WeChat script must reference {name} exactly once"
+        );
+        script_source = script_source.replacen(&placeholder, shared_literal(&source, name), 1);
+        entries.push(entry);
+    }
     let script = shared_literal(&script_source, "wechatWindowScript").replace("\r\n", "\n");
     std::fs::write(
         Path::new(&std::env::var("OUT_DIR").unwrap()).join("wechat-window.ps1"),
         script,
     )
     .expect("write shared WeChat script");
-    entries.extend([main_entry, send_entry]);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
     println!("cargo:rerun-if-changed=src");

@@ -18,7 +18,7 @@ function sourceFingerprint(root) {
   walk(path.join(crate, 'src'));
   for (const name of ['Cargo.toml', 'build.rs']) entries.push(['crate/' + name, path.join(crate, name)]);
   for (const name of ['Cargo.toml', 'Cargo.lock']) entries.push(['workspace/' + name, path.join(root, name)]);
-  for (const relative of ['src/mcp/dashboardCli.ts', 'src/core/wechatWindowScript.ts', 'src/core/wechatWindowSend.ts']) {
+  for (const relative of ['src/mcp/dashboardCli.ts', 'src/core/wechatWindowScript.ts', 'src/core/wechatWindowSend.ts', 'src/core/wechatWindowNative.ts', 'src/core/wechatWindowDirectory.ts', 'src/core/wechatWindowHistory.ts']) {
     entries.push(['shared/' + relative, path.resolve(root, '../..', relative)]);
   }
   const hash = crypto.createHash('sha256');

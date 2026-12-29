@@ -318,6 +318,7 @@ async fn post_action_inner(
                     conversation,
                     inbox_action,
                     input["syncRemote"].as_bool().unwrap_or(false),
+                    input.get("readPosition"),
                 )
                 .await
                 .map_err(|error| error.into_persona_error())

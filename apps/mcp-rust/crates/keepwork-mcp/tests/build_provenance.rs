@@ -84,9 +84,20 @@ impl Fixture {
         fs::create_dir_all(repo.join("src/core")).unwrap();
         fs::write(
             repo.join("src/core/wechatWindowScript.ts"),
-            "export const wechatWindowScript = String.raw`main\r\n${wechatWindowSend}`;",
+            "export const wechatWindowScript = String.raw`${wechatWindowNative}${wechatWindowDirectory}${wechatWindowHistory}${wechatWindowSend}`;",
         )
         .unwrap();
+        for (name, value) in [
+            ("wechatWindowNative", "main\r\n"),
+            ("wechatWindowDirectory", "directory fixture\n"),
+            ("wechatWindowHistory", "history fixture\n"),
+        ] {
+            fs::write(
+                repo.join(format!("src/core/{name}.ts")),
+                format!("export const {name} = String.raw`{value}`;"),
+            )
+            .unwrap();
+        }
         fs::write(
             repo.join("src/core/wechatWindowSend.ts"),
             "export const wechatWindowSend = String.raw`send fixture`;",
@@ -155,6 +166,9 @@ impl Fixture {
             "src/mcp/dashboardCli.ts",
             "src/core/wechatWindowScript.ts",
             "src/core/wechatWindowSend.ts",
+            "src/core/wechatWindowNative.ts",
+            "src/core/wechatWindowDirectory.ts",
+            "src/core/wechatWindowHistory.ts",
         ] {
             fs::copy(source.join("../..").join(relative), repo.join(relative)).unwrap();
         }
@@ -273,7 +287,7 @@ fn a_relocated_build_script_uses_only_the_runtime_cargo_source_and_git() {
     assert!(same.status.success());
     assert_eq!(
         fs::read_to_string(fixture.root.join("outputs/same-b/wechat-window.ps1")).unwrap(),
-        "main\nsend fixture"
+        "main\ndirectory fixture\nhistory fixture\nsend fixture"
     );
     let same_info = fixture.metadata("same-b");
     if same_info["sourceHash"] != baseline["sourceHash"] {
@@ -343,5 +357,57 @@ fn a_relocated_build_script_uses_only_the_runtime_cargo_source_and_git() {
         errors.is_empty(),
         "relocated build-script provenance violations:\n{}",
         errors.join("\n")
+    );
+}
+
+#[test]
+fn shared_wechat_parts_are_fingerprinted_and_reject_dynamic_expressions() {
+    let fixture = Fixture::new();
+    let (workspace, binary) = fixture.compile_in_a();
+    let baseline = fixture.run(&binary, &workspace, "static-parts-baseline", true);
+    assert!(baseline.status.success());
+    let baseline_info = fixture.metadata("static-parts-baseline");
+    for name in [
+        "wechatWindowNative",
+        "wechatWindowDirectory",
+        "wechatWindowHistory",
+    ] {
+        let source = workspace.join(format!("../../src/core/{name}.ts"));
+        let original = fs::read_to_string(&source).unwrap();
+        fs::write(
+            &source,
+            original.replace("String.raw`", "String.raw`changed fixture "),
+        )
+        .unwrap();
+        let changed = fixture.run(&binary, &workspace, name, true);
+        assert!(changed.status.success());
+        assert_ne!(
+            fixture.metadata(name)["sourceHash"],
+            baseline_info["sourceHash"],
+            "{name}"
+        );
+        fs::write(
+            &source,
+            original.replace("String.raw`", "String.raw`${unexpected()}"),
+        )
+        .unwrap();
+        let rejected = fixture.run(&binary, &workspace, "rejected-part", true);
+        assert!(
+            !rejected.status.success(),
+            "{name} accepted an arbitrary interpolation"
+        );
+        fs::write(&source, original).unwrap();
+    }
+    let source = workspace.join("../../src/core/wechatWindowScript.ts");
+    let original = fs::read_to_string(&source).unwrap();
+    fs::write(
+        &source,
+        original.replace("String.raw`", "String.raw`${unexpected()}"),
+    )
+    .unwrap();
+    let rejected = fixture.run(&binary, &workspace, "rejected-main", true);
+    assert!(
+        !rejected.status.success(),
+        "main script accepted an arbitrary interpolation"
     );
 }

@@ -1,4 +1,4 @@
-//! Optional explicit acknowledgement of a single DingTalk conversation red point.
+//! Explicit DingTalk conversation red points and verified native read positions.
 
 use super::dingtalk::{dingtalk_call_checked, dingtalk_identity_matches, dingtalk_status};
 use super::policy::now_ms;
@@ -25,7 +25,19 @@ impl MessagingService {
         conversation: &str,
         action: &str,
         sync_remote: bool,
+        read_position: Option<&Value>,
     ) -> Result<Value, MessageError> {
+        if let Some(position) = read_position {
+            if !sync_remote || action != "read" {
+                return Err(MessageError::bad("Invalid readPosition"));
+            }
+            return self
+                .inbox_read_position(owner, agent_id, id, conversation, position)
+                .await;
+        }
+        if !sync_remote && action == "read" {
+            return self.inbox_read_local(owner, agent_id, id, conversation);
+        }
         if !sync_remote {
             return self.inbox_action(owner, agent_id, id, conversation, action);
         }
@@ -204,5 +216,239 @@ impl MessagingService {
         drop(inner);
         self.bump_owners(owners);
         Ok(json!({"ok":true,"remoteSynced":true}))
+    }
+}
+
+impl MessagingService {
+    // Commit the local cursor independently. A storage failure must be visible
+    // before the browser is allowed to issue a remote acknowledgement.
+    fn inbox_read_local(
+        &self,
+        owner: &str,
+        agent: &str,
+        binding_id: &str,
+        conversation: &str,
+    ) -> Result<Value, MessageError> {
+        self.assert_agent_binding(owner, agent, binding_id)?;
+        let mut inner = self.lock();
+        if inner.closed || !inner.runs.contains_key(binding_id) {
+            return Err(MessageError::bad("Messaging configuration not found"));
+        }
+        let mut next = inner.inbox.get(binding_id).cloned().unwrap_or_default();
+        let read = next
+            .read
+            .get(conversation)
+            .copied()
+            .unwrap_or(0)
+            .max(now_ms());
+        next.read.insert(conversation.into(), read);
+        let future = next
+            .messages
+            .iter()
+            .filter(|message| {
+                message["conversation"] == conversation
+                    && message["direction"] == "in"
+                    && message["time"].as_i64().is_some_and(|time| time > read)
+            })
+            .filter_map(|message| message["id"].as_str().map(str::to_owned))
+            .collect();
+        next.read_future.insert(conversation.into(), future);
+        let mut snapshot: serde_json::Map<String, Value> = inner
+            .inbox
+            .iter()
+            .filter(|(other, _)| other.as_str() != binding_id)
+            .map(|(other, store)| (other.clone(), store.to_json()))
+            .collect();
+        snapshot.insert(binding_id.into(), next.to_json());
+        super::refresh::atomic_json(&self.home.join("inbox.json"), &Value::Object(snapshot))
+            .map_err(|_| MessageError::bad("无法保存本机已读状态，请检查本机存储后重试。"))?;
+        inner.inbox.insert(binding_id.into(), next);
+        let owners = super::lifecycle::binding_owners(&inner, binding_id);
+        drop(inner);
+        self.bump_owners(owners);
+        self.bump_events();
+        Ok(json!({"ok":true}))
+    }
+
+    async fn inbox_read_position(
+        &self,
+        owner: &str,
+        agent: &str,
+        id: &str,
+        conversation: &str,
+        position: &Value,
+    ) -> Result<Value, MessageError> {
+        use super::message_actions::{checked, invalid, locate_message, remote_chat};
+        if !position.is_object()
+            || position["direction"] != "in"
+            || position["channel"] != "dingtalk"
+        {
+            return Err(invalid());
+        }
+        // Native IDs only come from the original owned inbound row. Browser
+        // provided remoteConversationId/remoteMessageId fields never select it.
+        let input = json!({"binding":id,"conversation":conversation,
+            "messageId":position["messageId"],"time":position["time"],
+            "direction":"in","channel":"dingtalk"});
+        self.assert_agent_binding(owner, agent, id)?;
+        let groups = self.personas.persona_messaging_groups(owner, agent);
+        let (binding, row, generation) = {
+            let inner = self.lock();
+            let (binding, row) = locate_message(&inner, &groups, agent, &input)?;
+            let generation = inner.runs.get(id).ok_or_else(invalid)?.generation;
+            (binding, row, generation)
+        };
+        if binding.channel != "dingtalk"
+            || !matches!(row["kind"].as_str(), Some("group" | "mention" | "direct"))
+            || matches!(
+                row["state"].as_str(),
+                Some("failed" | "unknown" | "pending" | "sending")
+            )
+            || row["localTextReply"] == true
+            || row["time"].as_i64().is_none_or(|time| time <= 0)
+            || !checked(remote_chat(&row))
+        {
+            return Err(invalid());
+        }
+        let native_message_id = row["id"].as_str().ok_or_else(invalid)?;
+        let context = || {
+            self.assert_agent_binding(owner, agent, id)?;
+            let groups = self.personas.persona_messaging_groups(owner, agent);
+            let inner = self.lock();
+            let (live, current) = locate_message(&inner, &groups, agent, &input)?;
+            if live.profile != binding.profile
+                || live.root != binding.root
+                || live.channel != binding.channel
+                || live.agent_owner != binding.agent_owner
+                || live.agent_id != binding.agent_id
+                || live.peers != binding.peers
+                || inner.switching.contains("dingtalk")
+                || inner
+                    .runs
+                    .get(id)
+                    .is_none_or(|run| run.generation != generation)
+                || current != row
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        context()?;
+        let verify_account = || async {
+            let status = dingtalk_status(&binding.root, &binding.profile).await?;
+            if failed(&status) || !dingtalk_identity_matches(&status, &binding.profile) {
+                return Err(MessageError::bad("钉钉账号已变化，请重新连接后同步已读。"));
+            }
+            Ok(())
+        };
+        verify_account().await?;
+        context()?;
+        let mut native_conversation = remote_chat(&row).to_owned();
+        if row["kind"] == "direct" {
+            let peer = row["sender"]
+                .as_str()
+                .filter(|peer| checked(peer))
+                .ok_or_else(invalid)?;
+            let result = dingtalk_call_checked(
+                &binding.root,
+                &[
+                    "chat".into(),
+                    "+conversation-info".into(),
+                    "--open-dingtalk-id".into(),
+                    peer.into(),
+                    "--profile".into(),
+                    binding.profile.clone(),
+                    "--format".into(),
+                    "json".into(),
+                ],
+            )
+            .await?;
+            context()?;
+            let data = result
+                .get("result")
+                .or_else(|| result.get("data"))
+                .unwrap_or(&result);
+            let info = &data["conversationInfo"];
+            let native = info["openConversationId"]
+                .as_str()
+                .filter(|id| checked(id))
+                .ok_or_else(invalid)?;
+            if failed(&result)
+                || failed(data)
+                || info["singleChat"] != true
+                || (row.get("remoteConversationId").is_some() && native != native_conversation)
+                || (conversation != peer && conversation != native)
+            {
+                return Err(invalid());
+            }
+            native_conversation = native.into();
+        }
+        context()?;
+        let result = dingtalk_call_checked(
+            &binding.root,
+            &[
+                "chat".into(),
+                "mark-read".into(),
+                "--conversation-id".into(),
+                native_conversation.clone(),
+                "--message-id".into(),
+                native_message_id.into(),
+                "--profile".into(),
+                binding.profile.clone(),
+                "--format".into(),
+                "json".into(),
+            ],
+        )
+        .await?;
+        context()?;
+        verify_account().await?;
+        context()?;
+        let data = result
+            .get("result")
+            .or_else(|| result.get("data"))
+            .unwrap_or(&result);
+        if failed(&result)
+            || failed(data)
+            || result["dry_run"] == true
+            || result["dryRun"] == true
+            || [&result, data].iter().any(|part| {
+                part["ok"] == false
+                    || part
+                        .get("errorMsg")
+                        .is_some_and(|message| !message.is_null() && message != "")
+                    || part["uncertain"] == true
+                    || part["dry_run"] == true
+                    || part["dryRun"] == true
+                    || ["state", "status"].iter().any(|name| {
+                        part[*name].as_str().is_some_and(|status| {
+                            !matches!(
+                                status.to_ascii_lowercase().as_str(),
+                                "success" | "ok" | "done" | "read"
+                            )
+                        })
+                    })
+                    || part
+                        .get("code")
+                        .is_some_and(|code| !code.is_null() && code != 0 && code != "0")
+                    || part
+                        .get("errorCode")
+                        .is_some_and(|code| !code.is_null() && code != 0 && code != "0")
+                    || part
+                        .get("messageId")
+                        .is_some_and(|value| value != native_message_id)
+                    || part
+                        .get("conversationId")
+                        .is_some_and(|value| value != native_conversation.as_str())
+            })
+            || !(result["success"] == true || data["success"] == true || data == &json!(true))
+        {
+            return Err(MessageError::bad("钉钉已读同步结果未确认，请重试"));
+        }
+        // Remote completion never advances (or restores) the independent local
+        // cursor, including on retry and when a new message arrived meanwhile.
+        Ok(
+            json!({"ok":true,"remoteSynced":true,"readPositionSynced":true,
+            "messageId":native_message_id,"time":row["time"],"conversation":conversation}),
+        )
     }
 }

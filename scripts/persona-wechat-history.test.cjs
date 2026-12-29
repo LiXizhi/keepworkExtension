@@ -3,9 +3,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
+const ts = require('typescript');
+
+require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+}).outputText, filename);
 
 function runHistoryFixture() {
-    const source = fs.readFileSync(path.join(__dirname,'../src/core/wechatWindowScript.ts'),'utf8');
+    const {wechatWindowScript: source} = require('../src/core/wechatWindowScript.ts');
     const start = source.indexOf('function Test-WxHistoryStamp(');
     const end = source.indexOf('function Read-ChatWindow(', start);
     assert.ok(start >= 0 && end > start, 'Could not find the Windows history helpers');
