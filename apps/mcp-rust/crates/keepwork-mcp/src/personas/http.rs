@@ -410,7 +410,7 @@ async fn post_action_inner(
                 .wechat
                 .request(owner, id, input, || store.contains_persona(owner, id))
                 .await?;
-            if !input["action"]
+            if input["action"] == "directory-mark-read" || !input["action"]
                 .as_str()
                 .is_some_and(|a| a.starts_with("directory-"))
             {

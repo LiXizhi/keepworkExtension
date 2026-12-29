@@ -15,6 +15,10 @@ struct Window {
     image_preview: bool,
     #[serde(default)]
     history: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unified: bool,
+    #[serde(rename = "ocrFallback", default, skip_serializing_if = "std::ops::Not::not")]
+    ocr_fallback: bool,
 }
 
 impl Window {
@@ -201,6 +205,8 @@ impl Binding {
 }
 
 struct Pending {
+#[cfg(all(windows, not(target_vendor = "win7")))]
+    inbox_poll: bool,
     owner: String,
     id: String,
     cancel: Option<oneshot::Sender<()>>,
@@ -219,6 +225,8 @@ enum WindowPark {
 
 #[derive(Default)]
 struct State {
+#[cfg(all(windows, not(target_vendor = "win7")))]
+    inbox: Option<inbox::Inbox>,
     #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
     connect_challenge: Option<String>,
     binding: Option<Binding>,
@@ -366,6 +374,8 @@ impl Drop for Operation<'_> {
 
 pub(crate) struct PersonaWechat {
     mac: bool,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    inbox_gate: tokio::sync::RwLock<()>,
     #[cfg(windows)]
     unbind_prompt: tokio::sync::Mutex<()>,
     #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
@@ -382,6 +392,8 @@ impl PersonaWechat {
     pub(crate) fn new(dir: &Path) -> Self {
         Self {
             legacy: dir.join("wechat-binding.json"),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            inbox_gate: Default::default(),
             #[cfg(windows)]
             unbind_prompt: Default::default(),
             mac: cfg!(target_os="macos"),
@@ -394,7 +406,11 @@ impl PersonaWechat {
             },
             #[cfg(all(windows, not(target_vendor = "win7")))]
             start_typing: typing::Monitor::start,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                inbox: inbox::Inbox::load(dir),
+                ..Default::default()
+            }),
             available: wechat_native::available,
             native: Box::new(|packet| Box::pin(wechat_native::request(packet))),
         }
@@ -439,6 +455,8 @@ impl PersonaWechat {
     ) -> Operation<'a> {
         let (sender, canceled) = oneshot::channel();
         state.pending = Some(Pending {
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            inbox_poll: false,
             owner: owner.into(),
             id: id.into(),
             cancel: Some(sender),
@@ -482,6 +500,10 @@ impl PersonaWechat {
 
     pub(super) fn recent_recipient(&self, owner: &str, id: &str) -> Option<String> {
         let mut state = self.lock();
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if let Some(inbox) = &state.inbox {
+            return inbox.recent(owner, id);
+        }
         self.connected_window(&mut state, owner, id)
             .ok()?
             .recent_recipient
@@ -505,6 +527,10 @@ impl PersonaWechat {
             view["status"] = json!(LEGACY);
             return view;
         }
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if let Some(inbox) = &state.inbox {
+            return inbox.view(owner, id, view);
+        }
         if state
             .binding
             .as_ref()
@@ -521,14 +547,24 @@ impl PersonaWechat {
             view["macWechatVersion"] = json!(1);
         } else {
             view["windowsDirectoryVersion"] = json!(1);
-            view["windowsImagePreviewVersion"] = json!(1);
+            if !wechat_native::uia_only() {
+                view["windowsImagePreviewVersion"] = json!(1);
+                view["windowsSendGrantVersion"] = json!(1);
+            }
             view["windowsConnectVersion"] = json!(1);
-            view["windowsSendGrantVersion"] = json!(1);
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if !wechat_native::uia_only() {
+                view["windowsUnifiedConnectVersion"] = json!(1);
+            }
             view["windowsChatReadVersion"] = json!(1);
             view["windowsHistoryVersion"] = json!(2);
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if wechat_native::ocr_available() {
+                view["windowsOcrInboxVersion"] = json!(1);
+            }
         }
         #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
-        {
+        if !wechat_native::uia_only() {
             view["windowsTargetDraftVersion"] = json!(1);
             if self.click_key.is_some() && state.binding.as_ref().is_none_or(|b| b.snapshot.expired) {
                 view["windowsDirectConnectVersion"] = json!(1);
@@ -541,7 +577,9 @@ impl PersonaWechat {
         if let Some(b) = state.binding.as_ref().filter(|b| {
             !b.snapshot.expired && matches!(b.snapshot.status.as_str(), PREVIEW_ONLY | "已连接")
         }) {
-            view["windowsDraftFillVersion"] = json!(1);
+            if !wechat_native::uia_only() {
+                view["windowsDraftFillVersion"] = json!(1);
+            }
             view["draftSession"] = json!(b.draft_session);
             view["wechatCacheVersion"] = json!(1);
             view["wechatCacheRevision"] = json!(b.directory.cache_revision.to_string());
@@ -563,7 +601,9 @@ impl PersonaWechat {
             view["last"] = json!(binding.checked);
             return view;
         }
-        view["windowsAutoReplySettingsVersion"] = json!(1);
+        if !wechat_native::uia_only() {
+            view["windowsAutoReplySettingsVersion"] = json!(1);
+        }
         #[cfg(all(windows, not(target_vendor = "win7")))]
         {
             view["windowsAutoReplyCheckVersion"] = json!(1);
@@ -589,6 +629,12 @@ impl PersonaWechat {
                 view["backgroundDrafts"] = json!(binding.background_drafts);
             }
             let snapshot = &binding.snapshot;
+            if binding.window.unified && !snapshot.expired {
+                view["windowsOcrFallbackAllowed"] = json!(binding.window.ocr_fallback);
+                if snapshot.status == "已连接" {
+                    view["windowsReadMethod"] = json!("uia");
+                }
+            }
             view["connectionMode"] = json!("windows");
             view["status"] = json!(snapshot.status);
             if let Some(notice) = &snapshot.notice {
@@ -606,7 +652,9 @@ impl PersonaWechat {
                 }
                 view["windowsSendMode"] = json!(binding.window.send_mode);
                 if snapshot.status == "已连接" {
-                    view["windowsSendVersion"] = json!(1);
+                    if !wechat_native::uia_only() {
+                        view["windowsSendVersion"] = json!(1);
+                    }
                     self.directory_view(binding, &mut view);
                     if let Some(rows) = &snapshot.rows {
                         view["rows"] = json!(rows);
@@ -636,8 +684,7 @@ impl PersonaWechat {
             let mut state = self.lock();
             self.ensure_native(&mut state)?;
             state.check_idle()?;
-            state.binding.as_ref().filter(|b| !b.belongs_to(owner, id))
-                .ok_or_else(|| PersonaError::bad(CHANGED))?.directory.id.clone()
+            Self::other_grant(&state, owner, id)?.0
         };
         // Only the native dialog can approve. Never forward browser input.
         let result = (self.native)(json!({"action":"confirm-local-unbind"})).await?;
@@ -650,18 +697,40 @@ impl PersonaWechat {
         let mut state = self.lock();
         self.ensure_native(&mut state)?;
         state.check_idle()?;
-        let previous = state.binding.as_ref()
-            .filter(|b| b.directory.id == grant && !b.belongs_to(owner, id))
-            .ok_or_else(|| PersonaError::bad(CHANGED))?.owner.clone();
+        let (current, previous) = Self::other_grant(&state, owner, id)?;
+        if current != grant {
+            return Err(PersonaError::bad(CHANGED));
+        }
+        #[cfg(not(target_vendor = "win7"))]
+        if let Some(inbox) = &state.inbox {
+            inbox.revoke()?;
+            state.inbox = None;
+        }
         state.binding = None;
         #[cfg(not(target_vendor = "win7"))]
         { state.connect_challenge = None; }
         Ok((self.view_locked(&mut state, owner, id), previous))
     }
 
-    pub(crate) fn remove(&self, owner: &str, id: &str) {
+    #[cfg(windows)]
+    fn other_grant(state: &State, owner: &str, id: &str) -> Result<(String, String), PersonaError> {
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if let Some(inbox) = state.inbox.as_ref().filter(|b| !b.belongs_to(owner, id)) {
+            return Ok((inbox.session.clone(), inbox.owner().into()));
+        }
+        state.binding.as_ref().filter(|b| !b.belongs_to(owner, id))
+            .map(|b| (b.directory.id.clone(), b.owner.clone()))
+            .ok_or_else(|| PersonaError::bad(CHANGED))
+    }
+
+    pub(crate) fn remove(&self, owner: &str, id: &str) -> Result<(), PersonaError> {
         let mut state = self.lock();
         state.cancel(owner, id, false);
+#[cfg(all(windows, not(target_vendor = "win7")))]
+        if let Some(inbox) = state.inbox.as_ref().filter(|b| b.belongs_to(owner, id)) {
+            inbox.revoke()?;
+            state.inbox = None;
+        }
         if state
             .binding
             .as_ref()
@@ -669,6 +738,7 @@ impl PersonaWechat {
         {
             state.binding = None;
         }
+        Ok(())
     }
 
 }

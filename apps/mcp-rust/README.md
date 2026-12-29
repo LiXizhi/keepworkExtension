@@ -16,6 +16,9 @@ Node. Same wire contract, no Node in the installer.
 
 ## Current scope and acceptance
 
+For the Windows WeChat OCR grant, embedded model, account checks and inbox
+acceptance tests, see [Windows WeChat OCR](../../docs/wechat-ocr-inbox.md).
+
 The [Rust capability matrix](../../docs/rust-capability-matrix.md) is the current
 feature/engine/platform index. Files, PTY, portable tools, Dashboard, admin API
 catalog/history, native CLI sessions and image turns, persona local tools,

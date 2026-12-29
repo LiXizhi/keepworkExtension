@@ -532,10 +532,11 @@ impl PersonaStore {
     pub fn remove(&self, owner: &str, id: &str) -> Result<Value, PersonaError> {
         let key = file_key(owner, id);
         let mut inner = self.lock();
-        if inner.rows.remove(&key).is_none() {
+        if !inner.rows.contains_key(&key) {
             return Err(PersonaError::bad("分身不存在"));
         }
-        self.wechat.remove(owner, id);
+        self.wechat.remove(owner, id)?;
+        inner.rows.remove(&key);
         self.wecom.remove(owner, id);
         if let Some(tx) = inner.cancels.remove(&key) {
             let _ = tx.send(true);
@@ -1305,6 +1306,9 @@ impl PersonaStore {
         let state = self.wechat.view(owner, &id);
         self.wecom.decorate(owner, &id, view);
         view["wechatStatus"] = state["status"].clone();
+        if let Some(unread) = state.get("wechatUnread") {
+            view["wechatUnread"] = unread.clone();
+        }
         if state["connectionMode"] == "windows" && state["status"] == "已连接" {
             view["wechatContextVersion"] = json!(1);
             if let Some(recipient) = self.wechat.recent_recipient(owner, &id) {

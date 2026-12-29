@@ -5,7 +5,7 @@
 //! The host attaches the `messaging-v1` service at startup: persona views carry
 //! channel bindings, unanswered inboxes feed the reply digest and the upsert
 //! busy guard blocks brain swaps mid-task. Windows WeChat uses a separate,
-//! process-local window grant for commands explicitly submitted by the owner.
+//! native grant. Persistent OCR access also requires verified account identity.
 
 mod circle_channels;
 mod circle_model;
@@ -105,6 +105,17 @@ pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
         }
         if regular {
             next_poll = now + Duration::from_secs(12);
+            // OCR collection belongs to the local grant, independent of model
+            // availability, open panels and the auto-reply switch.
+            let store = &state.personas;
+            if let Some((owner, id)) = store.wechat.inbox_target() {
+                if store.contains_persona(&owner, &id)
+                    && store.wechat.poll_inbox(&owner, &id).await
+                {
+                    store.notify(&owner);
+                }
+                continue;
+            }
         } else {
             next_group = now + Duration::from_secs(5);
         }
