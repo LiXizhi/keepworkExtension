@@ -195,6 +195,9 @@ impl MessagingService {
                     && inner.metadata_reads.insert(format!("sender\0{key}"))
             });
         }
+        if channel == "dingtalk" && conversation.is_empty() && !closed {
+            self.warm_dingtalk_avatars(id, &root, &profile, &view);
+        }
         let warm_groups = (!group_targets.is_empty()).then(|| {
             tokio::spawn(warm_group_names(
                 Arc::clone(self),
@@ -388,13 +391,26 @@ impl MessagingService {
         let conversations: Vec<Value> = summaries
             .into_iter()
             .map(|(key, last, unread)| {
-                json!({
+                let peer = peers.get(key).copied();
+                let mut summary = json!({
                     "id": key,
-                    "name": name_for(key, peers.get(key).copied()),
+                    "name": name_for(key, peer),
                     "last": decorate(last),
                     "unread": unread,
                     "paused": paused.contains(key),
-                })
+                });
+                if channel == "dingtalk" && last["kind"] == "direct" {
+                    if let Some(url) = peer
+                        .and_then(|row| row["sender"].as_str())
+                        .and_then(|peer| {
+                            inner.dingtalk_avatars.get(&avatar_key(id, &root, &profile, peer))
+                        })
+                        .and_then(|(url, _)| url.as_ref())
+                    {
+                        summary["avatarUrl"] = json!(url);
+                    }
+                }
+                summary
             })
             .collect();
         Ok(json!({ "conversations": conversations }))

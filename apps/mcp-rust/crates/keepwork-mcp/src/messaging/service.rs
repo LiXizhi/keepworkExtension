@@ -238,6 +238,7 @@ pub(crate) struct Inner {
     pub(crate) closed: bool,
     pub(crate) group_names: HashMap<String, (String, i64)>,
     pub(crate) sender_names: HashMap<String, (String, i64)>,
+    pub(crate) dingtalk_avatars: HashMap<String, (Option<String>, i64)>,
     // Session-local provider cursors. Never accept a CLI cursor from the webview.
     pub(super) older_pages: HashMap<(String, String, String), String>,
     pub(crate) metadata_reads: HashSet<String>,
@@ -409,6 +410,7 @@ impl MessagingService {
                 closed: recovery_failed,
                 group_names: HashMap::new(),
                 sender_names: HashMap::new(),
+                dingtalk_avatars: HashMap::new(),
                 older_pages: HashMap::new(),
                 metadata_reads: HashSet::new(),
             }),

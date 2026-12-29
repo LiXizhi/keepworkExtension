@@ -3,6 +3,118 @@ fn unclassified_denial(row: &Value) -> bool {
         && row["error"] == FEISHU_DENIED && row["feishuExternalDenied"].is_null()
 }
 
+fn avatar_key(id: &str, root: &str, profile: &str, peer: &str) -> String {
+    format!("{id}\0{root}\0{profile}\0{peer}")
+}
+
+impl MessagingService {
+    fn warm_dingtalk_avatars(self: &Arc<Self>, id: &str, root: &str, profile: &str, view: &Value) {
+        let mut names: HashMap<_, _> = view["conversations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["last"]["kind"] == "direct" && row["name"] != row["id"])
+            .filter_map(|row| Some((row["id"].as_str()?, row["name"].as_str()?)))
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let still_bound = |inner: &Inner, id: &str, root: &str, profile: &str| {
+            !inner.closed
+                && inner.runs.get(id).is_some_and(|run| {
+                    run.binding.channel == "dingtalk"
+                        && run.binding.root == root
+                        && run.binding.profile == profile
+                })
+        };
+        let (pending, targets) = {
+            let mut inner = self.lock();
+            let pending = format!("avatars\0{}", avatar_key(id, root, profile, ""));
+            if !still_bound(&inner, id, root, profile)
+                || inner.metadata_reads.len() >= 512
+                || inner.metadata_reads.contains(&pending)
+            {
+                return;
+            }
+            let Some(inbox) = inner.inbox.get(id) else {
+                return;
+            };
+            let mut seen = HashSet::new();
+            let targets: Vec<_> = inbox
+                .messages
+                .iter()
+                .rev()
+                .filter(|row| row["direction"] == "in" && row["kind"] == "direct")
+                .filter_map(|row| {
+                    let name = names.remove(row["conversation"].as_str()?)?;
+                    let peer = row["sender"].as_str()?;
+                    let name = ding_display_name(&json!(name), peer)?;
+                    let key = avatar_key(id, root, profile, peer);
+                    seen
+                        .insert(key.clone())
+                        .then(|| (key, peer.to_owned(), name))
+                })
+                .filter(|(key, _, _)| {
+                    inner.dingtalk_avatars.get(key).is_none_or(|(url, time)| {
+                        now_ms() - *time >= if url.is_some() { 21_600_000 } else { 900_000 }
+                    })
+                })
+                .collect();
+            if targets.is_empty() {
+                return;
+            }
+            inner.metadata_reads.insert(pending.clone());
+            (pending, targets)
+        };
+        let service = Arc::clone(self);
+        let (id, root, profile) = (id.to_owned(), root.to_owned(), profile.to_owned());
+        tokio::spawn(async move {
+            for (key, peer, name) in targets {
+                let Ok(_permit) = service.metadata_gate.acquire().await else {
+                    break;
+                };
+                if !still_bound(&service.lock(), &id, &root, &profile) {
+                    break;
+                }
+                let url = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    super::dingtalk_avatar::lookup(&root, &profile, &peer, &name),
+                )
+                .await
+                .ok()
+                .flatten();
+                let mut inner = service.lock();
+                if !still_bound(&inner, &id, &root, &profile) {
+                    break;
+                }
+                let cached = inner.dingtalk_avatars.get(&key);
+                let changed =
+                    url.is_some() && cached.and_then(|(url, _)| url.as_ref()) != url.as_ref();
+                let url = url.or_else(|| cached.and_then(|(url, _)| url.clone()));
+                if cached.is_none() && inner.dingtalk_avatars.len() >= 1000 {
+                    if let Some(oldest) = inner
+                        .dingtalk_avatars
+                        .iter()
+                        .min_by_key(|(_, (_, time))| *time)
+                        .map(|(key, _)| key.clone())
+                    {
+                        inner.dingtalk_avatars.remove(&oldest);
+                    }
+                }
+                inner.dingtalk_avatars.insert(key, (url, now_ms()));
+                let owners = if changed {
+                    binding_owners(&inner, &id)
+                } else {
+                    Vec::new()
+                };
+                drop(inner);
+                service.bump_owners(owners);
+            }
+            service.lock().metadata_reads.remove(&pending);
+        });
+    }
+}
+
 /// Up to four concurrent readers share the queue. Failed lookups keep saved names.
 pub(crate) async fn warm_group_names(
     service: Arc<MessagingService>,

@@ -38,6 +38,13 @@ elif args[:2] == ['chat', '+chat-members-get']:
     target = arg('--users')
     key = 'sender:' + arg('--id') + ':' + target
     result = {'members': [{'openDingtalkId': target, 'memberEmpName': 'Resolved ' + target}]}
+elif args[:2] == ['chat', 'search-common']:
+    key = 'avatar-groups'
+    result = {'groups': [{'openConversationId': 'shared-group', 'corpId': 'corp'}]}
+elif args[:4] == ['chat', 'group', 'members', 'list-by-ids']:
+    target = arg('--users')
+    key = 'avatar:' + target
+    result = {'members': [{'openDingtalkId': target, 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'}]}
 else:
     with open(root / '.forbidden-cli', 'a') as out:
         out.write(' '.join(args[:2]) + '\n')
@@ -87,6 +94,17 @@ struct Fixture {
 
 impl Fixture {
     fn new(conversations: usize, messages_per_conversation: usize) -> Self {
+        let messages: Vec<_> = (0..conversations)
+            .flat_map(|group| (0..messages_per_conversation).map(move |index| json!({
+                "id":format!("message-{group}-{index}"),"conversation":format!("group-{group}"),
+                "sender":format!("peer-{group}"),"text":format!("message-{group}-{index}:{}","完整原文😀".repeat(1000)),
+                "time":BASE_TIME+(group*messages_per_conversation+index) as i64,"kind":"group","direction":"in"
+            })))
+            .collect();
+        Self::with_messages(messages)
+    }
+
+    fn with_messages(messages: Vec<Value>) -> Self {
         let home = std::env::temp_dir().join(format!("kp-metadata-{}", uuid::Uuid::new_v4()));
         let root = home.join("brain");
         let state = home.join("messaging");
@@ -103,13 +121,6 @@ impl Fixture {
             state.join("bindings.json"),
             json!([{"id":BINDING,"channel":"dingtalk","root":root,"profile":"corp:user","enabled":false,"agentOwner":OWNER,"agentId":PERSONA}]).to_string(),
         ).unwrap();
-        let messages: Vec<_> = (0..conversations)
-            .flat_map(|group| (0..messages_per_conversation).map(move |index| json!({
-                "id":format!("message-{group}-{index}"),"conversation":format!("group-{group}"),
-                "sender":format!("peer-{group}"),"text":format!("message-{group}-{index}:{}","完整原文😀".repeat(1000)),
-                "time":BASE_TIME+(group*messages_per_conversation+index) as i64,"kind":"group","direction":"in"
-            })))
-            .collect();
         std::fs::write(
             state.join("inbox.json"),
             json!({BINDING:{"messages":messages,"paused":[],"read":{}}}).to_string(),
@@ -231,6 +242,44 @@ impl Drop for Fixture {
         // On a failed assertion keep the fake executable/env in place until this
         // test's Tokio runtime drops all workers. Never fall through to real DWS.
     }
+}
+
+#[tokio::test]
+async fn direct_avatar_arrives_in_the_list_without_waiting_or_using_the_local_sender() {
+    let _env = CLI_ENV.lock().await;
+    let mut f = Fixture::with_messages(vec![
+        json!({"id":"in","kind":"direct","direction":"in","conversation":"direct","sender":"peer",
+            "senderName":"同事","time":BASE_TIME,"text":"你好"}),
+        json!({"id":"out","kind":"direct","direction":"out","conversation":"direct","sender":"user",
+            "time":BASE_TIME+1,"text":"收到"}),
+    ]);
+    let before = f.fast_named("").await;
+    assert!(before["conversations"][0].get("avatarUrl").is_none());
+    assert_eq!(before["conversations"][0]["last"]["id"], "out");
+    f.wait_calls(1).await;
+    assert_eq!(f.fast_named("").await, before);
+    f.release();
+    let with_avatar = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let view = f.cached("").await;
+            if !view["conversations"][0]["avatarUrl"].is_null() {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("avatar should arrive after the exact member lookup");
+    let mut expected = before;
+    expected["conversations"][0]["avatarUrl"] =
+        json!("https://static.dingtalk.com/media/lALPAAAAAAAAAAfNASzMeA_120_300.png_80x80q90.jpg");
+    assert_eq!(with_avatar, expected);
+    assert_eq!(
+        f.counters()["calls"],
+        json!({"avatar-groups":1,"avatar:peer":1})
+    );
+    assert_eq!(f.fast_named("").await, expected);
+    f.close().await;
 }
 
 #[tokio::test]

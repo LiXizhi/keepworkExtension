@@ -21,6 +21,7 @@
 
 mod cli;
 mod dingtalk;
+mod dingtalk_avatar;
 mod dingtalk_quote;
 mod enterprise;
 mod feishu;
