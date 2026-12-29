@@ -948,6 +948,7 @@ pub(crate) async fn dingtalk_send(
     id: &str,
     text: &str,
     auto_reply: bool,
+    ai_tag: bool,
 ) -> Result<Option<String>, MessageError> {
     let parts = ding_reply_parts(text, auto_reply);
     let mut native_reply = auto_reply && target.kind != "direct";
@@ -983,44 +984,37 @@ pub(crate) async fn dingtalk_send(
                 Err(error) => return Err(MessageError::bad(error.message)),
             }
         }
-        let args = if target.kind == "direct" {
-            vec![
-                "chat".to_string(),
-                "+messages-send".to_string(),
-                "--as".into(),
-                "user".into(),
-                "--open-dingtalk-id".into(),
-                target.sender.clone(),
-                "--text".into(),
-                part.clone(),
-                "--idempotency-key".into(),
-                format!("{id}-{index}"),
-                "--profile".into(),
-                profile.to_string(),
-                "-f".into(),
-                "json".into(),
-                "--yes".into(),
-            ]
+        let (destination_flag, destination) = if target.kind == "direct" {
+            ("--open-dingtalk-id", &target.sender)
         } else {
-            vec![
-                "chat".to_string(),
-                "+messages-send".to_string(),
-                "--as".into(),
-                "user".into(),
-                "--group".into(),
-                target.conversation.clone(),
-                "--text".into(),
-                part.clone(),
-                "--idempotency-key".into(),
-                format!("{id}-{index}"),
-                "--profile".into(),
-                profile.to_string(),
-                "-f".into(),
-                "json".into(),
-                "--yes".into(),
-            ]
+            ("--group", &target.conversation)
         };
-        let receipt = dingtalk_call_checked(root, &args).await?;
+        let mut args = vec![
+            "chat".into(),
+            "+messages-send".into(),
+            "--as".into(),
+            "user".into(),
+            destination_flag.into(),
+            destination.clone(),
+            "--text".into(),
+            part.clone(),
+            "--idempotency-key".into(),
+            format!("{id}-{index}"),
+            "--profile".into(),
+            profile.into(),
+            "-f".into(),
+            "json".into(),
+            "--yes".into(),
+        ];
+        if !ai_tag {
+            args.push("--ai-tag=false".into());
+        }
+        let receipt = match dingtalk_call_checked(root, &args).await {
+            Err(error) if index > 0 && error.message == super::cli::AI_TAG_UNSUPPORTED => {
+                return Err(unknown_delivery());
+            }
+            result => result?,
+        };
         if parts.len() == 1 {
             let (task, mut remote, _) = super::image_reply::receipt_ids(
                 &receipt, &target.conversation, false, 0, false,

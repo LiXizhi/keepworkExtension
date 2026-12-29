@@ -384,8 +384,8 @@ test('WeChat visible history cannot silently enable automatic replies',async()=>
   }
 });
 
-test('Windows WeChat quick connect requires a fresh trusted channel click', async () => {
-  const ui = renderer('rust','win32',false,false,{crypto,entryUrl});
+for (const platform of ['win32', 'darwin']) test(`${platform} WeChat connect and submit each require a fresh trusted click`, async () => {
+  const ui = renderer('rust',platform,false,false,{crypto,entryUrl});
   const button = ui.document.createElement('button');
   button.closest = selector => selector.includes('data-wechat-connect') ? button : null;
   ui.document.body.appendChild(button);

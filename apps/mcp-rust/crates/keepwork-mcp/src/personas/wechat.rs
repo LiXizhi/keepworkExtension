@@ -944,6 +944,8 @@ impl PersonaWechat {
         }) {
             view["windowsDraftFillVersion"] = json!(1);
             view["draftSession"] = json!(b.draft_session);
+            view["wechatCacheVersion"] = json!(1);
+            view["wechatCacheRevision"] = json!(b.directory.cache_revision.to_string());
             view["windowsTargetDraftGranted"] = json!(b.window.target_draft_version == Some(1));
             if self.click_key.is_some() && b.snapshot.status == PREVIEW_ONLY && b.window.target_draft_version == Some(1) {
                 view["windowsSubmitTextVersion"] = json!(1);
@@ -1998,6 +2000,13 @@ impl PersonaWechat {
         self.ensure_native(&mut self.lock())?;
         let select = match input["action"].as_str() {
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+            Some("clear-wechat-cache") => {
+                if !still_exists() {
+                    return Err(PersonaError::bad(CHANGED));
+                }
+                return self.clear_wechat_cache(owner, id, input);
+            }
+            #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
             Some("read-visual-chat" | "watch-visual-chat" | "stop-visual-chat") => {
                 return self.visual_action(owner,id,input,still_exists).await;
             }
@@ -2597,10 +2606,16 @@ impl PersonaWechat {
             )
             .await;
         let snapshot: Snapshot = read
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_else(|| Snapshot {
-                status: "暂时无法读取所选微信窗口，请打开微信主窗口后重新检查".into(),
+            .and_then(|v| {
+                serde_json::from_value(v)
+                    .map_err(|_| PersonaError::bad("微信窗口识别结果无效，请刷新重试。"))
+            })
+            .unwrap_or_else(|error| Snapshot {
+                status: if self.mac {
+                    error.message
+                } else {
+                    "暂时无法读取所选微信窗口，请打开微信主窗口后重新检查".into()
+                },
                 expired: false,
                 rows: None,
                 notice: None,
@@ -2648,6 +2663,7 @@ impl PersonaWechat {
             }
             binding.snapshot = snapshot;
             binding.checked = now_ms();
+            binding.directory.cache_revision = uuid::Uuid::new_v4();
             return Ok(self.view_locked(&mut state, owner, id));
         }
         state.binding = Some(Binding {

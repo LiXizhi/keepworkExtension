@@ -109,7 +109,7 @@ impl Fixture {
             })
             .find(|version| version.starts_with("0.10."))
             .expect("the main crate has already downloaded its locked sha2 dependency");
-        fs::write(crate_dir.join("Cargo.toml"), format!("[package]\nname = \"build-provenance-fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\nbuild = false\n[[bin]]\nname = \"build-script-under-test\"\npath = \"build.rs\"\n[dependencies]\nsha2 = \"={sha2_version}\"\n")).unwrap();
+        fs::write(crate_dir.join("Cargo.toml"), format!("[package]\nname = \"build-provenance-fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\nbuild = false\n[[bin]]\nname = \"build-script-under-test\"\npath = \"build.rs\"\n[dependencies]\nsha2 = \"={sha2_version}\"\ncc = \"1\"\n")).unwrap();
         fs::write(crate_dir.join("build.rs"), BUILD_SCRIPT).unwrap();
         fs::write(crate_dir.join("src/build_timestamp.rs"), BUILD_TIMESTAMP).unwrap();
         fs::write(

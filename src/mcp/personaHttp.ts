@@ -91,7 +91,9 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
             case 'channel-login':{const agent=personas.read(owner,id);if(input.switchFromRoot !== undefined) await messaging.switchChannel('dingtalk',String(input.root||agent.root||''),String(input.switchFromRoot));send(200,await messaging.loginAgent(owner,id,String(input.root||agent.root||''),agent.prompt));return;}
             case 'bind':{const result=messaging.bindAgent(owner,id,input.binding);messaging.setAgentPrompt(owner,id,personas.read(owner,id).prompt);send(200,result);return;}
             case 'inbox':send(200,await messaging.inboxActionRequest(owner,id,input.binding,input.conversation||'',input.action,input.syncRemote));return;
-            case 'reply':send(200,await messaging.manualReply(owner,id,input.binding,input.conversation,input.requestId,input.text));return;
+            case 'reply':
+            case 'reply-untagged':
+                send(200,await messaging.manualReply(owner,id,input.binding,input.conversation,input.requestId,input.text,true,action!=='reply-untagged'));return;
             case 'inbox-images':send(200,await messaging.inboxImages(owner,id,input.binding,input.conversation,input.messageId));return;
             case 'reply-image':send(200,await messaging.manualImageReply(owner,id,input.binding,input.conversation,input.requestId,input.image));return;
             case 'channel-start':messaging.assertAgentBinding(owner,id,input.binding);await messaging.start(input.binding);send(200,{ok:true});return;

@@ -57,6 +57,58 @@ static NSArray *discover(void){
     return list;
 }
 
+static id axAttribute(id element, CFStringRef attribute) {
+    if (!element) return nil;
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)element, attribute, &value) != kAXErrorSuccess) return nil;
+    return CFBridgingRelease(value);
+}
+
+static BOOL axElement(id value) {
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXUIElementGetTypeID();
+}
+
+static CGRect axFrame(id element) {
+    id position = axAttribute(element, kAXPositionAttribute);
+    id size = axAttribute(element, kAXSizeAttribute);
+    CGRect frame = CGRectZero;
+    if (!position || !size ||
+        CFGetTypeID((__bridge CFTypeRef)position) != AXValueGetTypeID() ||
+        CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID() ||
+        !AXValueGetValue((__bridge AXValueRef)position, kAXValueCGPointType, &frame.origin) ||
+        !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &frame.size)) return CGRectNull;
+    return frame;
+}
+
+static BOOL axCanPress(id button) {
+    CFArrayRef actions = NULL;
+    if (AXUIElementCopyActionNames((__bridge AXUIElementRef)button, &actions) != kAXErrorSuccess) return NO;
+    NSArray *names = CFBridgingRelease(actions);
+    return [names containsObject:(__bridge NSString *)kAXPressAction];
+}
+
+// NSTextView can expose a writable AXValue without an AXEnabled attribute.
+// An explicit disabled state or a failed query must still stop the operation.
+static BOOL axEditorEnabled(AXUIElementRef editor) {
+    CFTypeRef flag = NULL;
+    AXError status = AXUIElementCopyAttributeValue(editor, kAXEnabledAttribute, &flag);
+    if (status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue) return YES;
+    id enabled = CFBridgingRelease(flag);
+    return status == kAXErrorSuccess && [enabled isEqual:@YES];
+}
+
+// OCR crops and the point-sized pixel buffer share the same window origin.
+// At 1x, the default leaves three quarters of a 2x output surface blank.
+static SCStreamConfiguration *windowCaptureConfig(CGSize size) API_AVAILABLE(macos(14.0)) {
+    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+    cfg.showsCursor = NO;
+    cfg.ignoreShadowsSingleWindow = YES;
+    cfg.width = (NSUInteger)size.width * 2;
+    cfg.height = (NSUInteger)size.height * 2;
+    cfg.scalesToFit = YES;
+    return cfg;
+}
+
 @interface KWChatWindow : NSObject
 @property(nonatomic,strong) NSRunningApplication *app;
 @property(nonatomic) CGWindowID wid;
@@ -77,14 +129,13 @@ static NSArray *discover(void){
     CGWindowID wanted=_wid;
     pid_t pid=_app.processIdentifier;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *error){
+        if (error) { dispatch_semaphore_signal(sem); return; }
         for(SCWindow *win in content.windows){
             if(win.windowID!=wanted || win.owningApplication.processID!=pid || win.windowLayer!=0)continue;
             rect=win.frame;
             if(rect.size.width<600 || rect.size.height<380 || rect.size.width*rect.size.height>10000000)break;
             SCContentFilter *filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:win];
-            SCStreamConfiguration *cfg=[SCStreamConfiguration new];
-            cfg.showsCursor=NO;cfg.width=(NSUInteger)rect.size.width*2;cfg.height=(NSUInteger)rect.size.height*2;
-            cfg.ignoreShadowsSingleWindow=YES;
+            SCStreamConfiguration *cfg=windowCaptureConfig(rect.size);
             [SCScreenshotManager captureImageWithFilter:filter configuration:cfg completionHandler:^(CGImageRef image,NSError *err){
                 if(image && !err)img=CFBridgingRelease(CGImageRetain(image));
                 dispatch_semaphore_signal(sem);
@@ -164,7 +215,9 @@ static NSArray *discover(void){
 }
 - (NSArray *)rows {
     NSMutableArray *rows=[NSMutableArray array];
-    NSArray *lines=[self ocr:CGRectMake(99,51,_edge-103,MIN(_h-52,405))];
+    // Keep the avatar out of Vision's text region. At 1x even a narrow strip
+    // can merge with the title and leave only the message preview.
+    NSArray *lines=[self ocr:CGRectMake(110,51,_edge-114,MIN(_h-52,405))];
     for(NSUInteger i=0;i<lines.count && rows.count<5;i++){
         NSDictionary *line=lines[i];
         int x=[line[@"x"] intValue],y=[line[@"y"] intValue];
@@ -178,6 +231,20 @@ static NSArray *discover(void){
             if(delta>12 && abs([next[@"x"] intValue]-x)<10){
                 preview=next[@"text"];i=j;break;
             }
+        }
+        // A lone left-aligned line may be a preview whose title was missed.
+        // Accept a single-line row only alongside a right-aligned time label.
+        if (!preview.length) {
+            BOOL aligned = NO;
+            for (NSDictionary *other in lines) {
+                int right = [other[@"x"] intValue];
+                if (right > MAX(x + 50, _edge - 90) && abs([other[@"y"] intValue] - y) <= 5 &&
+                    [other[@"height"] doubleValue] <= 15 && [other[@"text"] length] <= 12) {
+                    aligned = YES;
+                    break;
+                }
+            }
+            if (!aligned) continue;
         }
         name=[name stringByReplacingOccurrencesOfString:@"\\s+(?:\\d{1,2}[:：]\\d{2}|昨天|星期[一二三四五六日天])$" withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0,name.length)];
         int avatar=x-30,cy=y+9;
@@ -220,14 +287,18 @@ static NSArray *discover(void){
     }
     return NO;
 }
-- (BOOL)click:(CGPoint)point {
-    if(![self front] || point.x<=0 || point.x>=_w || point.y<=0 || point.y>=_h)return NO;
-    point.x+=_frame.origin.x;point.y+=_frame.origin.y;
+- (BOOL)ownsScreenPoint:(CGPoint)point {
+    if (![self front] || !CGRectContainsPoint(_frame, point)) return NO;
     for(NSDictionary *e in windows()){
         if(!CGRectContainsPoint(bounds(e),point))continue;
-        if([e[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]!=_wid)return NO;
-        break;
+        return [e[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == _wid;
     }
+    return NO;
+}
+- (BOOL)click:(CGPoint)point {
+    if(point.x<=0 || point.x>=_w || point.y<=0 || point.y>=_h)return NO;
+    point.x+=_frame.origin.x;point.y+=_frame.origin.y;
+    if (![self ownsScreenPoint:point]) return NO;
     CGEventRef down=CGEventCreateMouseEvent(NULL,kCGEventLeftMouseDown,point,kCGMouseButtonLeft);
     CGEventRef up=CGEventCreateMouseEvent(NULL,kCGEventLeftMouseUp,point,kCGMouseButtonLeft);
     BOOL ok=down && up && [self front];
@@ -322,9 +393,123 @@ static NSArray *discover(void){
         !(CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)&
           (kCGEventFlagMaskCommand|kCGEventFlagMaskControl|kCGEventFlagMaskAlternate|kCGEventFlagMaskShift));
 }
+
+// Limit AX hit testing to the editor and button in the verified chat. A label
+// inside the button or a text node inside the editor can be the deepest hit.
+- (id)controlAt:(CGPoint)point button:(BOOL)button unsupported:(BOOL *)unsupported {
+    if (unsupported) *unsupported = NO;
+    point.x += _frame.origin.x;
+    point.y += _frame.origin.y;
+    if (![self ownsScreenPoint:point]) return nil;
+    pid_t pid = _app.processIdentifier;
+    id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!application) return nil;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)application, 0.3);
+    id window = axAttribute(application, kAXFocusedWindowAttribute);
+    if (!axElement(window)) {
+        if (unsupported) *unsupported = YES;
+        return nil;
+    }
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)window, 0.3);
+    if (!CGRectEqualToRect(axFrame(window), _frame)) return nil;
+    AXUIElementRef hit = NULL;
+    AXError status = AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)application, point.x, point.y, &hit);
+    if (status != kAXErrorSuccess) {
+        if (unsupported) *unsupported = status == kAXErrorNoValue || status == kAXErrorNotImplemented;
+        return nil;
+    }
+    id element = CFBridgingRelease(hit);
+    for (int depth = 0; depth < 4 && axElement(element); depth++) {
+        AXUIElementRef ref = (__bridge AXUIElementRef)element;
+        AXUIElementSetMessagingTimeout(ref, 0.3);
+        pid_t owner = 0;
+        if (AXUIElementGetPid(ref, &owner) != kAXErrorSuccess || owner != pid) return nil;
+        NSString *role = axAttribute(element, kAXRoleAttribute);
+        BOOL isButton = [role isEqual:@"AXButton"];
+        BOOL isEditor = [role isEqual:@"AXTextArea"] || [role isEqual:@"AXTextField"];
+        if (isButton || isEditor) {
+            CGRect rect = axFrame(element);
+            CGRect chat = CGRectMake(_frame.origin.x + _edge, _frame.origin.y + _editor, _w - _edge, _h - _editor);
+            if (isButton != button || ![axAttribute(element, kAXWindowAttribute) isEqual:window] ||
+                !CGRectContainsRect(chat, rect) || !CGRectContainsPoint(rect, point)) return nil;
+            if (button) {
+                NSString *label = axAttribute(element, kAXTitleAttribute);
+                if (![label isKindOfClass:NSString.class] || !label.length) label = axAttribute(element, kAXDescriptionAttribute);
+                if (![label isEqual:@"发送"] && ![label isEqual:@"Send"]) return nil;
+            } else {
+                NSString *subrole = axAttribute(element, kAXSubroleAttribute);
+                if ([subrole isEqual:@"AXSecureTextField"] || [subrole isEqual:@"AXSearchField"]) return nil;
+            }
+            return element;
+        }
+        if ([role isEqual:@"AXWindow"] || [role isEqual:@"AXApplication"]) break;
+        element = axAttribute(element, kAXParentAttribute);
+    }
+    if (unsupported) *unsupported = YES;
+    return nil;
+}
+
+- (BOOL)recheckChat:(NSDictionary *)packet title:(NSString *)title stamp:(NSString *)stamp API_AVAILABLE(macos(14.0)) {
+    return [self front] && [self capture] && [self layout] && [stamp isEqual:[self stamp]] &&
+        [self unique:packet] && [[self heading:packet[@"recipient"]] isEqual:title] &&
+        [self quiet:0.15] && [self front];
+}
+
+// A nil result allows the clipboard path only before attempting an AX edit.
+- (NSDictionary *)applyControls:(NSDictionary *)packet title:(NSString *)title stamp:(NSString *)stamp
+                          empty:(BOOL)empty API_AVAILABLE(macos(14.0)) {
+    BOOL sending = [packet[@"action"] isEqual:@"submit-target-text"];
+    NSString *body = packet[@"text"];
+    CGPoint input = CGPointMake((_edge + _w) / 2, (_editor + _h) / 2);
+    BOOL unsupported = NO;
+    id field = [self controlAt:input button:NO unsupported:&unsupported];
+    if (!field) return unsupported ? nil : blocked();
+    id draft = axAttribute(field, kAXValueAttribute);
+    if (![draft isKindOfClass:NSString.class]) return nil;
+    AXUIElementRef editor = (__bridge AXUIElementRef)field;
+    if (!axEditorEnabled(editor)) return blocked();
+    if (empty && [draft length]) return blocked();
+    if (!empty && (!sending || ![draft isEqual:body])) return blocked();
+    Boolean writable = false;
+    if (AXUIElementIsAttributeSettable(editor, kAXValueAttribute, &writable) != kAXErrorSuccess || !writable) return nil;
+    id button = nil;
+    if (sending) {
+        button = [self controlAt:[self sendPoint:!empty] button:YES unsupported:&unsupported];
+        if (!button) return unsupported ? nil : blocked();
+        if (!axCanPress(button)) return nil;
+    }
+    if (empty) {
+        if (![self recheckChat:packet title:title stamp:stamp] || ![self emptyEditor] ||
+            ![[self controlAt:input button:NO unsupported:NULL] isEqual:field] ||
+            !axEditorEnabled(editor) || ![axAttribute(field, kAXValueAttribute) isEqual:@""] ||
+            ![self quiet:0.15] || ![self front]) return blocked();
+        if (AXUIElementSetAttributeValue(editor, kAXValueAttribute, (__bridge CFStringRef)body) != kAXErrorSuccess) return blocked();
+        usleep(180000);
+    }
+    if (![self recheckChat:packet title:title stamp:stamp] ||
+        ![[self controlAt:input button:NO unsupported:NULL] isEqual:field] ||
+        ![axAttribute(field, kAXValueAttribute) isEqual:body]) return blocked();
+    if (!sending) return @{@"state":@"filled"};
+    CGPoint send = [self sendPoint:YES];
+    if (!send.x || ![[self controlAt:send button:YES unsupported:NULL] isEqual:button] ||
+        ![axAttribute(button, kAXEnabledAttribute) isEqual:@YES] ||
+        ![axAttribute(field, kAXValueAttribute) isEqual:body] || ![self quiet:0.15] || ![self front]) return blocked();
+    // The provider may time out after dispatch. Never retry with a mouse click.
+    AXError result = AXUIElementPerformAction((__bridge AXUIElementRef)button, kAXPressAction);
+    if (result == kAXErrorSuccess) {
+        usleep(400000);
+        if ([self front] && [self capture] && [self layout] && [self emptyEditor] &&
+            [[self heading:packet[@"recipient"]] isEqual:title] &&
+            [[self controlAt:input button:NO unsupported:NULL] isEqual:field] &&
+            [axAttribute(field, kAXValueAttribute) isEqual:@""]) return @{@"state":@"submitted"};
+    }
+    return @{@"state":@"unknown"};
+}
+
 - (NSDictionary *)act:(NSDictionary *)p API_AVAILABLE(macos(14.0)) {
     NSString *op=p[@"action"],*name=p[@"recipient"],*body=p[@"text"];
-    if(![self capture] || ![self layout])return fail(@"请打开 Mac 微信主窗口并展开会话列表");
+    if(![self capture])return fail(@"无法截取微信窗口，请将微信主窗口移到当前桌面并取消最小化，再点刷新。");
+    if(![self layout])return fail(@"未识别到微信会话列表，请展开左侧会话列表并放大窗口，再点刷新。");
     if([op isEqual:@"read"]){
         NSArray *rows=[self rows];
         return @{@"status":@"仅可预览会话",@"rows":rows,@"notice":rows.count?@"可按会话读取当前可见的文字，识别结果可能有误。":@"未识别到微信会话，请展开会话列表。"};
@@ -337,8 +522,8 @@ static NSArray *discover(void){
     NSString *expected=p[@"expectedStamp"];
     BOOL automatic=expected || [p[@"observeOnly"] boolValue];
     if(!automatic && !_app.active){
-        [_app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-        usleep(350000);
+        [_app activateWithOptions:0];
+        for (int i = 0; i < 20 && _live(_flag) && ![self front]; i++) usleep(50000);
     }
     if((!reading || automatic) && ![self front])return blocked();
     NSString *title=[self heading:name];
@@ -350,6 +535,7 @@ static NSArray *discover(void){
         title=[self heading:name];
     }
     if(!title)return fail(@"不能确认微信聊天标题");
+    if(!_editor)return fail(@"未识别到微信输入框，请使用浅色模式并展开聊天输入区。");
     if(reading){
         NSDictionary *result=[self bubbles:![title isEqual:name]];
         if(![self capture] || ![self layout] || ![[self stamp] isEqual:result[@"stamp"]] ||
@@ -360,6 +546,9 @@ static NSArray *discover(void){
     if(!stamp || (expected && (![expected isEqual:stamp] || ![self quiet:3] || ![self emptyEditor])))return blocked();
     BOOL empty=[self emptyEditor];
     if(!empty && (!sending || [self sendPoint:YES].x==0))return blocked();
+    NSDictionary *result = [self applyControls:p title:title stamp:stamp empty:empty];
+    if (result) return result;
+    if (![self recheckChat:p title:title stamp:stamp] || empty != [self emptyEditor]) return blocked();
     CGPoint input=CGPointMake((_edge+_w)/2,_editor+26);
     if(![self front] || ![self click:input])return blocked();
     usleep(100000);

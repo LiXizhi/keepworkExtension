@@ -1504,7 +1504,19 @@ async fn feishu_manual_delivery_requires_proof_and_never_resends_unknown() {
         run.binding.agent_id = Some("default-persona".into());
         inner.inbox.entry("binding".into()).or_default().messages.push(json!({"conversation":"oc_g","kind":"group","time":now_ms(),"id":"om_in","sender":"peer","direction":"in"}));
     }
-    let send = |key| svc.manual_reply("owner", "default-persona", "binding", "oc_g", key, key);
+    let send = |key| {
+        svc.manual_reply(
+            "owner",
+            "default-persona",
+            "binding",
+            "oc_g",
+            InboxTextReply {
+                request_id: key,
+                text: key,
+                ai_tag: true,
+            },
+        )
+    };
     let fake = |args: &[String]| {
         if args[0] == "auth" {
             return json!({"appId":"corp","identities":{"user":{"openId":"user","verified":true,"available":true,"status":"ready"}}});
@@ -3008,6 +3020,7 @@ async fn dingtalk_live_quote_in_authorized_group() {
             &message,
             &key,
             &format!("【AI 代答】{answer}"),
+            true,
             true,
         )
         .await

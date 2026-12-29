@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { configValue, confined, defaultMessageConfig, DEFAULT_PROMPT, digestMessage, dingTalkMessageId, dingTalkGroupAddress, dingTalkAddressedToSelf, incoming, Incoming, knowledgeContext, knowledgeDirectory, MessageConfig, readRules, RULE_DIR, trigger, conversationContext, automatedText, validDingTalkGroupTarget, quotedReplyContext } from './messagingPolicy';
 import { FeishuDelivery, feishuIdentity, pollFeishu, feishuConversation, feishuGroups, feishuNickname, setFeishuNickname, feishuGroupName, feishuSenderName, readFeishuHistory } from './messagingFeishu';
-import { DingTalkDelivery, DwsError, dws, listenDws, loginDws, dingtalkConversation, dingtalkQuote, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName, parseDingTalkContacts, deliverDingTalkContact } from './messagingDingtalk';
+import { DingTalkDelivery, DwsError, UnsupportedAiTag, AI_TAG_UNSUPPORTED, dws, listenDws, loginDws, dingtalkConversation, dingtalkQuote, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName, parseDingTalkContacts, deliverDingTalkContact } from './messagingDingtalk';
 import { replyImageCapability, ReplyImageMetadata, parseReplyImage, stageReplyImage, saveReplyImageLedger, imageSendReceipt, imageReceiptIds, coalesceImageEchoes } from './messagingImage';
 import { AnswerInput, BeforeSubmission, messagingExecutorChoice, restrictedCliAnswer, MessagingWorkers } from './messagingExecutor';
 import { MessagingNicknames, NicknameTarget, nicknameKey } from './messagingNicknames';
@@ -880,7 +880,7 @@ export class MessagingService {
                 if(cursor && cursor!=='-'){rows.splice(0,i);boundary=true;break;}
             }
             return {name:this.inboxName(owner,agentId,id,conversation),messages:rows,before:rows.length===50||boundary?rows[0].time:null,
-                paused:box.paused.includes(conversation),...((this.get(id).binding.channel||'dingtalk')==='dingtalk'?{replyImage:replyImageCapability}:{})};
+                paused:box.paused.includes(conversation),...(channel==='dingtalk'?{replyImage:replyImageCapability,dingtalkInboxAiTagVersion:1}:{})};
         }
         const scope=this.inboxScope(owner,agentId,id);const ids=[...new Set([...(scope||[]),...messages.map(m=>m.conversation)])];return {conversations:ids.map(key=>({id:key,name:this.inboxName(owner,agentId,id,key),last:messages.filter(m=>m.conversation===key).at(-1),unread:messages.filter(m=>m.conversation===key&&this.inboxUnread(owner,agentId,id,m)).length,paused:box.paused.includes(key)}))};
     }
@@ -961,15 +961,18 @@ export class MessagingService {
         else if(action==='clear')box.messages=box.messages.filter(m=>conversation&&m.conversation!==conversation);
         else if(action==='pause')this.pauseConversation(r,conversation);
         else if(action==='resume'){box.paused=box.paused.filter(x=>x!==conversation);}else throw Error('Unknown inbox action');this.saveInbox();this.persist(r);return {ok:true};}
-    async manualReply(owner:string,agentId:string,id:string,conversation:string,requestId:string,text:string,takeover=true){this.assertAgentBinding(owner,agentId,id);if(!/^[\w-]{1,160}$/.test(requestId)||!text.trim()||text.length>60000)throw Error('Invalid reply');const box=this.box(id);const previous=box.messages.find(m=>m.id===requestId&&m.direction==='out');if(previous)return previous;if(box.sends?.[requestId])return {id:requestId,state:box.sends[requestId]};
+    async manualReply(owner:string,agentId:string,id:string,conversation:string,requestId:string,text:string,takeover=true,aiTag=true){this.assertAgentBinding(owner,agentId,id);if(!/^[\w-]{1,160}$/.test(requestId)||!text.trim()||text.length>60000)throw Error('Invalid reply');
+        const r=this.get(id);
+        if(!aiTag && (r.binding.channel||'dingtalk')!=='dingtalk')throw Object.assign(Error('此渠道不支持钉钉 AI 发送标记'),{code:'UNSUPPORTED_FEATURE'});
+        const box=this.box(id);const previous=box.messages.find(m=>m.id===requestId&&m.direction==='out');if(previous)return previous;if(box.sends?.[requestId])return {id:requestId,state:box.sends[requestId]};
         const scope=this.inboxScope(owner,agentId,id);if(scope&&!scope.has(conversation))throw Error('群聊未分配给此智能体');
         const target:Incoming|undefined=[...box.messages].reverse().find(m=>m.conversation===conversation&&m.direction==='in')||(scope?.has(conversation)?{id:requestId,conversation,sender:'',text:'',time:Date.now(),kind:'group'}:undefined);if(!target)throw Error('请选择已有会话');if(takeover)this.inboxAction(owner,agentId,id,conversation,'pause');
         const row:InboxMessage={...target,id:requestId,text,time:Date.now(),direction:'out',state:'sending'};
         delete row.remoteEvent;delete row.remoteMessageId;delete row.remoteConversationId;delete row.remoteTaskId;
         delete row.feishuImageKeys;delete row.feishuType;delete row.feishuLink;
-        box.messages.push(row);(box.sends||={})[requestId]='unknown';this.saveInbox();const r=this.get(id);
+        box.messages.push(row);(box.sends||={})[requestId]='unknown';this.saveInbox();
         try{
-            const remote=await this.delivery(r).send(target,requestId,text,false);
+            const remote=await this.delivery(r).send(target,requestId,text,false,undefined,aiTag);
             if(r.binding.channel==='feishu' && typeof remote==='string')row.remoteMessageId=remote;
             if(remote&&typeof remote==='object'){
                 Object.assign(row,remote);
@@ -978,8 +981,10 @@ export class MessagingService {
             }
             row.state='sent';
         }catch(error:any){
-            row.state=r.binding.channel==='feishu' && error?.notSent===true?'failed':'unknown';
-            if(r.binding.channel==='feishu')row.error=error?.message||'飞书发送结果待核实';
+            const tagUnsupported=error instanceof UnsupportedAiTag;
+            row.state=tagUnsupported || (r.binding.channel==='feishu' && error?.notSent===true)?'failed':'unknown';
+            if(tagUnsupported)row.error=AI_TAG_UNSUPPORTED;
+            else if(r.binding.channel==='feishu')row.error=error?.message||'飞书发送结果待核实';
             if(r.binding.channel==='feishu' && error?.feishuExternalDenied===true){
                 row.feishuExternalDenied=true;
                 this.pauseConversation(r,conversation);
@@ -1039,15 +1044,18 @@ export class MessagingService {
             r.queues.delete(conversation);
             try{
                 const result=await dws(['chat','+messages-send','--as','user',...(target.kind==='direct'?['--open-dingtalk-id',target.sender]:['--group',conversation]),
-                    '--msg-type','file','--file',staged.relative,'--idempotency-key',`${requestId}-image`,'--profile',profile,'-f','json','--yes'],root);
+                    '--msg-type','file','--file',staged.relative,'--idempotency-key',`${requestId}-image`,'--profile',profile,'-f','json','--yes','--ai-tag=false'],root);
                 row.state=imageSendReceipt(result)?'sent':'unknown';
                 Object.assign(row,imageReceiptIds(result,conversation,false,0,row.kind==='direct'&&conversation===row.sender));
-            }catch(error){row.state=error instanceof DwsError&&!error.uncertain?'failed':'unknown';}
+            }catch(error){
+                row.state=error instanceof DwsError&&!error.uncertain?'failed':'unknown';
+                if(error instanceof UnsupportedAiTag)row.error=AI_TAG_UNSUPPORTED;
+            }
             try{saveReplyImageLedger(this.home,this.inbox);}catch{/* the pre-send no-replay record remains durable */}
             // Metadata lookup is read-only and bounded; an older CLI must not turn an accepted send into a failure.
             if(row.remoteTaskId&&!row.remoteMessageId)await this.resolveImageTask(r,row);
             box.messages=coalesceImageEchoes(box.messages);
-            if(row.state==='failed')row.error='钉钉拒绝发送图片附件，请检查登录与权限后重试';
+            if(row.state==='failed')row.error||='钉钉拒绝发送图片附件，请检查登录与权限后重试';
             else if(row.state==='unknown')row.error='发送结果未知，请在钉钉核实，勿重复发送';
             box.sends[requestId]=row.state;
             // A failed final write leaves the durable pre-send unknown receipt, never a replayable gap.

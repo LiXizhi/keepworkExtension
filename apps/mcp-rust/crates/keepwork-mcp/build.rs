@@ -37,7 +37,7 @@ fn source_files(directory: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.expect("source entry").path();
         if path.is_dir() {
             source_files(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else if matches!(path.extension().and_then(|s| s.to_str()), Some("rs" | "m")) {
             files.push(path);
         }
     }
@@ -70,9 +70,18 @@ fn main() {
     let mut files = Vec::new();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let file = crate_dir.join("src/personas/wechat_macos.m");
-        cc::Build::new().file(&file).flag("-fobjc-arc").flag("-fblocks").compile("wechat_macos");
-        files.push(file);
-        for framework in ["AppKit","ApplicationServices","Vision","Security","CoreGraphics"] {
+        cc::Build::new()
+            .file(&file)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("wechat_macos");
+        for framework in [
+            "AppKit",
+            "ApplicationServices",
+            "Vision",
+            "Security",
+            "CoreGraphics",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");

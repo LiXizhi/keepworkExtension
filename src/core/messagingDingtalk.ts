@@ -16,6 +16,8 @@ export function resolveDws(): string {
     throw new Error('DWS CLI unavailable; install dingtalk-workspace-cli or set KEEPWORK_DWS_PATH to its native executable');
 }
 export class DwsError extends Error { constructor(public uncertain: boolean, public detail?: any, reason = '') { super((uncertain ? 'DWS result unknown; not retried' : 'DWS rejected the operation') + (reason ? ` (${reason})` : '')); } }
+export const AI_TAG_UNSUPPORTED = '当前钉钉 CLI 不支持关闭 AI 发送标记，请更新钉钉 CLI';
+export class UnsupportedAiTag extends DwsError {}
 class UnsupportedReplySyntax extends DwsError {}
 class ReplyLookupBusy extends DwsError {}
 function retryableLookupLimit(output: string, diagnostics: string): boolean {
@@ -36,6 +38,9 @@ function retryableLookupLimit(output: string, diagnostics: string): boolean {
 // Only a CLI parser rejection proves the reply was not dispatched. In
 // particular, an API error or timeout may follow a successful write.
 function unsupportedReplySyntax(output: string): boolean {
+    return parserRejected(output, text => /^(?:Error:\s*)?(?:unknown command ["'](?:\+messages-reply|message)["'] for ["']dws chat["']|unknown command ["']reply["'] for ["']dws chat message["']|unknown flag: --(?:wait-delivery|message-id|ref-msg-id|ref-sender|uuid))\s*$/i.test(text));
+}
+function parserRejected(output: string, matches: (message: string) => boolean): boolean {
     let text = output.trim();
     try {
         const value = JSON.parse(text), error = value?.error;
@@ -44,7 +49,7 @@ function unsupportedReplySyntax(output: string): boolean {
             'messageId' in value || 'openMessageId' in value || 'openTaskId' in value) return false;
         text = error.message || '';
     } catch { /* older CLIs emit a single-line Cobra error */ }
-    return /^(?:Error:\s*)?(?:unknown command ["'](?:\+messages-reply|message)["'] for ["']dws chat["']|unknown command ["']reply["'] for ["']dws chat message["']|unknown flag: --(?:wait-delivery|message-id|ref-msg-id|ref-sender|uuid))\s*$/i.test(text);
+    return typeof text === 'string' && matches(text);
 }
 // DWS writes structured failures to stderr, sometimes after lifecycle messages.
 // Return fixed setup reasons only. CLI output can contain credentials and URLs.
@@ -76,6 +81,9 @@ export function dws(args: string[], cwd: string, timeoutMs = 45000): Promise<any
             if (reply && code != null && (code !== 0 || output.trimStart().startsWith('{')) &&
                 (unsupportedReplySyntax(output) || (!output.trim() && unsupportedReplySyntax(diagnostics))))
                 return finish(new UnsupportedReplySyntax(false));
+            if (code != null && args[0] === 'chat' && args[1] === '+messages-send' && args.at(-1) === '--ai-tag=false' &&
+                parserRejected(output.trim() || diagnostics, message => /^(?:Error: )?unknown flag: --ai-tag(?:\r?\n|$)/.test(message.trim())))
+                return finish(new UnsupportedAiTag(false));
             const setupRead = (args[0] === 'event' && args[1] === 'status') || (args[0] === 'profile' && args[1] === 'list');
             if (setupRead && code !== 0) {
                 const reason = dwsSetupFailure(diagnostics) || dwsSetupFailure(output);
@@ -289,7 +297,7 @@ export class DingTalkDelivery {
         await this.beforeSend?.();
         return dws(['chat', '+messages-update-card', '--biz-id', card, '--content', text, '--flow-status', String(status), '--profile', this.profile, '-f', 'json', '--yes'], this.root);
     }
-    async send(message: Incoming, id: string, text: string, autoReply = true, recheck?:()=>Promise<boolean>) {
+    async send(message: Incoming, id: string, text: string, autoReply = true, recheck?:()=>Promise<boolean>, aiTag = true) {
         const marker = text.match(/^【[^【】\r\n]{1,80}\s*·\s*AI】/)?.[0] || '【AI 代答】';
         const parts = text.startsWith(marker)
             ? splitReply(text.slice(marker.length), 6000 - Buffer.byteLength(marker)).map(part => marker + part)
@@ -326,7 +334,10 @@ export class DingTalkDelivery {
                     await this.beforeSend?.();
                 }
             }
-            const receipt=await dws(['chat', '+messages-send', '--as', 'user', ...(message.kind === 'direct' ? ['--open-dingtalk-id', message.sender] : ['--group', message.conversation]), '--text', part, ...options], this.root);
+            const receipt=await dws(['chat', '+messages-send', '--as', 'user', ...(message.kind === 'direct' ? ['--open-dingtalk-id', message.sender] : ['--group', message.conversation]), '--text', part, ...options, ...(aiTag ? [] : ['--ai-tag=false'])], this.root).catch(error => {
+                if (index > 0 && error instanceof UnsupportedAiTag) throw new DwsError(true);
+                throw error;
+            });
             if(parts.length===1)return imageReceiptIds(receipt,message.conversation,false,0,message.kind==='direct'&&message.sender===message.conversation);
         }
     }

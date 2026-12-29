@@ -305,7 +305,10 @@ impl Mock {
                 self.woken = true;
                 json!({"verified":true,"leftOpen":true})
             }
-            "fill-draft" | "fill-target-draft" => json!({"state":"paste-requested"}),
+            "fill-draft" | "fill-target-draft" => self
+                .receipt
+                .clone()
+                .unwrap_or_else(|| json!({"state":"paste-requested"})),
             "submit-target-text" => self.send_receipt.clone().unwrap_or_else(||json!({"state":"submitted"})),
             "send" => self.send_receipt.clone().or_else(|| self.receipt.clone()).unwrap_or_else(|| {
                 json!({
@@ -404,7 +407,32 @@ async fn target_drafts_require_an_opted_in_binding_and_a_fresh_unique_snapshot()
     assert!(f.mock.lock().unwrap().calls.iter().all(|p| p["action"] != "send"));
 }
 
-#[cfg(all(windows, not(target_vendor = "win7")))]
+#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+#[tokio::test]
+async fn mac_read_failure_disables_drafting_and_refresh_recovers_the_same_binding() {
+    let mut f = Fixture::new();
+    f.mock.lock().unwrap().snapshot["status"] = json!(PREVIEW_ONLY);
+    f.connect().await;
+    let service = Arc::get_mut(&mut f.service).unwrap();
+    service.mac = true;
+    service.lock().binding.as_mut().unwrap().window.draft_only = true;
+    let native = std::mem::replace(
+        &mut service.native,
+        Box::new(|_| Box::pin(async { Err(PersonaError::bad("未识别到微信会话列表")) })),
+    );
+    let check = json!({"action": "check-windows"});
+    let failed = f.action(check.clone()).await.unwrap();
+    assert_eq!(failed["status"], "未识别到微信会话列表");
+    assert_eq!(failed["connectionMode"], "macos");
+    assert!(failed["rows"].is_null() && failed["draftSession"].is_null());
+    Arc::get_mut(&mut f.service).unwrap().native = native;
+    let recovered = f.action(check).await.unwrap();
+    assert_eq!(recovered["status"], PREVIEW_ONLY);
+    assert_eq!(recovered["rows"][0]["name"], "合成会话");
+    assert!(recovered["draftSession"].is_string());
+}
+
+#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
 #[tokio::test]
 async fn visual_read_is_separate_from_watch_and_stops_on_session_change() {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -473,42 +501,92 @@ async fn visual_read_is_separate_from_watch_and_stops_on_session_change() {
     }
 }
 
-#[cfg(all(windows, not(target_vendor = "win7")))]
+#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
 #[tokio::test]
 async fn visual_send_requires_a_distinct_click_for_exactly_one_body_and_snapshot() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use ring::signature::{Ed25519KeyPair, KeyPair};
     let mut f = Fixture::new();
-    let key = Ed25519KeyPair::from_seed_unchecked(&[8;32]).unwrap();
-    Arc::get_mut(&mut f.service).unwrap().click_key = Some(key.public_key().as_ref().to_vec());
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let service = Arc::get_mut(&mut f.service).unwrap();
+    service.click_key = Some(key.public_key().as_ref().to_vec());
+    service.mac = cfg!(target_os = "macos");
     {
-        let mut mock=f.mock.lock().unwrap();
-        mock.selection["targetDraftVersion"]=json!(1);
-        mock.snapshot["status"]=json!(PREVIEW_ONLY);
-        mock.snapshot["rows"][0]["draftAnchor"]=json!("a".repeat(44));
+        let mut mock = f.mock.lock().unwrap();
+        mock.snapshot["status"] = json!(PREVIEW_ONLY);
+        mock.snapshot["rows"][0]["draftAnchor"] = json!("a".repeat(44));
     }
-    let s=f.action(json!({"action":"connect-windows","windowsTargetDraftVersion":1})).await.unwrap();
-    assert_eq!(s["windowsSubmitTextVersion"],1);
-    let sign=|time:i64| {
-        let data=format!("wechat-submit-v1\n{}\n{time}\nowner\npersona\n{}\n合成会话\n好的",s["draftSession"].as_str().unwrap(),s["last"]);
+    let connect = if f.service.mac {
+        f.mock.lock().unwrap().selection = json!([{"hwnd":"10","started":"222","pid":4}]);
+        let initial = f.service.view("owner", "persona");
+        let nonce = initial["connectChallenge"].as_str().unwrap();
+        let time = now_ms();
+        let message = format!("wechat-connect-v1\n{nonce}\n{time}\nowner\npersona\n");
+        json!({
+            "action":"connect-windows-direct", "choice":"", "windowsDirectConnectVersion":1,
+            "click":{"time":time,"signature":STANDARD.encode(key.sign(message.as_bytes()).as_ref())}
+        })
+    } else {
+        f.mock.lock().unwrap().selection["targetDraftVersion"] = json!(1);
+        json!({"action":"connect-windows","windowsTargetDraftVersion":1})
+    };
+    let s = f.action(connect).await.unwrap();
+    assert_eq!(
+        s["connectionMode"],
+        if f.service.mac { "macos" } else { "windows" }
+    );
+    assert_eq!(s["windowsSubmitTextVersion"], 1);
+    assert!(s["windowsSendVersion"].is_null());
+    let fill = json!({
+        "action":"fill-target-draft","windowsDraftFillVersion":1,"windowsTargetDraftVersion":1,
+        "draftSession":s["draftSession"],"snapshotTime":s["last"],"recipient":"合成会话","text":"好的"
+    });
+    f.mock.lock().unwrap().receipt = Some(json!({"state":"filled"}));
+    assert_eq!(f.action(fill.clone()).await.unwrap()["state"], "filled");
+    f.mock.lock().unwrap().receipt = Some(json!({"state":"submitted"}));
+    assert!(f.action(fill).await.is_err());
+    let sign = |time: i64| {
+        let data = format!(
+            "wechat-submit-v1\n{}\n{time}\nowner\npersona\n{}\n合成会话\n好的",
+            s["draftSession"].as_str().unwrap(),
+            s["last"]
+        );
         json!({"action":"submit-target-text","windowsSubmitTextVersion":1,"windowsDraftFillVersion":1,
             "windowsTargetDraftVersion":1,"draftSession":s["draftSession"],"recipient":"合成会话",
             "text":"好的","snapshotTime":s["last"],"click":{"time":time,"signature":STANDARD.encode(key.sign(data.as_bytes()).as_ref())}})
     };
-    let now=now_ms();
-    assert!(f.action(sign(now-16000)).await.is_err());
-    for (field,value) in [("click",Value::Null),("background",json!(true)),("text",json!("好的!")),
-        ("recipient",json!("另一个人")),("windowsSubmitTextVersion",json!(2)),("draftSession",json!("old"))] {
-        let mut req=sign(now);
-        req[field]=value;
+    let now = now_ms();
+    assert!(f.action(sign(now - 16000)).await.is_err());
+    for (field, value) in [
+        ("click", Value::Null),
+        ("background", json!(true)),
+        ("text", json!("好的!")),
+        ("recipient", json!("另一个人")),
+        ("windowsSubmitTextVersion", json!(2)),
+        ("draftSession", json!("old")),
+    ] {
+        let mut req = sign(now);
+        req[field] = value;
         assert!(f.action(req).await.is_err());
     }
-    assert_eq!(f.action(sign(now)).await.unwrap()["state"],"submitted");
+    assert_eq!(f.action(sign(now)).await.unwrap()["state"], "submitted");
     assert!(f.action(sign(now)).await.is_err());
-    f.mock.lock().unwrap().send_receipt=Some(json!({"state":"paste-requested"}));
-    assert_eq!(f.action(sign(now+1)).await.unwrap()["state"],"unknown");
-    assert!(f.action(sign(now+1)).await.is_err());
-    assert_eq!(f.mock.lock().unwrap().calls.iter().filter(|p|p["action"]=="submit-target-text").count(),2);
+    f.mock.lock().unwrap().send_receipt = Some(json!({"state":"paste-requested"}));
+    assert_eq!(f.action(sign(now + 1)).await.unwrap()["state"], "unknown");
+    assert!(f.action(sign(now + 1)).await.is_err());
+    f.mock.lock().unwrap().send_receipt = Some(json!({"state":"blocked","error":"草稿已变化"}));
+    assert_eq!(f.action(sign(now + 2)).await.unwrap()["state"], "blocked");
+    assert!(f.action(sign(now + 2)).await.is_err());
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|p| p["action"] == "submit-target-text")
+            .count(),
+        3
+    );
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1109,6 +1187,91 @@ async fn directory_stop_only_cancels_a_scan_and_releases_the_window() {
     f.action(stop).await.unwrap();
     release.send(()).unwrap();
     assert!(pending.await.unwrap().is_ok());
+}
+
+#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+#[tokio::test]
+async fn wechat_cache_cleanup_is_local_revision_bound_and_namesake_safe() {
+    for directory in [false, true] {
+        let mut f = Fixture::new();
+        let first = json!({"key":"one","name":"同名","preview":"甲","time":"11:05","pinned":false});
+        let second = json!({"key":"two","name":"同名","preview":"乙","time":"11:06","pinned":true});
+        let status = if directory { "已连接" } else { PREVIEW_ONLY };
+        f.mock.lock().unwrap().snapshot = json!({"status":status,"rows":[first,second]});
+        let mut view = f.connect().await;
+        if directory {
+            f.mock.lock().unwrap().snapshot =
+                json!({"rows":[second,first],"complete":true,"restored":true});
+            view = f.action(json!({"action":"directory-sync","confirmed":true,"directoryId":view["directoryId"]})).await.unwrap();
+        } else {
+            Arc::get_mut(&mut f.service).unwrap().mac = true;
+        }
+        assert_eq!(view["wechatCacheVersion"], 1);
+        let calls = f.mock.lock().unwrap().calls.len();
+        let mut req = json!({"action":"clear-wechat-cache","wechatCacheVersion":1,
+            "draftSession":view["draftSession"],"wechatCacheRevision":view["wechatCacheRevision"],
+            "confirmed":true,"scope":"conversation","rowIndex":if directory {0} else {1},"recipient":"同名"});
+        for (key, bad) in [
+            ("wechatCacheVersion", json!(2)),
+            ("confirmed", json!(false)),
+            ("rowIndex", json!(2)),
+            ("scope", json!("all")),
+            ("recipient", json!("其他")),
+            ("draftSession", json!("old")),
+            ("wechatCacheRevision", Value::Null),
+            ("background", json!(true)),
+        ] {
+            let mut wrong = req.clone();
+            wrong[key] = bad;
+            assert!(f.action(wrong).await.is_err());
+        }
+        assert!(f
+            .service
+            .request("other", "persona", &req, || true)
+            .await
+            .is_err());
+        assert!(f
+            .service
+            .request("owner", "other", &req, || true)
+            .await
+            .is_err());
+        assert_eq!(f.service.view("owner", "persona")["rows"], view["rows"]);
+        let reply = f.action(req.clone()).await.unwrap();
+        assert_eq!(reply["cleared"], true);
+        assert_eq!(reply["previousRevision"], view["wechatCacheRevision"]);
+        assert!(f.action(req.clone()).await.is_err());
+        let now = f.service.view("owner", "persona");
+        assert_eq!(now["rows"][0]["preview"], "甲");
+        assert_eq!(now["rows"][1]["preview"], "");
+        assert_eq!(now["rows"][1]["pinned"], true);
+        if directory {
+            assert_eq!(now["directoryRows"][0]["preview"], "");
+            assert_eq!(now["directoryRows"][1]["preview"], "甲");
+        }
+        req["scope"] = json!("message");
+        req["rowIndex"] = json!(if directory { 1 } else { 0 });
+        req["clearPreview"] = json!(false);
+        req["wechatCacheRevision"] = reply["wechatCacheRevision"].clone();
+        let single = f.action(req).await.unwrap();
+        assert_eq!(
+            f.service.view("owner", "persona")["rows"][0]["preview"],
+            "甲"
+        );
+        let mut all = json!({"action":"clear-wechat-cache","wechatCacheVersion":1,
+            "draftSession":view["draftSession"],"confirmed":true,"scope":"all",
+            "wechatCacheRevision":single["wechatCacheRevision"]});
+        let result = f.action(all.clone()).await.unwrap();
+        let clean = f.service.view("owner", "persona");
+        assert_eq!(clean["rows"][0]["preview"], "");
+        assert_eq!(clean["draftSession"], view["draftSession"]);
+        assert_eq!(clean["last"], view["last"]);
+        assert_eq!(f.mock.lock().unwrap().calls.len(), calls);
+        all["wechatCacheRevision"] = result["wechatCacheRevision"].clone();
+        f.mock.lock().unwrap().snapshot = json!({"status":status,"rows":[first]});
+        let fresh = f.action(json!({"action":"check-windows"})).await.unwrap();
+        assert_eq!(fresh["rows"][0]["preview"], "甲");
+        assert!(f.action(all).await.is_err());
+    }
 }
 
 #[tokio::test]

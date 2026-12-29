@@ -211,6 +211,9 @@ test('source fingerprints detect uncommitted Rust changes and ignore generated t
   const withDashboard = sourceFingerprint(f.rustRoot);
   f.write(path.resolve(f.rustRoot, '../../src/core/wechatWindowSend.ts'), 'updated send script\n');
   assert.notEqual(sourceFingerprint(f.rustRoot), withDashboard, 'shared WeChat changes require rebuilding the Rust binary');
+  const withWindowsSender = sourceFingerprint(f.rustRoot);
+  f.write(path.join(f.rustRoot, 'crates/keepwork-mcp/src/personas/wechat_macos.m'), '// Mac WeChat adapter\n');
+  assert.notEqual(sourceFingerprint(f.rustRoot), withWindowsSender, 'native Mac WeChat code is part of the runtime identity on all targets');
 });
 
 function treeBytes(directory) {

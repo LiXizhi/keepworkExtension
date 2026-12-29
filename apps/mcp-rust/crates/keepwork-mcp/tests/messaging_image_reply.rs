@@ -76,6 +76,10 @@ if mode == 'hold':
 if mode == 'rejected':
     print(json.dumps({'error': {'code': 'unauthorized'}}))
     raise SystemExit(2)
+if mode == 'legacy-cli' and '--ai-tag=false' in args:
+    print(json.dumps({'error': {'category': 'validation', 'reason': 'unknown_flag',
+        'message': "unknown flag: --ai-tag\nSee 'dws chat +messages-send --help' for usage."}}), file=sys.stderr)
+    raise SystemExit(3)
 if mode == 'invalid-json':
     print('not-json: remote result cannot be confirmed')
 elif mode == 'empty':
@@ -492,6 +496,10 @@ async fn file_transport_preserves_bytes_and_binding_targets_without_client_paths
         );
         assert_eq!(argument(call, "-f"), Some("json"));
         assert!(call["args"].as_array().unwrap().contains(&json!("--yes")));
+        assert!(call["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--ai-tag=false")));
         let relative = argument(call, "--file").unwrap();
         let path = Path::new(relative);
         assert!(!path.is_absolute());
@@ -809,6 +817,7 @@ async fn http_capability_image_route_and_legacy_text_preserve_existing_contracts
     assert_eq!(view["messages"][0]["conversation"], DIRECT);
     assert_eq!(view["before"], Value::Null);
     assert_eq!(view["paused"], false);
+    assert_eq!(view["dingtalkInboxAiTagVersion"], 1);
     assert_eq!(
         view["replyImage"],
         json!({"version":1,"transport":"file","maxBytes":MAX_IMAGE,"mimeTypes":["image/png","image/jpeg","image/gif","image/webp"]})
@@ -822,6 +831,7 @@ async fn http_capability_image_route_and_legacy_text_preserve_existing_contracts
     )
     .await;
     assert!(feishu.get("replyImage").is_none());
+    assert!(feishu.get("dingtalkInboxAiTagVersion").is_none());
     let image_route = format!("/agents/personas/{PERSONA}/reply-image");
     let input =
         json!({"binding":BINDING,"conversation":DIRECT,"requestId":"http-image","image":f.image()});
@@ -852,6 +862,46 @@ async fn http_capability_image_route_and_legacy_text_preserve_existing_contracts
     let calls = f.calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(argument(&calls[1], "--file"), None);
+    assert!(!calls[1]["args"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--ai-tag=false")));
+
+    let text_route = format!("/agents/personas/{PERSONA}/reply-untagged");
+    for (id, conversation, destination, flag) in [
+        ("manual-direct", DIRECT, PEER, "--open-dingtalk-id"),
+        ("manual-group", GROUP, GROUP, "--group"),
+    ] {
+        let input = json!({"binding":BINDING,"conversation":conversation,"requestId":id,
+            "text":"人工原文（AI代发）"});
+        let (status, row) = http(&state, "POST", &text_route, OWNER, Some(input.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        assert_eq!(row["state"], "sent");
+        let (_, replay) = http(&state, "POST", &text_route, OWNER, Some(input)).await;
+        assert_eq!(row, replay);
+        let calls = f.calls();
+        let call = calls.last().unwrap();
+        assert_eq!(argument(call, flag), Some(destination));
+        assert_eq!(argument(call, "--text"), Some("人工原文（AI代发）"));
+        assert_eq!(
+            argument(call, "--idempotency-key"),
+            Some(format!("{id}-0").as_str())
+        );
+        assert!(call["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--ai-tag=false")));
+    }
+    assert_eq!(f.calls().len(), 4);
+    f.mode("legacy-cli");
+    let input = json!({"binding":BINDING,"conversation":GROUP,"requestId":"older-cli",
+        "text":"人工原文"});
+    let (_, row) = http(&state, "POST", &text_route, OWNER, Some(input.clone())).await;
+    assert_eq!(row["state"], "failed");
+    assert!(row["error"].as_str().unwrap().contains("请更新钉钉 CLI"));
+    let (_, replay) = http(&state, "POST", &text_route, OWNER, Some(input)).await;
+    assert_eq!(row, replay);
+    assert_eq!(f.calls().len(), 5);
     f.assert_clean();
     f.finish(&state.messaging).await;
 }

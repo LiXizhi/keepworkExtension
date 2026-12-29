@@ -4,6 +4,12 @@ use super::*;
 use super::{dingtalk::*, feishu::*, lifecycle::*, policy::*, service::*};
 use crate::personas::{auto_reply, wechat_weather, CircleReply};
 
+pub(crate) struct InboxTextReply<'a> {
+    pub(crate) request_id: &'a str,
+    pub(crate) text: &'a str,
+    pub(crate) ai_tag: bool,
+}
+
 fn ding_guidance(brain: &str, prompt: &str) -> auto_reply::DingGuidance {
     auto_reply::DingGuidance {
         brain: brain.into(),
@@ -1423,7 +1429,7 @@ impl MessagingService {
                     }
                 }
             } else {
-                dingtalk_send(&root, &profile, &message, &receipt_id, &text, true)
+                dingtalk_send(&root, &profile, &message, &receipt_id, &text, true, true)
                     .await
                     .map(|remote| (text.clone(), remote))
             };
@@ -1886,6 +1892,7 @@ impl MessagingService {
             });
             if channel == "dingtalk" {
                 result["replyImage"] = super::image_reply::capability();
+                result["dingtalkInboxAiTagVersion"] = json!(1);
             }
             return Ok(result);
         }
@@ -2039,14 +2046,17 @@ impl MessagingService {
         Ok(json!({ "ok": true }))
     }
 
-    pub async fn manual_reply(
+    pub(crate) async fn manual_reply(
         &self,
         owner: &str,
         agent_id: &str,
         id: &str,
         conversation: &str,
-        request_id: &str,
-        text: &str,
+        InboxTextReply {
+            request_id,
+            text,
+            ai_tag,
+        }: InboxTextReply<'_>,
     ) -> Result<Value, MessageError> {
         self.assert_agent_binding(owner, agent_id, id)?;
         if !regex_is_match(r"^[\w-]{1,160}$", request_id)
@@ -2067,6 +2077,9 @@ impl MessagingService {
                 run.binding.profile.clone(),
             )
         };
+        if !ai_tag && channel != "dingtalk" {
+            return Err(MessageError::unsupported("此渠道不支持钉钉 AI 发送标记"));
+        }
         let message = {
             let mut guard = self.lock();
             let inner: &mut Inner = &mut guard;
@@ -2153,13 +2166,13 @@ impl MessagingService {
                 failure.error
             })
         } else {
-            dingtalk_send(&root, &profile, &message, request_id, text, false)
-                .await
+            dingtalk_send(&root, &profile, &message, request_id, text, false, ai_tag).await
         };
         let mut inner = self.lock();
         let state = match &delivery {
             Ok(_) => "sent",
             Err(error) if channel == "feishu" && error.code != Some("DELIVERY_UNKNOWN") => "failed",
+            Err(error) if error.message == cli::AI_TAG_UNSUPPORTED => "failed",
             Err(_) => "unknown",
         };
         let box_ = inner.inbox.entry(id.to_string()).or_default();
@@ -2176,7 +2189,9 @@ impl MessagingService {
             }
             match &delivery {
                 Ok(Some(remote)) => row["remoteMessageId"] = json!(remote),
-                Err(error) if channel == "feishu" => row["error"] = json!(error.message),
+                Err(error) if channel == "feishu" || error.message == cli::AI_TAG_UNSUPPORTED => {
+                    row["error"] = json!(error.message);
+                }
                 _ => {}
             }
         }

@@ -48,6 +48,18 @@ pub(super) struct Watch {
     status: &'static str,
 }
 impl Watch {
+    pub(super) fn clear_cached_messages(&mut self, name: Option<&str>) -> Result<(), PersonaError> {
+        if name.is_some_and(|name| name != self.recipient) {
+            return Ok(());
+        }
+        if self.enabled {
+            return Err(PersonaError::bad("请先停止该会话的自动回复，再清理消息。"));
+        }
+        self.previous.clear();
+        self.candidate = None;
+        Ok(())
+    }
+
     pub(super) fn matches(&self, s: &Snapshot) -> bool {
         s.status == PREVIEW_ONLY
             && !s.expired

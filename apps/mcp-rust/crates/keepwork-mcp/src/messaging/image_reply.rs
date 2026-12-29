@@ -552,11 +552,15 @@ impl MessagingService {
             "-f".into(),
             "json".into(),
             "--yes".into(),
+            "--ai-tag=false".into(),
         ];
         let outcome = dws_call(&args, &root).await;
         drop(staged);
         let (state, error) = match &outcome {
             Ok(value) if receipt(value, 0) => ("sent", None),
+            Err(error) if error.message == cli::AI_TAG_UNSUPPORTED => {
+                ("failed", Some(cli::AI_TAG_UNSUPPORTED))
+            }
             Err(error) if !error.uncertain => (
                 "failed",
                 Some("钉钉拒绝发送图片附件，请检查登录与权限后重试"),

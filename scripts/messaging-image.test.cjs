@@ -532,6 +532,7 @@ test('attachment uses real binding profile, safe relative temporary file, durabl
         assert.equal(path.isAbsolute(file), false); assert.deepEqual(fs.readFileSync(path.join(cwd, file)), png);
         if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(cwd, file)).mode & 0o777, 0o600);
         assert.deepEqual(args.slice(0, 8), ['chat', '+messages-send', '--as', 'user', '--group', 'group', '--msg-type', 'file']);
+        assert.ok(args.includes('--ai-tag=false'));
         assert.equal(args[args.indexOf('--profile') + 1], 'real-corp:real-user');
         assert.equal(args[args.indexOf('--idempotency-key') + 1], 'send-image-image');
         const disk = JSON.parse(fs.readFileSync(path.join(f.home, 'inbox.json')))[f.binding.id];

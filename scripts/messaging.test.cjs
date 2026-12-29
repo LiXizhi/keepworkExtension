@@ -613,15 +613,15 @@ test('DingTalk manual quotes work without the AI tag and missing fields require 
 test('DWS group auto-reply quotes the incoming ID once, falling back only on local parser rejection', async () => {
     const {PassThrough}=require('node:stream');
     const calls=[];
-    let failure, polls=[], dispatches=[];
-    const {DingTalkDelivery}=load('messagingDingtalk',{
+    let failure, sendFailure, polls=[], dispatches=[];
+    const {DingTalkDelivery, UnsupportedAiTag}=load('messagingDingtalk',{
         'node:fs':{...fs,existsSync:()=>true,statSync:()=>({isFile:()=>true})},
         'node:child_process':{spawn(_exe,args){
             calls.push(args);
             const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()});
             const reply=args[2]==='reply'||args[1]==='+messages-reply';
             process.nextTick(()=>{
-                const result = args[2]==='query-send-status' ? polls.shift() : reply ? dispatches.shift() || failure : {payload:{ok:true}};
+                const result = args[2]==='query-send-status' ? polls.shift() : reply ? dispatches.shift() || failure : sendFailure || {payload:{ok:true}};
                 if(result?.stderr) child.stderr.write(result.stderr);
                 else child.stdout.write(JSON.stringify(result?.payload || {result:{openTaskId:'task'}}));
                 child.emit('close',result?.exit || 0);
@@ -682,6 +682,7 @@ test('DWS group auto-reply quotes the incoming ID once, falling back only on loc
     await delivery.send(incoming,'fallback',answer);
     assert.deepEqual(calls.map(args=>args[1]),['message','+messages-reply','+messages-send']);
     assert.ok(calls.every(args=>args.includes('fallback-0') && args.includes(answer)));
+    assert.ok(calls.every(args=>!args.includes('--ai-tag=false')));
     calls.length=0;
     failure={exit:0,payload:{error:{category:'validation',message:'unknown flag: --wait-delivery'}}};
     await delivery.send(incoming,'unsupported',answer);
@@ -689,6 +690,18 @@ test('DWS group auto-reply quotes the incoming ID once, falling back only on loc
     calls.length=0;
     await delivery.send(incoming,'manual','手动回复',false);
     assert.deepEqual(calls.map(args=>args[1]),['+messages-send']);
+    assert.ok(!calls[0].includes('--ai-tag=false'), 'legacy requests preserve the CLI default');
+    calls.length=0;
+    const handwritten='原样发送（AI代发）';
+    for (const kind of ['group','direct']) {
+        await delivery.send({...incoming,kind},'manual',handwritten,false,undefined,false);
+    }
+    assert.deepEqual(calls.map(args=>args[5]),[incoming.conversation,incoming.sender]);
+    assert.ok(calls.every(args=>args.includes('--ai-tag=false') && args.includes(handwritten) && args.includes('manual-0')));
+    calls.length=0;
+    sendFailure={exit:3,payload:{error:{category:'validation',reason:'unknown_flag',message:"unknown flag: --ai-tag\nSee 'dws chat +messages-send --help' for usage."}}};
+    await assert.rejects(delivery.send(incoming,'older-cli',handwritten,false,undefined,false), UnsupportedAiTag);
+    assert.equal(calls.length,1);
 });
 
 test('DWS status normalizes camel-case enterprise identities and rejects contradictory ones', async () => {

@@ -10,7 +10,9 @@ function sourceFingerprint(root) {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const file = path.join(directory, entry.name);
       if (entry.isDirectory()) walk(file);
-      else if (entry.isFile() && entry.name.endsWith('.rs')) entries.push(['crate/' + path.relative(crate, file).split(path.sep).join('/'), file]);
+      else if (entry.isFile() && /\.(rs|m)$/.test(entry.name)) {
+        entries.push(['crate/' + path.relative(crate, file).split(path.sep).join('/'), file]);
+      }
     }
   };
   walk(path.join(crate, 'src'));

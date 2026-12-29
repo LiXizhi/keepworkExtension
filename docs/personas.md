@@ -16,6 +16,14 @@ For an open private chat, **开启自动回复 → 确认开启** grants the cur
 
 The Mac adapter requires macOS 14 or later, a signed WeChat application, Screen Recording permission and Accessibility permission. It uses ScreenCaptureKit for a single window and Vision for local recognition. Use the standard light chat layout with the session sidebar expanded. Unrecognized layouts stop the action. Check the connection and sending workflow with File Transfer Assistant on the target Mac before enabling replies.
 
+In the Mac desktop app, open **分身 → 微信**, select a visible conversation, then choose **填入微信** to leave a draft or **直接发送** to submit the reviewed text once. When WeChat exposes accessible controls, the helper writes and reads back the editor's AXValue and invokes AXPress on the verified Send button. If the controls are unavailable before editing, it can use the clipboard and a verified click. A different draft blocks submission. After a write or press attempt the helper never retries through the clipboard. A cleared editor confirms local submission only.
+
+### Clearing WeChat messages in Keepwork
+
+In **分身 → 微信** on macOS and Windows, right-click a message and choose **删除本机记录**. To clear a conversation, right-click its name or open **会话信息** and choose **清空此会话的消息**. Use **清空全部** above the list to clear messages and previews for the current persona's WeChat connection. Each action requires confirmation. Stop any active visual auto-reply for the affected chat first.
+
+These controls appear when the helper supports local cleanup. Keepwork keeps the conversation list and unsent drafts. Original messages in WeChat stay intact. Reading or syncing again can bring the messages back.
+
 ### Connecting WeChat on Windows
 
 If **本机微信已绑定其他分身** appears after switching personas or changing the local AIChat address, the previous window grant belongs to a different identity. Disconnect from the original persona, or select **解除其他分身的本机绑定** when the helper offers `localUnbindVersion: 1`. Confirm in the Keepwork dialog on this computer. Only the original grant is revoked. Its automatic replies stop and the new persona must connect separately. Declining or letting the dialog time out keeps the original connection. The Rust helper never edits the Node helper's web binding file.
@@ -99,9 +107,12 @@ All endpoints require `X-Agent-Owner`. Owner keys use the same Origin-bound capa
 | `/:id/channel-start`, `/:id/channel-stop` | POST | Start/stop this Agent's channel |
 | `/:id/inbox` | GET / POST | Get conversations/messages; POST `read`, `pause`, `resume`, `clear` |
 | `/:id/reply` | POST | Explicit recipient conversation, idempotent request, automatic takeover |
+| `/:id/reply-untagged` | POST | DingTalk manual text with its AI badge disabled |
 | `/:id/remove` | POST | Cancel, detach owned listeners, delete Agent data; preserve brain files |
 
 The channel operations delegate to `MessagingService`, maintaining compatibility with existing `/messaging` settings. Bindings are unique by stable platform identity. Message bodies are in a dedicated `messaging-v1/inbox.json`; ordinary status receipts contain no message text. Clears retain delivery tombstones. Active/queued automatic work is cancelled on takeover; work already submitted to DWS may have completed and cannot be recalled.
+
+A DingTalk conversation inbox advertising `dingtalkInboxAiTagVersion: 1` supports `/:id/reply-untagged` for user-written text. It accepts the same `{binding, conversation, requestId, text}` as `/:id/reply`, which retains the default DingTalk AI badge for generated replies and legacy clients. User-uploaded inbox attachments also request badge-free delivery. If DingTalk CLI rejects the badge option before sending, the reply fails with an update message and is never retried with the badge enabled.
 
 ### Local references in the DingTalk test panel
 

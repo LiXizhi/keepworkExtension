@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) struct Directory {
     pub(super) id: String,
+    pub(super) cache_revision: uuid::Uuid,
     rows: Vec<Row>,
     complete: bool,
     notice: Option<String>,
@@ -15,6 +16,7 @@ impl Default for Directory {
     fn default() -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            cache_revision: uuid::Uuid::new_v4(),
             rows: Vec::new(),
             complete: false,
             notice: None,
@@ -96,6 +98,93 @@ impl Binding {
 }
 
 impl PersonaWechat {
+    // Only the sidebar preview lives in this cache. The reader owns individual
+    // bubbles and images. Never dispatch a cleanup request to native WeChat.
+    #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+    pub(super) fn clear_wechat_cache(
+        &self,
+        owner: &str,
+        id: &str,
+        input: &Value,
+    ) -> Result<Value, PersonaError> {
+        let changed = || PersonaError::bad("微信消息列表已变化，请重新打开微信面板。");
+        let mut state = self.lock();
+        state.check_idle()?;
+        let b = state
+            .binding
+            .as_mut()
+            .filter(|b| {
+                b.belongs_to(owner, id)
+                    && !b.snapshot.expired
+                    && matches!(b.snapshot.status.as_str(), PREVIEW_ONLY | "已连接")
+                    && input["wechatCacheVersion"] == 1
+                    && input["draftSession"] == b.draft_session
+                    && input["wechatCacheRevision"] == b.directory.cache_revision.to_string()
+                    && input["confirmed"] == true
+                    && input.get("background").is_none()
+            })
+            .ok_or_else(changed)?;
+        let directory = b.snapshot.status == "已连接" && !b.window.draft_only;
+        let target = match input["scope"].as_str() {
+            Some("all") if input.get("rowIndex").is_none() && input.get("recipient").is_none() => {
+                None
+            }
+            Some("conversation" | "message") => {
+                let index = input["rowIndex"]
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(changed)?;
+                let rows = if directory {
+                    b.directory_rows()
+                } else {
+                    b.snapshot.rows.as_deref().unwrap_or_default()
+                };
+                let row = rows
+                    .get(index)
+                    .filter(|r| input["recipient"] == r.name)
+                    .ok_or_else(changed)?;
+                Some((index, row.name.clone(), row.key.clone()))
+            }
+            _ => return Err(changed()),
+        };
+        let clear_preview = match (input["scope"].as_str(), input.get("clearPreview")) {
+            (Some("message"), Some(Value::Bool(clear))) => *clear,
+            (Some("conversation" | "all"), None) => true,
+            _ => return Err(changed()),
+        };
+        if let Some(watch) = &mut b.watch {
+            watch.clear_cached_messages(target.as_ref().map(|(_, name, _)| name.as_str()))?;
+        }
+        if clear_preview {
+            // A snapshot can contain namesakes and no keys. Its index is
+            // scoped to this exact revision. Match the other list by key only.
+            let main_is_directory = directory && !b.directory.rows.is_empty();
+            let clear = |rows: &mut [Row], primary: bool| {
+                for (index, row) in rows.iter_mut().enumerate() {
+                    if target.as_ref().is_none_or(|(i, name, key)| {
+                        if primary {
+                            *i == index
+                        } else {
+                            !key.is_empty() && row.key == *key && row.name == *name
+                        }
+                    }) {
+                        row.preview.clear();
+                    }
+                }
+            };
+            clear(&mut b.directory.rows, main_is_directory);
+            if let Some(rows) = &mut b.snapshot.rows {
+                clear(rows, !main_is_directory);
+            }
+        }
+        let previous = b.directory.cache_revision;
+        b.directory.cache_revision = uuid::Uuid::new_v4();
+        Ok(
+            json!({"cleared":true, "wechatCacheVersion":1, "draftSession":b.draft_session,
+            "previousRevision":previous.to_string(), "wechatCacheRevision":b.directory.cache_revision.to_string()}),
+        )
+    }
+
     // A marker only blocks automation. It can never authorize a window or recipient.
     fn pause_path(&self, owner: &str, id: &str, name: &str) -> PathBuf {
         let hash = super::super::util::sha256_hex(&[
@@ -297,6 +386,7 @@ impl PersonaWechat {
             }
             b.directory.notice = value["notice"].as_str().map(String::from);
             b.checked = now_ms();
+            b.directory.cache_revision = uuid::Uuid::new_v4();
             return Ok(self.view_locked(&mut state, owner, id));
         }
         if resume {
@@ -361,6 +451,8 @@ impl PersonaWechat {
                     };
                     rows.insert(position, row);
                     b.directory.rows = rows;
+                    b.directory.cache_revision = uuid::Uuid::new_v4();
+                    receipt["wechatCacheRevision"] = json!(b.directory.cache_revision.to_string());
                 }
             }
             receipt["paused"] = json!(self.paused(owner, id, &recipient));

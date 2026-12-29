@@ -329,13 +329,16 @@ async fn post_action_inner(
             )
             .await
             .map_err(|error| error.into_persona_error()),
-        "reply" => {
+        "reply" | "reply-untagged" => {
             let binding = input["binding"].as_str().unwrap_or("");
             let conversation = input["conversation"].as_str().unwrap_or("");
-            let request_id = input["requestId"].as_str().unwrap_or("");
-            let text = input["text"].as_str().unwrap_or("");
+            let reply = crate::messaging::InboxTextReply {
+                request_id: input["requestId"].as_str().unwrap_or(""),
+                text: input["text"].as_str().unwrap_or(""),
+                ai_tag: action != "reply-untagged",
+            };
             messaging
-                .manual_reply(owner, id, binding, conversation, request_id, text)
+                .manual_reply(owner, id, binding, conversation, reply)
                 .await
                 .map_err(|error| error.into_persona_error())
         }

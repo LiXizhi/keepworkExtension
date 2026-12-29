@@ -356,6 +356,7 @@ pub(crate) fn dws_setup_failure(diagnostics: &str) -> Option<&'static str> {
 
 pub(crate) const REPLY_UNSUPPORTED: &str = "DWS does not support native message replies";
 pub(crate) const REPLY_LOOKUP_BUSY: &str = "钉钉查询引用原消息时限流，未发送";
+pub(super) const AI_TAG_UNSUPPORTED: &str = "当前钉钉 CLI 不支持关闭 AI 发送标记，请更新钉钉 CLI";
 
 // Only the CLI's structured failure of the read *before* dispatch qualifies.
 // A rate limit on the send itself or on a status poll is never replayable.
@@ -400,16 +401,19 @@ pub(super) fn retryable_lookup_limit(output: &str, diagnostics: &str) -> bool {
 }
 
 pub(super) fn unsupported_reply_syntax(output: &str, diagnostics: &str) -> bool {
-    let raw = if output.trim().is_empty() {
-        diagnostics
-    } else {
-        output
-    };
-    let syntax = |s: &str| {
+    parser_rejected(output, diagnostics, |s| {
         regex_is_match(
             r#"(?i)^(?:error:\s*)?(?:unknown command ["'](?:\+messages-reply|message)["'] for ["']dws chat["']|unknown command ["']reply["'] for ["']dws chat message["']|unknown flag: --(?:message-id|ref-msg-id|ref-sender|uuid|wait-delivery))$"#,
             s.trim(),
         )
+    })
+}
+
+fn parser_rejected(output: &str, diagnostics: &str, syntax: impl Fn(&str) -> bool) -> bool {
+    let raw = if output.trim().is_empty() {
+        diagnostics
+    } else {
+        output
     };
     if syntax(raw) {
         return true;
@@ -663,6 +667,22 @@ pub(crate) async fn cli_call(
         return Err(DwsError {
             uncertain: false,
             message: REPLY_UNSUPPORTED.into(),
+        });
+    }
+    if !feishu
+        && args.get(1).is_some_and(|arg| arg == "+messages-send")
+        && args.last().is_some_and(|arg| arg == "--ai-tag=false")
+        && parser_rejected(&output, &diagnostics, |message| {
+            let line = message.trim().lines().next().unwrap_or("");
+            matches!(
+                line,
+                "unknown flag: --ai-tag" | "Error: unknown flag: --ai-tag"
+            )
+        })
+    {
+        return Err(DwsError {
+            uncertain: false,
+            message: AI_TAG_UNSUPPORTED.into(),
         });
     }
     let setup_read = !feishu
