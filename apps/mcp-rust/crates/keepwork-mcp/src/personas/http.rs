@@ -106,6 +106,23 @@ pub(crate) async fn handle_inner(
                 .get("before")
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(i64::MAX);
+            if query
+                .get("messageAvatars")
+                .is_some_and(|value| value == "1")
+            {
+                return state
+                    .messaging
+                    .inbox_message_avatars(
+                        &owner,
+                        id,
+                        &binding,
+                        &conversation,
+                        before,
+                        query.get("beforeId").map(String::as_str),
+                    )
+                    .map(|view| ok_json(&view))
+                    .map_err(|error| error.into_persona_error());
+            }
             state
                 .messaging
                 .named_inbox_view(&owner, id, &binding, &conversation, before)

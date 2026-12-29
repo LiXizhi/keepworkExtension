@@ -9,9 +9,83 @@ use super::dingtalk::{
 use super::{dingtalk_avatar::cdn_url, dingtalk_quote::valid_id, feishu::unwrap_envelope, Value};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{imageops, DynamicImage, ImageFormat, Rgba, RgbaImage};
-use std::{collections::HashSet, future::Future, io::Cursor};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    io::Cursor,
+};
 
 const MAX_DOWNLOADS: usize = 12;
+
+async fn member_details(root: &str, profile: &str, group: &str, users: String) -> Option<Value> {
+    dingtalk_call_checked(
+        root,
+        &[
+            "chat".into(),
+            "group".into(),
+            "members".into(),
+            "list-by-ids".into(),
+            "--id".into(),
+            group.into(),
+            "--users".into(),
+            users,
+            "--profile".into(),
+            profile.into(),
+            "-f".into(),
+            "json".into(),
+        ],
+    )
+    .await
+    .ok()
+}
+
+pub(super) fn valid_member_id(id: &str) -> bool {
+    valid_id(id) && !id.starts_with('-')
+}
+
+pub(super) async fn member_avatars(
+    root: &str,
+    profile: &str,
+    group: &str,
+    users: &[&str],
+    current: impl Fn() -> bool,
+) -> Option<HashMap<String, String>> {
+    let (corp, _) = profile.split_once(':')?;
+    if !valid_member_id(group)
+        || users.is_empty()
+        || users.len() > 50
+        || !users.iter().all(|id| valid_member_id(id))
+        || !current()
+        || !dingtalk_identity_matches(&dingtalk_status(root, profile).await.ok()?, profile)
+        || !current()
+    {
+        return None;
+    }
+    let raw = member_details(root, profile, group, users.join(",")).await?;
+    let data = unwrap_envelope(&raw);
+    if !scoped(&raw, corp, group)
+        || raw["success"] == false
+        || data["success"] == false
+        || !current()
+        || !dingtalk_identity_matches(&dingtalk_status(root, profile).await.ok()?, profile)
+        || !current()
+    {
+        return None;
+    }
+    Some(
+        data["members"]
+            .as_array()?
+            .iter()
+            .filter_map(|row| {
+                let id = row["openDingtalkId"].as_str()?;
+                if !users.contains(&id) || !scoped(row, corp, group) {
+                    return None;
+                }
+                Some((id.to_owned(), cdn_url(row["avatarMediaId"].as_str()?)?))
+            })
+            .collect(),
+    )
+}
 
 pub(super) async fn lookup(
     root: &str,
@@ -59,25 +133,7 @@ pub(super) async fn lookup(
             if !current() {
                 return None;
             }
-            dingtalk_call_checked(
-                root,
-                &[
-                    "chat".into(),
-                    "group".into(),
-                    "members".into(),
-                    "list-by-ids".into(),
-                    "--id".into(),
-                    group.into(),
-                    "--users".into(),
-                    users,
-                    "--profile".into(),
-                    profile.into(),
-                    "-f".into(),
-                    "json".into(),
-                ],
-            )
-            .await
-            .ok()
+            member_details(root, profile, group, users).await
         },
         |url| async move {
             if !current() {

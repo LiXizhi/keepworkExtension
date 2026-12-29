@@ -181,7 +181,7 @@ test('runtime validation requires the supported capability contract rather than 
 });
 
 function writeRustSources(f) {
-  for (const stem of ['wechatWindowScript', 'wechatWindowSend']) {
+  for (const stem of ['wechatWindowScript', 'wechatWindowSend', 'wechatWindowNative', 'wechatWindowDirectory', 'wechatWindowHistory']) {
     f.write(path.resolve(f.rustRoot, '../../src/core', stem + '.ts'), 'shared WeChat fixture\n');
   }
   f.write(path.resolve(f.rustRoot, '../../src/mcp/dashboardCli.ts'), 'export const dashboardCliHtml = `fixture UI`;\n');

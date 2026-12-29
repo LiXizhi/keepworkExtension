@@ -46,6 +46,15 @@ elif args[:4] == ['chat', 'group', 'members', 'list-by-ids']:
     if arg('--id') == 'shared-group':
         key = 'avatar:' + target
         result = {'members': [{'openDingtalkId': target, 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'}]}
+    elif arg('--id') == 'portrait-group':
+        key = 'message-avatars:' + ','.join(sorted(target.split(',')))
+        result = {'corpId': 'corp', 'openConversationId': 'portrait-group', 'members': [
+            {'openDingtalkId': 'peer', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+            {'openDingtalkId': 'user', 'avatarMediaId': '@lALPAAAAAAAAAAjNASzMeA'},
+            {'openDingtalkId': 'cross-org', 'corpId': 'other', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+            {'openDingtalkId': 'other-group', 'openConversationId': 'different', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+            {'openDingtalkId': 'unsolicited', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+        ]}
     else:
         key = 'group-avatar-details:' + arg('--id')
         result = {'members': [{'openDingtalkId': target}]}
@@ -337,7 +346,7 @@ async fn personal_and_group_image_bytes_survive_restart_without_cli_or_network_r
     let state = f.home.join("messaging");
     let directory = state.join("dingtalk-avatars-v1");
     std::fs::create_dir(&directory).unwrap();
-    for peer in ["peer", "group\0group"] {
+    for peer in ["peer", "group\0group", "group-member\0group\0member"] {
         let key = format!(
             "{:x}",
             Sha256::digest(
@@ -359,6 +368,11 @@ async fn personal_and_group_image_bytes_survive_restart_without_cli_or_network_r
             assert_eq!(row["avatarUrl"], png);
             assert_eq!(row["unread"], 1);
         }
+        let avatars = f
+            .service
+            .inbox_message_avatars(OWNER, PERSONA, BINDING, "group", i64::MAX, None)
+            .unwrap();
+        assert_eq!(avatars, json!({"messageAvatars":{"member":png}}));
         assert_eq!(
             f.total_calls(),
             0,
@@ -382,6 +396,87 @@ async fn personal_and_group_image_bytes_survive_restart_without_cli_or_network_r
         );
     }
     assert_eq!(f.total_calls(), 0);
+    let avatars = f
+        .service
+        .inbox_message_avatars(OWNER, PERSONA, BINDING, "group", i64::MAX, None)
+        .unwrap();
+    assert_eq!(avatars["messageAvatars"], json!({}));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn group_message_avatars_use_exact_senders_and_only_the_requested_page() {
+    let _env = CLI_ENV.lock().await;
+    let group = "portrait-group";
+    let rows = ["peer", "user", "cross-org", "other-group", "duplicate"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, sender)| {
+            json!({"id":format!("msg-{index}"),"kind":"group","conversation":group,
+            "direction":if sender == "user" { "out" } else { "in" },
+            "sender":if sender == "duplicate" { "peer" } else { sender },
+            "senderName":"Same name","time":BASE_TIME+index as i64,"text":"fixture"})
+        })
+        .collect();
+    let mut f = Fixture::with_messages(rows);
+    let avatars = |anchor| {
+        f.service
+            .inbox_message_avatars(OWNER, PERSONA, BINDING, group, i64::MAX, anchor)
+            .unwrap()
+    };
+    assert_eq!(
+        f.service.agent_bindings(OWNER, PERSONA)[0]["inboxMessageAvatarsVersion"],
+        1
+    );
+    assert!(f
+        .service
+        .inbox_message_avatars("other-owner", PERSONA, BINDING, group, i64::MAX, None)
+        .is_err());
+    assert!(f
+        .service
+        .inbox_message_avatars(
+            OWNER,
+            PERSONA,
+            BINDING,
+            "another-group",
+            i64::MAX,
+            Some("msg-1")
+        )
+        .is_err());
+    assert_eq!(f.cached(group).await.get("messageAvatars"), None);
+    assert_eq!(f.total_calls(), 0);
+    assert_eq!(
+        avatars(None),
+        json!({"messageAvatars":{},"messageAvatarsPending":true})
+    );
+    f.wait_calls(1).await;
+    for _ in 0..5 {
+        assert_eq!(avatars(None)["messageAvatarsPending"], true);
+    }
+    f.release();
+    let data = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = avatars(None);
+            if value["messageAvatarsPending"] != true {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let peer = "https://static.dingtalk.com/media/lALPAAAAAAAAAAfNASzMeA_120_300.png_80x80q90.jpg";
+    let own = "https://static.dingtalk.com/media/lALPAAAAAAAAAAjNASzMeA_120_300.png_80x80q90.jpg";
+    assert_eq!(data, json!({"messageAvatars":{"peer":peer,"user":own}}));
+    assert_eq!(
+        avatars(Some("msg-1")),
+        json!({"messageAvatars":{"peer":peer}})
+    );
+    assert_eq!(
+        f.counters()["calls"],
+        json!({"message-avatars:cross-org,other-group,peer,user":1})
+    );
+    assert_eq!(f.cached("").await["conversations"][0]["unread"], 4);
     f.close().await;
 }
 

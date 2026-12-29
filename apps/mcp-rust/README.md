@@ -640,6 +640,16 @@ Member discovery stops at five pages (up to 100 missing member details per page)
 or twelve image download attempts, with a fifteen-second overall lookup budget;
 images are fetched only from generated
 DingTalk CDN URLs without redirects, capped at 256 KiB and 512×512 when decoded.
+
+DingTalk bindings with `inboxMessageAvatarsVersion: 1` support the read-only
+`GET /agents/personas/:id/inbox?binding=…&conversation=…&messageAvatars=1`.
+The result contains `messageAvatars` keyed by the sender IDs on that locally
+stored group-message page, including the sender of outgoing messages. Use
+`before` or `beforeId` to select an earlier page. While optional background
+lookups run, `messageAvatarsPending: true` allows the reader to check again.
+The helper reads exact member IDs from the bound group and reuses the private
+disk cache, with separate entries scoped to each group and member. A missing
+portrait leaves the sender’s initial visible.
 Older or unsupported CLIs and clients retain the ordinary initial-avatar fallback.
 
 Focused avatar tests cover raster validation, bounded member discovery, private

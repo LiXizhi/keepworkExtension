@@ -34,6 +34,10 @@ use std::{
 };
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+#[path = "startup_smoke_screenshot.rs"]
+mod screenshot_checks;
+use screenshot_checks::{check_screenshot_bridge, check_screenshot_editor};
+
 const STUDENT_CARD: &str = "tools/OfficialLearningTools/BumiLessons-H5/student.html?print=1#l01";
 
 const PAGE: &str = include_str!("startup_smoke_page.html");
@@ -53,6 +57,7 @@ struct FixtureState {
     approval_presented: AtomicUsize,
     approval_returned: AtomicUsize,
     screenshot_checks: AtomicUsize,
+    screenshot_editor_error: Mutex<Option<String>>,
     external_popups: Mutex<Vec<String>>,
     popup_callbacks: AtomicUsize,
     unexpected: AtomicUsize,
@@ -124,6 +129,14 @@ impl Fixture {
                         (200, "text/plain", "ok".into())
                     }
                     "/screenshot-checked" => {
+                        server.screenshot_checks.fetch_add(1, Ordering::Relaxed);
+                        (200, "text/plain", "ok".into())
+                    }
+                    path if path.starts_with("/screenshot-editor-error?") => {
+                        let query = path.split_once('?').unwrap().1;
+                        let error = url::form_urlencoded::parse(query.as_bytes())
+                            .find_map(|(key, value)| (key == "error").then(|| value.into_owned()));
+                        *server.screenshot_editor_error.lock().unwrap() = error;
                         server.screenshot_checks.fetch_add(1, Ordering::Relaxed);
                         (200, "text/plain", "ok".into())
                     }
@@ -974,131 +987,6 @@ async fn pet_approval(app: &AppHandle, fixture: &FixtureState) -> Result<(), Str
     Ok(())
 }
 
-// Each probe is installed into a fresh, private WKWebView document. The positive
-// path cancels the permission settings dialog and never requests any pixels.
-async fn check_screenshot_bridge(
-    app: &AppHandle,
-    fixture: &FixtureState,
-    authorized: bool,
-) -> Result<(), String> {
-    let prior = fixture.screenshot_checks.load(Ordering::Relaxed);
-    let label = if authorized {
-        "native-screenshot-legacy-settings-do-not-block"
-    } else {
-        "native-screenshot-rejects-foreign-credential"
-    };
-    remote_ui(app, move |app, core| {
-        let main = app.get_webview_window("main").ok_or("Missing main window")?;
-        let (token, check) = if authorized {
-            let token = core.launch_intents.lock().unwrap().capability().to_owned();
-            (token, r#"
-                const initial = await bridge.getScreenshotPermission();
-                const enabled = await bridge.setScreenshotPermission(true);
-                const disabled = await bridge.setScreenshotPermission(false);
-                return [initial, enabled, disabled].every(status => status.alwaysAllowScreenshots === true && status.pending === false && status.screenshotPolicy === 'computer-use');
-            "#)
-        } else {
-            ("unrelated-smoke-credential".to_owned(), r#"
-                try { await bridge.captureScreenshot(); return false; }
-                catch (error) { return String(error).includes('Unauthorized launch document'); }
-            "#)
-        };
-        let script = crate::bridge::build_main_window_init_script_with_launch_capability(
-            "darwin", "", &main_window::current_entry_url(core), &token,
-        );
-        main.eval(format!(r#"{script}
-            (async () => {{
-                const bridge = window.aichatDesktop;
-                if (bridge?.capabilities?.desktopScreenshotVersion !== 1) return false;
-                {check}
-            }})().then(passed => {{ if (passed) fetch('/screenshot-checked'); }});"#))
-            .map_err(|e| e.to_string())
-    }).await?;
-    wait_count(&fixture.screenshot_checks, prior + 1, label).await?;
-    println!("{}", json!({"case":label}));
-    Ok(())
-}
-
-async fn check_screenshot_editor(app: &AppHandle, fixture: &FixtureState) -> Result<(), String> {
-    type Geometry = (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>, bool);
-    fn geometry(window: &tauri::WebviewWindow) -> tauri::Result<Geometry> {
-        Ok((
-            window.outer_position()?,
-            window.outer_size()?,
-            window.is_always_on_top()?,
-        ))
-    }
-    let (original, fullscreen) = ui(app, |app, _| {
-        let window = app
-            .get_webview_window("main")
-            .ok_or("Missing main window")?;
-        window.set_focus().map_err(|e| e.to_string())?;
-        let primary = window
-            .primary_monitor()
-            .map_err(|e| e.to_string())?
-            .ok_or("Missing primary screen")?;
-        Ok((
-            geometry(&window).map_err(|e| e.to_string())?,
-            (*primary.position(), *primary.size(), true),
-        ))
-    })
-    .await?;
-    for (active, expected) in [(true, fullscreen), (false, original)] {
-        let prior = fixture.screenshot_checks.load(Ordering::Relaxed);
-        remote_ui(app, move |app, core| {
-            let main = app.get_webview_window("main").ok_or("Missing main window")?;
-            let script = if active {
-                let token = core.launch_intents.lock().unwrap().capability().to_owned();
-                crate::bridge::build_main_window_init_script_with_launch_capability(
-                    "darwin", "", &main_window::current_entry_url(core), &token,
-                )
-            } else {
-                String::new()
-            };
-            main.eval(format!(r#"{script}
-                (async () => {{
-                    const bridge = window.aichatDesktop;
-                    if (bridge?.capabilities?.desktopScreenshotPresentationVersion !== 1) return;
-                    const id = '8e473dca-2ed8-47c3-9811-59550877d9ee';
-                    if (!await bridge.presentScreenshotEditor(id, {active})) return;
-                    if (await bridge.presentScreenshotEditor('5d4f6bda-fbb7-4e70-9ed4-92b84a2b713d', false)) return;
-                    await fetch('/screenshot-checked');
-                }})();"#)).map_err(|e| e.to_string())
-        }).await?;
-        wait_count(
-            &fixture.screenshot_checks,
-            prior + 1,
-            "screenshot presentation IPC",
-        )
-        .await?;
-        let mut matched = false;
-        for _ in 0..30 {
-            let actual = ui(app, |app, _| {
-                let main = app
-                    .get_webview_window("main")
-                    .ok_or("Missing main window")?;
-                geometry(&main).map_err(|e| e.to_string())
-            })
-            .await?;
-            if actual == expected {
-                matched = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        if !matched {
-            return Err(format!(
-                "Screenshot editor did not apply window geometry (active={active})"
-            ));
-        }
-    }
-    println!(
-        "{}",
-        json!({"case":"native-screenshot-editor-fullscreen-and-restore"})
-    );
-    Ok(())
-}
-
 async fn check_direct_main_composer(app: &AppHandle) -> Result<(), String> {
     use crate::remote_voice::ComposerDelivery;
     let main = app
@@ -1868,6 +1756,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
             .manage(super::screenshot::ScreenshotAccess::default())
             .invoke_handler(tauri::generate_handler![
                 super::screenshot::desktop_capture_screenshot,
+                super::screenshot::desktop_list_screenshot_displays,
                 super::screenshot::desktop_present_screenshot_editor,
                 super::screenshot::desktop_get_screenshot_permission,
                 super::screenshot::desktop_set_screenshot_permission,
@@ -1900,6 +1789,12 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 let main =
                     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(shell.parse()?))
                         .title("Isolated native startup smoke")
+                        .title_bar_style(if screenshot_editor {
+                            tauri::TitleBarStyle::Overlay
+                        } else {
+                            tauri::TitleBarStyle::Visible
+                        })
+                        .hidden_title(screenshot_editor)
                         .inner_size(640.0, 480.0)
                         .visible(false)
                         .focused(false)

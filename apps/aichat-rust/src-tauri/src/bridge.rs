@@ -237,7 +237,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     petDictationAudioVersion: 1,
     petVoiceAudioVersion: 1,
     startupSignIn: true,
-    ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1, desktopScreenshotFullAccessVersion: 1, desktopScreenshotToolPolicyVersion: 1, desktopScreenshotPresentationVersion: 1, bumiClassroomVersion: 1, bumiBoxReadAloudVersion: 1, bumiBoxReadAloudStreamVersion: 1, bumiBoxSpeechGestureVersion: 1, classroomLayoutVersion: 1, bumiCountedWalkVersion: 1, bumiWalkIntentVersion: 1 }} : {{}}),
+    ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1, desktopScreenshotFullAccessVersion: 1, desktopScreenshotToolPolicyVersion: 1, desktopScreenshotPresentationVersion: 1, desktopScreenshotDisplaysVersion: 1, bumiClassroomVersion: 1, bumiBoxReadAloudVersion: 1, bumiBoxReadAloudStreamVersion: 1, bumiBoxSpeechGestureVersion: 1, classroomLayoutVersion: 1, bumiCountedWalkVersion: 1, bumiWalkIntentVersion: 1 }} : {{}}),
     ...(launchEnabled && bootstrap.platform === "darwin" ? {{ petCameraPresentationVersion: 1 }} : {{}}),
     ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1 }} : {{}}),
     ...(launchEnabled && ["win32","darwin"].includes(bootstrap.platform) ? {{ wechatConnectVersion: 1, wechatSubmitTextVersion: 1, wechatVisualVersion: 1 }} : {{}}),
@@ -293,8 +293,10 @@ pub fn build_main_window_init_script_with_launch_capability(
       }} : {{}}),
       ...(capabilities.desktopScreenshotVersion === 1 ? {{
         captureScreenshot: async (options) => {{
-          const shot = await invokeLaunch("desktop_capture_screenshot",
-            options?.fullAccess === true ? {{ fullAccess: true }} : {{}});
+          const shot = await invokeLaunch("desktop_capture_screenshot", {{
+            ...options?.fullAccess === true && {{ fullAccess: true }},
+            ...typeof options?.displayId === "string" && {{ displayId: options.displayId }},
+          }});
           if (!launchLive) throw new Error("Screenshot document is no longer active");
           return shot;
         }},
@@ -302,7 +304,11 @@ pub fn build_main_window_init_script_with_launch_capability(
         setScreenshotPermission: (enabled) => invokeLaunch("desktop_set_screenshot_permission", {{ enabled }}),
       }} : {{}}),
       ...(capabilities.desktopScreenshotPresentationVersion === 1 ? {{
-        presentScreenshotEditor: (id, active) => invokeLaunch("desktop_present_screenshot_editor", {{ id, active }}),
+        presentScreenshotEditor: (id, active, displayId) => invokeLaunch("desktop_present_screenshot_editor",
+          {{ id, active, ...typeof displayId === "string" && {{ displayId }} }}),
+      }} : {{}}),
+      ...(capabilities.desktopScreenshotDisplaysVersion === 1 ? {{
+        listScreenshotDisplays: () => invokeLaunch("desktop_list_screenshot_displays"),
       }} : {{}}),
       ...(launchEnabled ? {{
         revealPetApproval: (options) => invokeLaunch("desktop_reveal_pet_approval", options?.returnToPet === true ? {{ returnToPet: true }} : {{}}),

@@ -19,6 +19,7 @@ commands.allow = [
   "desktop_return_to_pet_after_approval",
   "desktop_present_pet_camera",
   "desktop_capture_screenshot",
+  "desktop_list_screenshot_displays",
   "desktop_present_screenshot_editor",
   "desktop_get_screenshot_permission",
   "desktop_set_screenshot_permission",

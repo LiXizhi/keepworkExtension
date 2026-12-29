@@ -865,6 +865,7 @@ pub fn run() {
             super::bumi::voice_input::bumi_voice_input,
             super::browser_surface::desktop_browser_surface,
             super::screenshot::desktop_capture_screenshot,
+            super::screenshot::desktop_list_screenshot_displays,
             super::screenshot::desktop_present_screenshot_editor,
             super::screenshot::desktop_get_screenshot_permission,
             super::screenshot::desktop_set_screenshot_permission,
