@@ -1,0 +1,158 @@
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase
+Add-Type -ReferencedAssemblies System.Drawing.dll -TypeDefinition @'
+using System.Drawing;
+public static class WxWindow {
+    public static int clicks=0, captures=0;
+    public static int GetForegroundWindow(){return 8;}
+    public static int InputTick(){return 100;}
+    public static string HistoryImagePreview(int h,int l,int t,int r,int b,string side){return "jpeg";}
+    public static string BubbleDirection(int h,int l,int t,int r,int b){return t<140?"incoming":"outgoing";}
+    public static string[] HistoryBubbleSlots(int h,int[] slots,string[] photos) {
+        string[] sides=new string[photos.Length];
+        for(int i=0;i<sides.Length;i++){
+            sides[i]=slots[i*4+1]<140?"incoming":"outgoing";
+            photos[i]="png-"+sides[i];
+        }
+        return sides;
+    }
+    public static string ImagePreview(int h,int l,int t,int r,int b,string side,out Rectangle target) {
+        captures++;
+        target=new Rectangle(l+64,t+4,100,60);
+        return "jpeg";
+    }
+    public static int ClickVerifiedClient(int h,int pid,int x,int y) {
+        if(h!=8 || pid!=7 || x!=124 || y!=54)return -1;
+        clicks++;
+        return 1;
+    }
+}
+'@
+# NATIVE_MEDIA_FUNCTIONS
+function Get-WxPage {
+    # The actual directory UIA provider has no usable page in the tray.
+    if (!$script:awake) { throw 'chat-foreground' }
+    return @{rows=$script:visible}
+}
+function Read-WxDirectory {throw 'must not navigate'}
+function Assert-WxSelected($packet) {
+    if ($packet.recipient -cne 'fixture' -or $packet.rowKey -cne $script:selected) {throw 'chat-target'}
+}
+function Assert-WxHistoryList($packet,$list) {Assert-WxSelected $packet}
+function Assert-WechatKeyboardIdle {}
+function Enter-SendWindow { $script:awake=$true }
+function Get-SendRoot {return 'root'}
+function Find-ChatTranscript {return $fixtureList}
+function Resolve-Grant {return 8}
+function Property-Is {return 'mock'}
+function Get-ChatBubbles($list,$processId) {
+    if ($case -eq 'seek' -and !$script:located) { return }
+    $offset=if ($case -eq 'moved' -and [WxWindow]::captures) {5} else {0}
+    $row=@{id='first';isImage=$true;rect=[Windows.Rect]::new(10,(20+$offset),300,80)}
+    $row
+    if ($case -eq 'duplicate') {$row}
+}
+$packet=@{action='read-chat';window=@{pid=7;chatReadVersion=1;imagePreview=$true};recipient='fixture';rowKey='row';includeImagePreviews=$true;includeChatMedia=$true}
+$list=[pscustomobject]@{Current=@{BoundingRectangle=[Windows.Rect]::new(0,0,400,270)}}
+$list | Add-Member ScriptMethod FindAll {
+    foreach ($y in 20,80,140,200) {
+        $item=[pscustomobject]@{id=$y;Current=@{ProcessId=7;ClassName='mmui::ChatTextItemView';Name='sample';
+            AutomationId='chat_bubble_item_view';BoundingRectangle=[Windows.Rect]::new(10,$y,300,60)}}
+        $item | Add-Member ScriptMethod GetRuntimeId {return $this.id}
+        if ($y -eq 80) {$item.Current.ClassName='mmui::ChatImageItemView'}
+        $item
+    }
+}
+$fixtureList=$list
+$script:selected='row'
+$script:visible=@(@{name='fixture';key=$script:selected})
+$script:awake=$true
+$page=Get-WxHistoryPage $packet $list
+$result=@{messages=@($page.rows | ForEach-Object {$_.message})}
+Add-WxChatAvatars $result $true
+if ($result.avatarPreviews.Count -ne 2 -or $result.messages[0].avatarIndex -ne 1 -or $result.messages[1].avatarIndex -ne 1 -or
+    $result.messages[2].avatarIndex -ne 0 -or $result.avatarPreviews[0] -cne 'png-outgoing' -or
+    ($result | ConvertTo-Json -Depth 6) -match 'avatarPng') {throw 'bad avatar table'}
+if ($result.messages[1].imagePreview) {throw 'visible-only packet should not expand scope'}
+$packet.includeHistoryMedia=$true; $packet.includeHistory=$true; $packet.window.history=$true
+$photo=(Get-WxHistoryPage $packet $list).rows[1].message
+if ($photo.imagePreview -cne 'jpeg' -or $photo.imageKey -cne (Get-WechatNoticeKey 'image-preview' 'incoming' 'jpeg')) {throw 'missing history thumbnail'}
+$packet.includeChatMedia=$false
+if ((Get-WxHistoryPage $packet $list).rows[0].message.avatarPng) {throw 'unexpected avatar'}
+$packet.action='open-image'
+foreach ($case in 'duplicate','moved','denied','background','different','switched','valid') {
+    [WxWindow]::captures=0
+    $script:awake=$false
+    $packet.background=$case -eq 'background'
+    $packet.recipient=if ($case -eq 'switched') {'another'} else {'fixture'}
+    $packet.window.imagePreview=$case -ne 'denied'
+    $packet.imageKey=Get-WechatNoticeKey 'image-preview' 'incoming' 'jpeg'
+    if ($case -eq 'different') {$packet.imageKey=Get-WechatNoticeKey 'image-preview' 'incoming' 'other'}
+    try {
+        $value=Open-WxChatImage $packet
+        if ($case -ne 'valid' -or !$value.requested) {throw "unexpected success: $case"}
+    } catch {
+        if ($case -eq 'valid' -or $_.Exception.Message -notin 'chat-image','chat-permission','chat-target') {throw}
+    }
+    if ($case -in 'denied','background' -and $script:awake) {throw 'woke without a permitted click'}
+    if ($case -eq 'valid' -and !$script:awake) {throw 'did not restore minimized window'}
+}
+if ([WxWindow]::clicks -ne 1) {throw 'bad click count'}
+function New-WxHistoryGuard {
+    $inputGuard=[pscustomobject]@{}
+    $inputGuard | Add-Member ScriptMethod Changed {return $false}
+    return @{input=$inputGuard}
+}
+function Move-WxHistoryPage($packet,$list,$page,[int]$direction,$guard) {
+    if ($direction -gt 0) {return $page}
+    $script:located=$true
+    return @{rows=$page.rows;area=$page.area;mark='older'}
+}
+function Get-WxHistoryOverlap {return 2}
+$case='seek';$script:located=$false
+try {Open-WxChatImage $packet;throw 'seek without a grant'} catch {if ($_.Exception.Message -ne 'chat-image') {throw}}
+if ($script:located) {throw 'unexpected scroll'}
+$packet.seekImage=$true
+$opened=Open-WxChatImage $packet
+if (!$opened.requested -or ! $script:located -or [WxWindow]::clicks -ne 2) {throw 'history seek did not open one image'}
+
+# Simulate Qt assigning fresh runtime IDs while keeping the five provider IDs.
+# Use the real history-read entry point and row matcher. Only a read can
+# resolve a recycled cell. Opening an image must use that exact new row.
+function Restore-WxReadWindow { $script:awake=$true }
+function Get-ChatRecipient { return 'fixture' }
+function Test-RecipientTitle { return $true }
+function Read-WxHistory($packet,$list,$initial) {
+    $initial.messages=@($photo)
+    return $initial
+}
+$case='recycled'
+$script:visible=@()
+$context=@()
+foreach ($i in 1..5) {
+    $digest='#'+([string]$i)*64
+    $name=if ($i -eq 3) {'fixture'} else {"neighbor-$i"}
+    $context+="1.$i$digest"
+    $script:visible+=@{name=$name;key="2.$i$digest"}
+}
+$script:selected=$script:visible[2].key
+$read=@{action='read-chat';recipient='fixture';window=$packet.window;rowKey=$context[2];rowContext=$context
+    includeHistory=$true;includeHistoryMedia=$true;includeImagePreviews=$true;includeChatMedia=$true}
+$verified=Read-ChatWindow $read
+if (!$verified.verified -or $verified.verifiedRowKey -cne $script:selected) {throw 'missing verified runtime key'}
+$packet.imageKey=$verified.messages[0].imageKey
+$packet.rowKey=$context[2]
+$packet.rowContext=$context
+try {Open-WxChatImage $packet;throw 're-resolved an old key when opening'} catch {if ($_.Exception.Message -ne 'chat-target') {throw}}
+$packet.rowKey=$verified.verifiedRowKey
+$opened=Open-WxChatImage $packet
+if (!$opened.requested -or [WxWindow]::clicks -ne 3) { throw 'verified runtime key did not open exactly one image' }
+$script:selected=$script:visible[1].key
+try {Open-WxChatImage $packet;throw 'opened image after switching rows'} catch {if ($_.Exception.Message -ne 'chat-target') {throw}}
+if ([WxWindow]::clicks -ne 3) {throw 'unexpected click after switch'}
+$script:selected=$script:visible[2].key
+$read.includeHistoryMedia=$false
+$read.includeImagePreviews=$false
+$read.includeChatMedia=$false
+if ((Read-ChatWindow $read).ContainsKey('verifiedRowKey')) {throw 'unexpected runtime key on text-only read'}
+'media pass'

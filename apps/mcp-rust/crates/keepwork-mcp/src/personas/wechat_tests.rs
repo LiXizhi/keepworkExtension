@@ -3,6 +3,10 @@ use std::sync::Arc;
 use tokio::sync::oneshot::{Receiver, Sender};
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_tests/local_history.rs"]
+mod local_history;
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
 #[path = "wechat_group_alias_tests.rs"]
 mod group_aliases;
 

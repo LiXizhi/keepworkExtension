@@ -26,6 +26,10 @@ struct Window {
     unified: bool,
     #[serde(rename = "ocrFallback", default, skip_serializing_if = "std::ops::Not::not")]
     ocr_fallback: bool,
+    // Returned only by the native picker. Never copy this into a client view.
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    #[serde(rename = "localHistoryAccount", default, skip_serializing)]
+    local_history_account: Option<String>,
 }
 
 impl Window {
@@ -525,6 +529,19 @@ impl PersonaWechat {
     }
 
     fn view_locked(&self, state: &mut State, owner: &str, id: &str) -> Value {
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        {
+            let mut view = self.connection_view(state, owner, id);
+            if state.inbox.is_none() {
+                self.local_view(owner, id, &mut view);
+            }
+            view
+        }
+        #[cfg(not(all(windows, not(target_vendor = "win7"))))]
+        self.connection_view(state, owner, id)
+    }
+
+    fn connection_view(&self, state: &mut State, owner: &str, id: &str) -> Value {
         let mut view = json!({"enabled": false, "status": "未绑定",
             "machine": gethostname::gethostname().to_string_lossy()});
         if !(self.available)() {
@@ -671,6 +688,15 @@ impl PersonaWechat {
                     view["windowsChatReadGranted"] = json!(true);
                     if binding.window.image_preview {
                         view["windowsImagePreviewGranted"] = json!(true);
+                        #[cfg(all(windows, not(target_vendor = "win7")))]
+                        if !self.mac && !wechat_native::uia_only() {
+                            view["windowsChatMediaVersion"] = json!(1);
+                            view["windowsAutoMediaVersion"] = json!(1);
+                            view["windowsImageCacheVersion"] = json!(1);
+                            if self.click_key.is_some() {
+                                view["windowsImageOpenVersion"] = json!(1);
+                            }
+                        }
                     }
                     if binding.window.history {
                         view["windowsHistoryGranted"] = json!(true);
@@ -728,6 +754,15 @@ impl PersonaWechat {
             return Err(PersonaError::bad(CHANGED));
         }
         #[cfg(not(target_vendor = "win7"))]
+        {
+            if let Some(b) = state.binding.as_ref() {
+                self.forget_history_access(&b.owner, &b.id)?;
+            }
+            if let Some(b) = state.inbox.as_ref() {
+                b.revoke_local_access()?;
+            }
+        }
+        #[cfg(not(target_vendor = "win7"))]
         if let Some(inbox) = &state.inbox {
             inbox.revoke()?;
             state.inbox = None;
@@ -752,6 +787,8 @@ impl PersonaWechat {
     pub(crate) fn remove(&self, owner: &str, id: &str) -> Result<(), PersonaError> {
         let mut state = self.lock();
         state.cancel(owner, id, false);
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        self.forget_history_access(owner, id)?;
 #[cfg(all(windows, not(target_vendor = "win7")))]
         if let Some(inbox) = state.inbox.as_ref().filter(|b| b.belongs_to(owner, id)) {
             inbox.revoke()?;

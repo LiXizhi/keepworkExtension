@@ -67,12 +67,17 @@ pub(super) fn desktop_wechat_connect_click(
     let message = if let Some(data) = submit {
         let invalid = || "请核对微信会话和正文".to_string();
         let name = data["recipient"].as_str().filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)).ok_or_else(invalid)?;
-        let checked = data["snapshotTime"].as_i64().ok_or_else(invalid)?;
-        if let Some(op @ ("read-visual-chat" | "watch-visual-chat")) = data["operation"].as_str() {
-            format!("wechat-visual-v1\n{challenge}\n{time}\n{account}\n{id}\n{checked}\n{name}\n{op}")
+        if cfg!(windows) && data["operation"] == "directory-open-image" {
+            let image = data["imageKey"].as_str().filter(|s| s.len() == 44 && !s.chars().any(char::is_control)).ok_or_else(invalid)?;
+            format!("wechat-open-image-v1\n{challenge}\n{time}\n{account}\n{id}\n{name}\n{image}")
         } else {
-            let text = data["text"].as_str().filter(|s| !s.trim().is_empty() && s.encode_utf16().count()<=12000).ok_or_else(invalid)?;
-            format!("wechat-submit-v1\n{challenge}\n{time}\n{account}\n{id}\n{checked}\n{name}\n{text}")
+            let checked = data["snapshotTime"].as_i64().ok_or_else(invalid)?;
+            if let Some(op @ ("read-visual-chat" | "watch-visual-chat")) = data["operation"].as_str() {
+                format!("wechat-visual-v1\n{challenge}\n{time}\n{account}\n{id}\n{checked}\n{name}\n{op}")
+            } else {
+                let text = data["text"].as_str().filter(|s| !s.trim().is_empty() && s.encode_utf16().count()<=12000).ok_or_else(invalid)?;
+                format!("wechat-submit-v1\n{challenge}\n{time}\n{account}\n{id}\n{checked}\n{name}\n{text}")
+            }
         }
     } else {
         format!("wechat-connect-v1\n{challenge}\n{time}\n{account}\n{id}\n{choice}")

@@ -174,6 +174,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   let webAction = null;
   let wechatClickUntil = 0;
   let wechatSubmitUntil = 0;
+  let wechatPictureFolderUntil = 0;
   let wechatVisual = null;
   if (launchEnabled && ["win32","darwin"].includes(bootstrap.platform)) {{
     window.addEventListener("click", event => {{
@@ -184,6 +185,8 @@ pub fn build_main_window_init_script_with_launch_capability(
       wechatClickUntil = event.isTrusted && event.target?.closest?.('button[data-act="wechat"],button[data-wechat-connect]')
         ? performance.now() + 15000 : 0;
       wechatSubmitUntil = event.isTrusted && event.target?.closest?.('button[data-wechat-submit]')
+        ? performance.now() + 1500 : 0;
+      wechatPictureFolderUntil = event.isTrusted && event.target?.closest?.('button[data-wechat-picture-folder]')
         ? performance.now() + 1500 : 0;
       const operation = event.isTrusted && event.target?.closest?.("button[data-wechat-visual]")?.dataset?.wechatVisual;
       wechatVisual = operation ? {{ operation, until:performance.now()+1500 }} : null;
@@ -247,6 +250,8 @@ pub fn build_main_window_init_script_with_launch_capability(
     ...(launchEnabled && bootstrap.platform === "darwin" ? {{ petCameraPresentationVersion: 1, wechatWebVersion: 1, wechatInlineVersion: 1, wechatProfileVersion: 1, wechatActionVersion: 1, wechatPersonaVersion: 1, wechatLoginStateVersion: 1, wechatLoginEventsVersion: 1, wechatChatPickerVersion: 1, wechatAllowlistVersion: 1, wechatIncomingVersion: 1, wechatDiscussionVersion: 1, wechatMenuCutoutVersion: 1, wechatSessionsVersion: 1 }} : {{}}),
     ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1 }} : {{}}),
     ...(launchEnabled && ["win32","darwin"].includes(bootstrap.platform) ? {{ wechatConnectVersion: 1, wechatSubmitTextVersion: 1, wechatVisualVersion: 1 }} : {{}}),
+    ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatImageOpenVersion: 1 }} : {{}}),
+    ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatPictureFolderVersion: 1 }} : {{}}),
     ...(["darwin", "win32"].includes(bootstrap.platform) ? {{ browserSurfaceVersion: 1, remoteDialogueVersion: 1, remotePhoneVersion: 1, remotePhoneCaptionVersion: 1, remotePhoneActivityVersion: 1 }} : {{}}),
     ...(bootstrap.platform === "darwin" ? {{ browserSurfaceViewportVersion: 1, browserSurfaceScaleVersion: 1 }} : {{}}),
   }});
@@ -268,6 +273,16 @@ pub fn build_main_window_init_script_with_launch_capability(
           webChatClick = false;
           wechatClickUntil = 0;
           return invokeLaunch("desktop_wechat_web", {{ session, layout, profile }});
+        }},
+      }} : {{}}),
+      ...(capabilities.wechatPictureFolderVersion === 1 ? {{
+        wechatPictureFolder: (op, args) => {{
+          if (!["pick", "get", "remove", "list", "read"].includes(op)) return Promise.reject(new Error("不支持的图片文件夹操作"));
+          if (op === "pick") {{
+            if (!wechatPictureFolderUntil || performance.now() > wechatPictureFolderUntil) return Promise.reject(new Error("请点击选择微信大图文件夹"));
+            wechatPictureFolderUntil = 0;
+          }}
+          return invokeLaunch("desktop_wechat_picture_folder", {{ op, args }});
         }},
       }} : {{}}),
       ...(capabilities.wechatConnectVersion === 1 ? {{

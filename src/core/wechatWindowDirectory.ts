@@ -155,6 +155,8 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
     $unified=[object]::Equals($request.offerUnified,$true)
     $fallback=$unified -and [object]::Equals($request.offerOcrFallback,$true)
     $ocr=[object]::Equals($request.offerOcrInbox,$true)
+    $offerLocal=[object]::Equals($request.offerLocalHistory,$true) -and $request.uiaOnly -ne $true -and
+        [object]::Equals($offerChatRead,$true) -and [object]::Equals($request.offerHistory,$true)
     if ($ocr) { $offerChatRead=$false; $offerTargetDraft=$false }
     $form = New-Object Windows.Forms.Form -Property @{
         Text='Keepwork · 连接本机微信窗口'; Width=520; Height=280; StartPosition='CenterScreen'
@@ -183,16 +185,12 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
             }
             if ($unified) {
                 $sendOption.Text='允许分身直接发送文字消息，免逐条确认'
-                $details.Text='仅在本次 UIA 连接有效。若启用 OCR 兜底，发送授权将随账号保留到主动撤销。发送可能替换剪贴板，结果不确定时不自动重发。'
+                $details.Text='发送可能替换剪贴板，结果不确定时不会重发。切换至 OCR 收件后，发送权限随账号保留，直到你主动撤销。'
             } elseif ($ocr) {
                 $sendOption.Text='允许分身自动发送文字消息，直到我主动撤销'
                 $sendOption.Checked=$false
                 $details.Text='发送前核对账号、会话和草稿。发送会替换剪贴板。结果不确定时只复查，不自动重发。'
             }
-            $allow.Text=if ($sendOption.Checked) { '授权读取和发送' } else { '同意读取' }
-            $sendOption.add_CheckedChanged({
-                $allow.Text=if ($sendOption.Checked) { '授权读取和发送' } else { '同意读取' }
-            })
             $form.Controls.AddRange(@($sendOption,$details))
         }
         if ([object]::Equals($offerChatRead,$true)) {
@@ -206,25 +204,26 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
                 Text='你指定会话后，助手可打开该会话，将窗口中可见的文字消息交给当前分身模型处理。此授权随本次窗口连接失效。'
             }
             if ($unified) {
-                $chatDetails.Text='可打开会话并将文字交给当前分身处理，可能清除微信未读。取消读取或历史同步后，将同时停用 OCR 兜底。'
+                $chatDetails.Text='打开会话可能清除微信未读。窗口中可见的文字消息可交给当前分身处理。'
             }
             $form.Height+=76; $allow.Top+=76; $cancel.Top+=76
             $form.Controls.AddRange(@($chatOption,$chatDetails))
             if ([object]::Equals($request.offerHistory,$true)) {
                 $historyOption=New-Object Windows.Forms.CheckBox -Property @{
                     Name='AllowHistory';Left=20;Top=$allow.Top;Width=457;Height=26
-                    Text='同步最近 100 条消息（打开指定会话时自动滚动，不限日期）';Checked=$true;UseMnemonic=$false
+                    Text='允许自动翻页读取最近 100 条消息（不限日期）';Checked=$true;UseMnemonic=$false
                 }
-                $chatOption.add_CheckedChanged({$historyOption.Enabled=$chatOption.Checked})
                 $form.Height+=34; $allow.Top+=34; $cancel.Top+=34
                 $form.Controls.Add($historyOption)
             }
             if ([object]::Equals($request.offerImagePreview,$true)) {
+                $imageLabel=if ($request.offerChatMedia -eq $true) {
+                    '同步头像和缩略图，本机缓存微信查看器中已打开的匹配大图'
+                } else { '同步可见图片缩略图（仅在本机显示，不交给分身）' }
                 $imageOption=New-Object Windows.Forms.CheckBox -Property @{
                     Name='AllowImagePreview';Left=20;Top=$allow.Top;Width=457;Height=26
-                    Text='同步可见图片缩略图（仅在本机显示，不交给分身）';Checked=$true;UseMnemonic=$false
+                    Text=$imageLabel;Checked=$true;UseMnemonic=$false
                 }
-                $chatOption.add_CheckedChanged({$imageOption.Enabled=$chatOption.Checked})
                 $form.Height+=34; $allow.Top+=34; $cancel.Top+=34
                 $form.Controls.Add($imageOption)
             }
@@ -233,7 +232,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
             $top=$allow.Top
             $targetOption=New-Object Windows.Forms.CheckBox -Property @{
                 Name='AllowTargetDraft';Left=20;Top=$top;Width=457;Height=25
-                Text='允许自动切换会话并填入草稿（由我手动发送）';Checked=$false;UseMnemonic=$false
+                Text='允许自动切换会话并填入草稿（由我手动发送）';Checked=$unified;UseMnemonic=$false
             }
             $targetDetails=New-Object Windows.Forms.Label -Property @{
                 Left=40;Top=($top+26);Width=437;Height=48;UseMnemonic=$false
@@ -242,29 +241,57 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
             $form.Height+=80; $allow.Top+=80; $cancel.Top+=80
             $form.Controls.AddRange(@($targetOption,$targetDetails))
             if ($unified) {
-                $targetOption.Checked=$true
-                $targetDetails.Text='UIA 连接下可打开会话、核对标题和空输入框并填入草稿。填入会替换剪贴板，仍需在微信中手动发送。'
+                $targetDetails.Text='助手先核对会话标题和空输入框。填入草稿会替换剪贴板，不会点击发送按钮。'
             } elseif ($sendOption) { $sendOption.Checked=$false }
+        }
+        if ($sendOption -or $targetOption) {
             $updateLabel={
                 $allow.Text=if ($sendOption -and $sendOption.Checked) { '授权读取和发送' }
                     elseif ($targetOption.Checked) { '授权读取和填入' } else { '同意读取' }
             }
-            $targetOption.add_CheckedChanged($updateLabel)
+            & $updateLabel
+            if ($targetOption) { $targetOption.add_CheckedChanged($updateLabel) }
             if ($sendOption) { $sendOption.add_CheckedChanged($updateLabel) }
         }
         if ($fallback -and $chatOption -and $historyOption) {
             $fallbackOption=New-Object Windows.Forms.CheckBox -Property @{
                 Name='AllowOcrFallback';Left=20;Top=$allow.Top;Width=457;Height=26
-                Text='UIA 无法恢复时允许本机 OCR 持续同步，直到主动撤销';Checked=$true;UseMnemonic=$false
+                Text='UIA 不可用时，允许本机 OCR 持续收件，直到主动撤销';Checked=$true;UseMnemonic=$false
             }
-            $updateFallback={
-                $fallbackOption.Enabled=$chatOption.Checked -and $historyOption.Checked
-                if (!$fallbackOption.Enabled) { $fallbackOption.Checked=$false }
-            }
-            $chatOption.add_CheckedChanged($updateFallback)
-            $historyOption.add_CheckedChanged($updateFallback)
             $form.Controls.Add($fallbackOption)
             $form.Height+=36; $allow.Top+=36; $cancel.Top+=36
+        }
+        if ($offerLocal) {
+            $localOption=New-Object Windows.Forms.CheckBox -Property @{
+                Name='AllowLocalHistory';Left=20;Top=$allow.Top;Width=457;Height=26
+                Text='在本机保存会话列表和聊天记录，允许离线查看';Checked=$true;UseMnemonic=$false
+            }
+            $localDetails=New-Object Windows.Forms.Label -Property @{
+                Left=40;Top=($allow.Top+26);Width=437;Height=48;UseMnemonic=$false
+                Text='本机 OCR 会核对微信号，可能切到微信。重启后，同一 Keepwork 账号和分身可在微信未启动时只读查看。可在渠道设置中撤销。'
+            }
+            $form.Controls.AddRange(@($localOption,$localDetails))
+            $form.Height+=80; $allow.Top+=80; $cancel.Top+=80
+            $form.AutoScroll=$true
+            $form.Height=[Math]::Min($form.Height,[Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea.Height)
+        }
+        if ($chatOption) {
+            # UIA history and images require message access. Background OCR
+            # and offline viewing independently require the history scope.
+            $updateReadOptions={
+                foreach ($child in $historyOption,$imageOption) {
+                    if (!$child) { continue }
+                    $child.Enabled=$chatOption.Checked
+                    if (!$child.Enabled) { $child.Checked=$false }
+                }
+                foreach ($child in $fallbackOption,$localOption) {
+                    if (!$child) { continue }
+                    $child.Enabled=$chatOption.Checked -and $historyOption.Checked
+                    if (!$child.Enabled) { $child.Checked=$false }
+                }
+            }
+            $chatOption.add_CheckedChanged($updateReadOptions)
+            if ($historyOption) { $historyOption.add_CheckedChanged($updateReadOptions) }
         }
         $form.CancelButton=$cancel; $form.AcceptButton=$cancel
         $scanTimer.add_Tick({
@@ -307,7 +334,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
                     $label.Text='分身「'+$persona+'」申请只读诊断当前微信窗口。只使用 Windows UI Automation 读取会话和消息，已禁用图片文字识别、发送和草稿。同步时可能滚动列表。助手退出后授权失效。'
                 } elseif ($unified) {
                     $label.Text='分身「'+$persona+'」将优先用 Windows UIA 读取会话列表，必要时还原窗口、切回聊天页并滚动。UIA 授权在窗口关闭或助手退出后失效。'
-                    if ($fallback) { $label.Text+='若启用 OCR 兜底，将核对本人账号，在本机保留每个会话最近 100 条，可能切至前台。缩略图和草稿仅限 UIA。' }
+                    if ($fallback) { $label.Text+='OCR 收件会核对账号、在本机保留近期消息，可能切至前台。缩略图和草稿仅限 UIA。' }
                 } elseif ($ocr) {
                     $label.Text='分身「'+$persona+'」申请使用本机 OCR 持续同步微信，每个会话保留最近 100 条。同步可能切到前台、打开会话并清除微信未读。授权持续到主动撤销。确认后请暂停操作，助手将自动核对本人微信号。仅在换号或无法核实时需要确认。'
                 }
@@ -339,10 +366,15 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
         if ($fallback -and $fallbackOption -and $fallbackOption.Enabled -and $fallbackOption.Checked -and $grant.history) {
             $grant.ocrFallback=$true
         }
-        if ($ocr) {
+        $local=$offerLocal -and $localOption.Enabled -and $localOption.Checked -and ($ocr -or $grant.history)
+        if ($ocr -or $local) {
             $timer.Stop()
             Wait-InboxConsentIdle
-            return Get-InboxIdentity $grant $true
+            # A UIA grant uses only the verified account. Do not import any
+            # background collection, send or other OCR permissions from this probe.
+            $profile=Get-InboxIdentity $grant.Clone() $true -localHistory $local
+            if ($ocr) { $grant=$profile }
+            if ($local) { $grant.localHistoryAccount=$profile.ocrAccount }
         }
         return $grant
     } finally { $scanTimer.Dispose(); $timer.Dispose(); $form.Dispose() }
@@ -420,7 +452,7 @@ function Convert-SessionWords($words,$anchors=$null) {
 function Read-VisualWords($image,$chat=$false) {
     if (!$image) { return }
     if ($request.uiaOnly -eq $true) { $image.Dispose(); throw 'uia-only' }
-    if ($request.window.ocrInboxVersion -eq 1 -or $request.offerOcrInbox -eq $true -or $request.action -cin 'ocr-identify','ocr-fallback') {
+    if ($request.window.ocrInboxVersion -eq 1 -or $request.offerOcrInbox -eq $true -or $request.offerLocalHistory -eq $true -or $request.action -cin 'ocr-identify','ocr-fallback') {
         try {
             if (!(Get-Command Read-BundledVisualWords -CommandType Function -ErrorAction SilentlyContinue)) { throw 'missing-ocr' }
             Read-BundledVisualWords $image $chat
@@ -779,7 +811,7 @@ function Get-ConfirmedInboxBitmap($guard) {
     }
     throw 'ocr-confirm-view'
 }
-function Get-InboxIdentity($grant,[bool]$interactive,$previous=$null,[bool]$background=$false) {
+function Get-InboxIdentity($grant,[bool]$interactive,$previous=$null,[bool]$background=$false,[bool]$localHistory=$false) {
     $guard=New-InboxGuard $grant $background
     try {
         Enter-InboxWindow $guard $true
@@ -840,6 +872,12 @@ function Get-InboxIdentity($grant,[bool]$interactive,$previous=$null,[bool]$back
             }
         }
         $recognized=$account
+        # A manually typed ID alone cannot unlock a persistent offline copy.
+        # A fallback may only carry over the original grant for this account.
+        if ($localHistory -and (!$recognized -or
+            ($request.window.localHistoryAccount -and $request.window.localHistoryAccount -cne $recognized))) {
+            throw 'local-history-account'
+        }
         $confirmedByOwner=$false
         if ($previous) {
             if ($avatar -cne $previous.ocrAvatar) { throw 'ocr-account' }
@@ -857,6 +895,7 @@ function Get-InboxIdentity($grant,[bool]$interactive,$previous=$null,[bool]$back
             $confirmedByOwner=$true
         }
         if (!$account) { throw 'ocr-account' }
+        if ($localHistory -and $account -cne $recognized) { throw 'local-history-account' }
         $grant.ocrProfile=if ($account -ceq $recognized) { 'verified' } else { $proof }
         if ($interactive -or $confirmedByOwner) { $image=Get-ConfirmedInboxBitmap $guard }
         else { $image=Get-InboxBitmap $guard $true }
@@ -874,7 +913,10 @@ function Start-InboxFallback($window) {
     $grant=@{pid=$window.pid;hwnd=$window.hwnd;started=$window.started;sendMode=$window.sendMode}
     if (!(Resolve-Grant $grant)) { throw 'gone' }
     Wait-InboxConsentIdle
-    return Get-InboxIdentity $grant $true
+    $local=![string]::IsNullOrEmpty($window.localHistoryAccount)
+    $grant=Get-InboxIdentity $grant $true -localHistory $local
+    if ($local) { $grant.localHistoryAccount=$grant.ocrAccount }
+    return $grant
 }
 function Resolve-InboxIdentity($packet) {
     $choices=@(Get-Candidates | Where-Object {
@@ -1577,6 +1619,7 @@ function Get-WxPage($grant) {
     $area=$list.Current.BoundingRectangle
     if ($area.IsEmpty -or $area.Height -lt 36 -or $area.Width -lt 32) { throw 'chat-list' }
     $rows=@()
+    $faces=@(); $slots=[Collections.Generic.List[int]]::new()
     foreach ($item in $list.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) {
         $current=$item.Current
         if ($current.ProcessId -ne $grant.pid -or $current.IsOffscreen -or
@@ -1590,7 +1633,33 @@ function Get-WxPage($grant) {
         $row.key=Get-WxRowKey $item
         $row.top=[int]($rect.Top-$area.Top)
         $row.cut=$rect.Top -lt ($area.Top-1) -or $rect.Bottom -gt ($area.Bottom+1)
+        if ($directoryPhotos -and !$row.cut -and $current.ClassName -ceq 'mmui::ChatSessionCell' -and
+            $current.AutomationId -ceq ('session_item_'+$row.name) -and $rect.Left -ge $area.Left-1 -and
+            $rect.Right -le $area.Right+1 -and !$directoryPhotos.byKey.ContainsKey($row.key)) {
+            $slots.AddRange([int[]]@($rect.Left,$rect.Top,$rect.Right,$rect.Bottom))
+            $faces+=@{item=$item;rect=$rect;row=$row}
+        }
         $rows+=$row
+    }
+    if ($faces.Count -and $directoryPhotos.remaining -gt 0 -and (Resolve-Grant $grant) -eq $handle) {
+        # A capture error must not prevent the first UIA scroll. Disable only
+        # optional avatar capture for the rest of this pass.
+        try { $photos=[WxWindow]::SessionAvatarSlots($handle,$slots.ToArray()) }
+        catch { $photos=$null; $directoryPhotos.remaining=0 }
+        if ($photos -and $photos.Length -eq $faces.Count -and $list.Current.BoundingRectangle -eq $area) {
+            for ($i=0;$i -lt $faces.Count;$i++) {
+                $face=$faces[$i];$url=$photos[$i]
+                if (!$url -or $url.Length -gt 10000 -or $url.Length -gt $directoryPhotos.remaining) { continue }
+                try {
+                    $fresh=$face.item.Current
+                    if ($fresh.ProcessId -ne $grant.pid -or $fresh.IsOffscreen -or $fresh.BoundingRectangle -ne $face.rect -or
+                        $fresh.ClassName -cne 'mmui::ChatSessionCell' -or $fresh.AutomationId -cne ('session_item_'+$face.row.name) -or
+                        (Get-WxRowKey $face.item) -cne $face.row.key) { continue }
+                    $directoryPhotos.byKey[$face.row.key]=@{name=$face.row.name;url=$url}
+                    $directoryPhotos.remaining-=$url.Length
+                } catch { continue }
+            }
+        }
     }
     # Windows PowerShell 5.1 does not sort a hashtable by a named property.
     $rows=@($rows | Sort-Object { $_.top })
@@ -1611,13 +1680,15 @@ function Move-WxPage($grant,$page,[int]$direction,$guard,[int]$units=0) {
     if ([DateTime]::UtcNow -ge $guard.until) { throw 'scan-timeout' }
     if ([WxWindow]::UserChanged($guard.input,$guard.backgroundList)) { throw 'scan-user' }
     if ((Resolve-Grant $grant) -ne $page.handle) { throw 'gone' }
+    $wheel=if ($guard.singleWheel) { 1 } else { $page.wheel }
+    $normalStep=$units -eq 0
     if ($page.scroll -and $page.percent -ge 0) {
         $step=[Math]::Max(0.5,$page.scroll.Current.VerticalViewSize * 0.58)
         $next=[Math]::Max(0.0,[Math]::Min(100.0,($page.percent+$direction*$step)))
         $page.scroll.SetScrollPercent(-1,$next)
     } else {
         $area=$page.area
-        if (!$units) { $units=120*$page.wheel }
+        if (!$units) { $units=120*$wheel }
         if (![WxWindow]::WheelList($page.handle,[int]($area.Left+$area.Width*0.5),[int]($area.Top+$area.Height*0.5),($direction*$units))) { throw 'scan-scroll' }
     }
     # Qt is still animating and recycling cells at 110 ms on Windows.
@@ -1628,7 +1699,22 @@ function Move-WxPage($grant,$page,[int]$direction,$guard,[int]$units=0) {
         $nextPage=Get-WxPage $grant
     }
     if ([WxWindow]::UserChanged($guard.input,$guard.backgroundList)) { throw 'scan-user' }
-    if ($page.wheel -gt 1 -and $units -eq 120*$page.wheel) {
+    # Qt can accept a multi-notch WM_MOUSEWHEEL without moving the list.
+    # Probe once per direction, on an unchanged viewport and only for an
+    # explicit directory scan. Never replay a targeting or restoration step.
+    if ($guard.probeWheel -and $normalStep -and $units -gt 120 -and
+        $nextPage.mark -ceq $page.mark -and $nextPage.area -eq $page.area -and
+        !$guard.probed.ContainsKey($direction)) {
+        $guard.probed[$direction]=$true
+        $nextPage=Move-WxPage $grant $nextPage $direction $guard 120
+        if ($nextPage.mark -cne $page.mark) {
+            $guard.singleWheel=$true
+            $guard.stride=0
+            $wheel=1
+            $units=120
+        }
+    }
+    if ($units -eq 120*$wheel) {
         $pos=[Array]::IndexOf(@($page.rows.key),$nextPage.rows[0].key)
         if ($pos -ge 0) {
             $pixels=[Math]::Abs($page.rows[$pos].top-$nextPage.rows[0].top)
@@ -1691,7 +1777,14 @@ function Find-WxTargetRow($rows,$target) {
 }
 function Read-WxDirectory($grant,$target,[bool]$retry=$true) {
     $startedScan=[DateTime]::UtcNow
-    $guard=@{until=[DateTime]::UtcNow.AddSeconds(80);input=[WxWindow]::InputTick();backgroundList=[IntPtr]::Zero}
+    # Scope the cache to this one explicit list scan and its overlapping pages.
+    $directoryPhotos=$null
+    if (!$target -and $request.action -ceq 'directory' -and [object]::Equals($request.includeDirectoryAvatars,$true) -and
+        $grant.chatReadVersion -eq 1 -and [object]::Equals($grant.imagePreview,$true)) {
+        $directoryPhotos=@{byKey=@{};remaining=4*1024*1024}
+    }
+    $guard=@{until=[DateTime]::UtcNow.AddSeconds(80);input=[WxWindow]::InputTick();backgroundList=[IntPtr]::Zero
+        probeWheel=(!$target -and $request.action -ceq 'directory');probed=@{}}
     $saved=Get-WxPage $grant
     if ((!$target -or $target.read) -and [WxWindow]::GetForegroundWindow() -ne $saved.handle) { $guard.backgroundList=$saved.handle }
     $page=$saved
@@ -1770,6 +1863,7 @@ function Read-WxDirectory($grant,$target,[bool]$retry=$true) {
     } finally {
         if (!$found -and ![WxWindow]::UserChanged($guard.input,$guard.backgroundList)) {
             try {
+                $guard.probeWheel=$false
                 $guard.until=[DateTime]::UtcNow.AddSeconds(35)
                 if ($saved.percent -ge 0) {
                     if ((Resolve-Grant $grant) -eq $saved.handle) { $saved.scroll.SetScrollPercent(-1,$saved.percent); Start-Sleep -Milliseconds 140 }
@@ -1785,7 +1879,8 @@ function Read-WxDirectory($grant,$target,[bool]$retry=$true) {
                             if ($direction -and $toward -ne $direction) { break }
                             $direction=$toward
                             if ($guard.stride -gt 0 -and [Math]::Abs($distance) -lt $guard.stride) {
-                                $units=[Math]::Max(1,[int]([Math]::Abs($distance)*120*$page.wheel/$guard.stride))
+                                $wheel=if ($guard.singleWheel) { 1 } else { $page.wheel }
+                                $units=[Math]::Max(1,[int]([Math]::Abs($distance)*120*$wheel/$guard.stride))
                             }
                         }
                         if (!$direction) { break }
@@ -1832,6 +1927,12 @@ function Read-WxDirectory($grant,$target,[bool]$retry=$true) {
     }
     if (!$result.complete) { $result.notice='本次读取 '+$result.rows.Count+' 个会话，同步未完成。'+$result.notice }
     if (!(Resolve-Grant $grant)) { throw 'gone' }
+    if ($directoryPhotos) {
+        foreach ($row in $result.rows) {
+            $photo=$directoryPhotos.byKey[$row.key]
+            if ($photo -and $photo.name -ceq $row.name) { $row.avatarPreview=$photo.url }
+        }
+    }
     return $result
 }
 function Assert-WxSelected($packet) {

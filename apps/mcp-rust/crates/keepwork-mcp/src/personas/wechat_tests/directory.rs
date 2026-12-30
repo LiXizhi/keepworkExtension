@@ -286,19 +286,123 @@ async fn directory_image_previews_require_matching_offer_grant_and_read_request(
         assert_eq!(view["windowsImagePreviewVersion"], 1);
         assert_eq!(view["windowsImagePreviewGranted"] == true, offer && grant);
         let result = f
-            .action(json!({"action":"directory-read","directoryId":view["directoryId"],
-                "recipient":"合成会话","rowKey":"8.2","imagePreviewVersion":if request { 1 } else { 0 }}))
+            .action(
+                json!({"action":"directory-read","directoryId":view["directoryId"],
+                "recipient":"合成会话","rowKey":"8.2","windowsChatMediaVersion":1,
+                "imagePreviewVersion":if request { 1 } else { 0 }}),
+            )
             .await
             .unwrap();
         assert_eq!(result["messages"][0]["text"], "[图片]");
         let mock = f.mock.lock().unwrap();
         let read = mock.calls.last().unwrap();
         assert_eq!(read["action"], "read-chat");
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        assert_eq!(read["includeChatMedia"] == true, offer && grant && request);
         assert_eq!(
             read["includeImagePreviews"] == true,
             offer && grant && request
         );
     }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[tokio::test]
+async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_session() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let mut f = Fixture::new();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    Arc::get_mut(&mut f.service).unwrap().click_key = Some(key.public_key().as_ref().to_vec());
+    {
+        let mut mock = f.mock.lock().unwrap();
+        mock.selection["chatReadVersion"] = json!(1);
+        mock.selection["imagePreview"] = json!(true);
+        mock.selection["history"] = json!(true);
+        mock.snapshot["rows"][0]["key"] = json!("8.2");
+    }
+    let view = f
+        .action(json!({"action":"connect-windows","directoryVersion":1,
+        "chatReadVersion":1,"imagePreviewVersion":1,"historyVersion":2}))
+        .await
+        .unwrap();
+    assert_eq!(view["windowsImageOpenVersion"], 1);
+    assert_eq!(view["windowsChatMediaVersion"], 1);
+    assert_eq!(view["windowsAutoMediaVersion"], 1);
+    assert_eq!(view["windowsImageCacheVersion"], 1);
+    let image = STANDARD.encode([19; 32]);
+    let avatar = "data:image/png;base64,iVBORw0KGgoAAAA=";
+    {
+        let mut mock = f.mock.lock().unwrap();
+        mock.snapshot["rows"][0]["avatarPreview"] = json!(avatar);
+        mock.receipt = Some(json!({"recipient":"合成会话","verified":true,
+            "viewerCopy":{"key":image,"url":avatar},
+            "history":{"version":2,"maxMessages":100,"reason":"start","visibleCount":0,"restored":true},
+            "messages":[{"text":"[图片]","imagePreview":"data:image/jpeg;base64,/9j/AAAA","imageKey":image}]}));
+    }
+    let scan = f
+        .action(
+            json!({"action":"directory-sync","directoryId":view["directoryId"],
+        "confirmed":true,"windowsAutoMediaVersion":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan["directoryRows"][0]["avatarPreview"], avatar);
+    assert!(scan["rows"][0].get("avatarPreview").is_none());
+    assert_eq!(
+        f.mock.lock().unwrap().calls.last().unwrap()["includeDirectoryAvatars"],
+        true
+    );
+    let mut read = json!({"action":"directory-read","directoryId":view["directoryId"],
+        "recipient":"合成会话","rowKey":"8.2","historyVersion":2,"imagePreviewVersion":1,
+        "windowsChatMediaVersion":1,"windowsAutoMediaVersion":1});
+    let legacy = f.action(read.clone()).await.unwrap();
+    assert!(legacy.get("viewerCopy").is_none());
+    assert!(f.mock.lock().unwrap().calls.last().unwrap().get("includeImageCache").is_none());
+    read["windowsImageCacheVersion"] = json!(1);
+    let cached = f.action(read).await.unwrap();
+    assert_eq!(cached["viewerCopy"]["url"], avatar);
+    assert_eq!(cached["viewerCopy"]["key"], image);
+    assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["includeImageCache"], true);
+    assert_eq!(
+        f.mock.lock().unwrap().calls.last().unwrap()["includeHistoryMedia"],
+        true
+    );
+    let time = now_ms();
+    let session = view["draftSession"].as_str().unwrap();
+    let signed =
+        format!("wechat-open-image-v1\n{session}\n{time}\nowner\npersona\n合成会话\n{image}");
+    let click =
+        json!({"time":time,"signature":STANDARD.encode(key.sign(signed.as_bytes()).as_ref())});
+    let input = json!({"action":"directory-open-image","directoryId":view["directoryId"],
+        "recipient":"合成会话","rowKey":"8.2","windowsImageOpenVersion":1,"draftSession":session,
+        "imageKey":image,"click":click,"windowsAutoMediaVersion":1});
+    for (field, value) in [
+        ("imageKey", json!(STANDARD.encode([13; 32]))),
+        ("draftSession", json!("stale")),
+        ("background", json!(true)),
+        ("recipient", json!("另一会话")),
+        ("click", Value::Null),
+    ] {
+        let mut changed = input.clone();
+        changed[field] = value;
+        assert!(f.action(changed).await.is_err());
+    }
+    assert_eq!(
+        f.action(input.clone()).await.unwrap(),
+        json!({"requested":true})
+    );
+    assert!(f.action(input).await.is_err());
+    let mock = f.mock.lock().unwrap();
+    let calls: Vec<_> = mock
+        .calls
+        .iter()
+        .filter(|p| p["action"] == "open-image")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["imageKey"], image);
+    assert_eq!(calls[0]["seekImage"], true);
+    assert!(calls[0].get("click").is_none());
 }
 
 #[tokio::test]

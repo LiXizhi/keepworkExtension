@@ -220,6 +220,10 @@ fn fingerprint(m: &Value) -> String {
 }
 
 impl History {
+    pub fn aged_out(&self, seq: u64) -> bool {
+        self.0.first().is_some_and(|first| seq < first.seq)
+    }
+
     pub fn append_sent(&mut self, row: &mut Entry, message: Value) {
         row.last_seq = row.last_seq.max(100) + 1;
         row.suppress_preview = false;

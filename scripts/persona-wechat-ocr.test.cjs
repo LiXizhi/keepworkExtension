@@ -568,12 +568,26 @@ if ($bound.ocrProfile -cne 'verified' -or $script:confirmations -ne 1) { throw '
 $request=@{persona='p';inboxOwner='u';savedInboxScope=[WxWindow]::InboxKey(('u'+[char]0+'p'),'wxid_first').Substring(4)}
 $again=Get-InboxIdentity @{pid=1} $true
 if ($again.ocrAccount -cne 'wxid_first' -or $script:confirmations -ne 1) { throw 'unexpected confirmation' }
+function Wait-InboxConsentIdle {}
+$request.window=@{pid=1;hwnd='1';started='2';unified=$true;ocrFallback=$true;history=$true;chatReadVersion=1}
+$legacy=Start-InboxFallback $request.window
+if ($legacy.localHistoryAccount) { throw 'offline grant inferred from OCR permission' }
+$request.window.localHistoryAccount='wxid_first'
+$same=Start-InboxFallback $request.window
+if ($same.localHistoryAccount -cne $same.ocrAccount -or !$same.localHistoryAccount) { throw 'missing offline grant' }
 $script:account='微信号:wxid_second'
+try { $null=Start-InboxFallback $request.window;throw 'offline grant transferred' }
+catch { if ($_.Exception.Message -ne 'local-history-account') { throw } }
+$request.Remove('window')
+try { $null=Get-InboxIdentity @{pid=1} $true -localHistory $true;throw 'typed account mismatch' }
+catch { if ($_.Exception.Message -ne 'local-history-account') { throw } }
 $changed=Get-InboxIdentity @{pid=1} $true
-if ($script:confirmations -ne 2 -or $changed.ocrProfile -cne 'manual:stable') { throw 'silent account change' }
+if ($script:confirmations -ne 3 -or $changed.ocrProfile -cne 'manual:stable') { throw 'silent account change' }
 try { $null=Get-InboxIdentity @{pid=1} $false $bound;throw 'wrong account' }
 catch { if ($_.Exception.Message -ne 'ocr-account') { throw } }
 $script:account='***'
+try { $null=Get-InboxIdentity @{pid=1} $true -localHistory $true;throw 'offline access without identity' }
+catch { if ($_.Exception.Message -ne 'local-history-account') { throw } }
 $manual=Get-InboxIdentity @{pid=1} $true
 if ($manual.ocrProfile -cne 'manual:stable') { throw 'manual proof' }
 $valid=Get-InboxIdentity @{pid=1} $false $manual
