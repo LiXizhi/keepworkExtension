@@ -18,6 +18,7 @@ use super::native::{spawn_shell, ChildControl, PtyControl, PtySize};
 
 use super::{assert_allowed_command, GLOBAL_TERMINAL_CAP, OUTPUT_CHAR_CAP};
 use crate::http::json_response;
+use crate::ssh_files::TerminalLogin;
 
 const TERMINAL_IDLE_MS: i64 = 30 * 60 * 1000;
 const MAX_INPUT_LENGTH: usize = 64_000;
@@ -36,10 +37,18 @@ pub struct TerminalOutputEvent {
     pub closed: bool,
 }
 
+pub(crate) struct SshCommand {
+    pub executable: String,
+    pub args: Vec<String>,
+    pub login: Option<TerminalLogin>,
+}
+
 struct TerminalSession {
     id: String,
     owner: String,
     cwd: String,
+    ssh_profile: Option<String>,
+    ssh_login: Mutex<Option<TerminalLogin>>,
     master: Mutex<Option<Box<dyn PtyControl>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     child: Mutex<Option<Box<dyn ChildControl>>>,
@@ -107,6 +116,7 @@ impl TerminalSession {
     }
 
     fn finish(&self) {
+        self.ssh_login.lock().expect("SSH login").take();
         let mut listeners = self.listeners.lock().expect("terminal listeners");
         if !self.closed.swap(true, Ordering::SeqCst) {
             // Neither EOF nor an explicit close supplies a verified exit code.
@@ -135,7 +145,10 @@ impl TerminalSession {
     }
 
     fn output_since(&self, cursor: usize) -> Value {
-        self.touched_at.store(now_millis(), Ordering::SeqCst);
+        // Polling a suspended SSH tab must not keep its login alive forever.
+        if self.ssh_profile.is_none() {
+            self.touched_at.store(now_millis(), Ordering::SeqCst);
+        }
         let output = self.output.lock().expect("terminal output");
         let base = self.base_cursor.load(Ordering::SeqCst) as usize;
         let reset = cursor < base;
@@ -150,6 +163,15 @@ impl TerminalSession {
             fields.insert("cursor".into(), json!(base + utf16_len(&output)));
             fields.insert("reset".into(), json!(reset));
             fields.insert("output".into(), json!(text));
+            if let Some(prompt) = self
+                .ssh_login
+                .lock()
+                .expect("SSH login")
+                .as_ref()
+                .and_then(TerminalLogin::prompt)
+            {
+                fields.insert("sshPrompt".into(), prompt);
+            }
         }
         body
     }
@@ -257,6 +279,65 @@ impl TerminalManager {
         cols_raw: Option<f64>,
         rows_raw: Option<f64>,
     ) -> Result<Value, String> {
+        self.create_process(root, cwd, owner, (cols_raw, rows_raw), None)
+    }
+
+    // The SSH route supplies a fixed binary and validated arguments. A failure
+    // must never leave the user typing remote commands into a local shell.
+    pub(crate) fn create_ssh(
+        &self,
+        root: &std::path::Path,
+        origin: &str,
+        profile: &str,
+        dimensions: (Option<f64>, Option<f64>),
+        command: SshCommand,
+    ) -> Result<Value, String> {
+        self.create_process(root, None, origin, dimensions, Some((profile, command)))
+    }
+
+    pub(crate) fn answer_ssh(
+        &self,
+        id: &str,
+        origin: &str,
+        profile: &str,
+        prompt: &str,
+        answer: String,
+    ) -> Result<(), String> {
+        let session = self.get(id, origin).map_err(|_| "stale-revision")?;
+        if session.ssh_profile.as_deref() != Some(profile) {
+            return Err("stale-revision".into());
+        }
+        let login = session.ssh_login.lock().expect("SSH login");
+        login
+            .as_ref()
+            .ok_or("stale-revision")?
+            .answer(prompt, answer)
+    }
+
+    pub(crate) fn close_ssh(&self, profile: &str) {
+        let mut sessions = self.sessions.lock().expect("terminals");
+        let mut removed = Vec::new();
+        sessions.retain(|_, session| {
+            if session.ssh_profile.as_deref() != Some(profile) {
+                return true;
+            }
+            removed.push(Arc::clone(session));
+            false
+        });
+        drop(sessions);
+        for session in removed {
+            session.terminate();
+        }
+    }
+
+    fn create_process(
+        &self,
+        root: &std::path::Path,
+        cwd: Option<&str>,
+        owner: &str,
+        (cols_raw, rows_raw): (Option<f64>, Option<f64>),
+        ssh: Option<(&str, SshCommand)>,
+    ) -> Result<Value, String> {
         // Hold the reservation until insertion; concurrent HTTP creates must
         // not each pass the same pre-spawn count and exceed the global cap.
         let mut sessions = self.sessions.lock().expect("terminals");
@@ -297,8 +378,13 @@ impl TerminalManager {
         }
         let cols = clamp_dimension(cols_raw, DEFAULT_COLS, MIN_COLS, MAX_COLS);
         let rows = clamp_dimension(rows_raw, DEFAULT_ROWS, MIN_ROWS, MAX_ROWS);
-        let (shell, args) = shell_spec();
-        let opened = spawn_shell(&shell, &args, &resolved_cwd, PtySize { rows, cols })?;
+        let ssh_profile = ssh.as_ref().map(|(id, _)| id.to_string());
+        let ((shell, args), login) = match ssh {
+            Some((_, command)) => ((command.executable, command.args), command.login),
+            None => (shell_spec(), None),
+        };
+        let env = login.as_ref().map_or(&[][..], |login| login.env.as_slice());
+        let opened = spawn_shell(&shell, &args, &resolved_cwd, PtySize { rows, cols }, env)?;
         let backend = opened.backend;
         let mut reader = opened.reader;
 
@@ -307,6 +393,8 @@ impl TerminalManager {
             id: uuid::Uuid::new_v4().to_string(),
             owner: owner.to_string(),
             cwd: cwd_text,
+            ssh_profile,
+            ssh_login: Mutex::new(login),
             master: Mutex::new(Some(opened.master)),
             writer: Mutex::new(Some(opened.writer)),
             child: Mutex::new(Some(opened.child)),
@@ -973,6 +1061,8 @@ foreach ($token in $tokens) {{ if ($token.Type -eq 'Command') {{ throw 'Initiali
             id: id.into(),
             owner: TEST_OWNER.into(),
             cwd: "isolated fixture".into(),
+            ssh_profile: None,
+            ssh_login: Mutex::new(None),
             master: Mutex::new(Some(master)),
             writer: Mutex::new(Some(writer)),
             child: Mutex::new(Some(Box::new(HeldChild(Arc::clone(&native))))),

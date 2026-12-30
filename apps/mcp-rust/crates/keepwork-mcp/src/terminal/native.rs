@@ -47,7 +47,11 @@ pub fn spawn_shell(
     args: &[String],
     cwd: &Path,
     size: PtySize,
+    env: &[(&str, std::ffi::OsString)],
 ) -> Result<SpawnedTerminal, String> {
+    if !env.is_empty() {
+        return Err("SSH login unavailable on compatibility terminals".into());
+    }
     use super::selection::{choose_backend, spawn_guarded};
     let backend = choose_backend(true, super::system_conpty::export_presence())
         .expect("the compatibility edition retains WinPTY");
@@ -65,6 +69,7 @@ pub fn spawn_shell(
     args: &[String],
     cwd: &Path,
     size: PtySize,
+    env: &[(&str, std::ffi::OsString)],
 ) -> Result<SpawnedTerminal, String> {
     use portable_pty::{native_pty_system, CommandBuilder, MasterPty};
     struct Master(Box<dyn MasterPty + Send>);
@@ -100,6 +105,9 @@ pub fn spawn_shell(
     command.args(args);
     command.cwd(cwd);
     command.env("TERM", "xterm-256color");
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let mut child = pair
         .slave
         .spawn_command(command)
@@ -472,7 +480,7 @@ mod startup_diagnostic {
                 Err(error) => spawn_error = Some(error.to_string()),
             }
         } else {
-            match spawn_shell(shell, &case.args, cwd, PtySize { rows: 24, cols: 80 }) {
+            match spawn_shell(shell, &case.args, cwd, PtySize { rows: 24, cols: 80 }, &[]) {
                 Ok(terminal) => {
                     spawned_ms = Some(start.elapsed().as_millis());
                     pty = Some(terminal);

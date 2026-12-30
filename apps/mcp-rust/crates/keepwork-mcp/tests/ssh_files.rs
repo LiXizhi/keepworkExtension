@@ -857,3 +857,79 @@ mod terminal_roots {
         assert_eq!(result["limited"], true);
     }
 }
+
+#[tokio::test]
+async fn direct_sessions_require_the_local_owner_and_current_profile_and_are_not_rpc_methods() {
+    let f = Fixture::new();
+    let app = f.app();
+    let send = |body| post(&app, body, "fixture-token");
+    let (_, caps) = send(json!({"action":"profiles","owner":"alice"})).await;
+    assert_eq!(caps["api"], "readonly-v1");
+    if keepwork_mcp::ssh_files::available() {
+        assert_eq!(caps["sshDirectApi"], "openssh-v1");
+        assert!(caps["sshTerminal"].is_boolean());
+        if cfg!(any(target_os = "macos", windows)) {
+            assert_eq!(caps["sshPasswordApi"], "system-v1");
+            assert_eq!(caps["savedPasswordIds"], json!([]));
+        } else {
+            assert!(caps.get("sshPasswordApi").is_none());
+        }
+    }
+    let (_, saved) = send(
+        json!({"action":"save","owner":"alice","profile":{"id":"fixture",
+        "owner":"alice","user":"reader","name":"Host","host":"example.invalid","port":22,
+        "identityFile":f.home.join("missing")}}),
+    )
+    .await;
+    let revision = &saved["profile"]["revision"];
+    assert!(revision.is_string());
+    let credential = json!({"action":"save-with-password","owner":"alice",
+        "profile":saved["profile"],"password":"synthetic\ninvalid"});
+    assert_eq!(post(&app, credential.clone(), "wrong").await.0, 401);
+    let (status, failure) = send(credential.clone()).await;
+    assert_eq!(status, 400);
+    assert!(!failure.to_string().contains("synthetic"));
+    if caps["sshPasswordApi"] == "system-v1" {
+        assert_eq!(failure["error"], "ssh-password-invalid");
+    } else {
+        assert_eq!(failure["error"], "ssh-password-unsupported");
+    }
+    for action in ["save-with-password", "direct-terminal-answer"] {
+        let (_, denied) = send(
+            json!({"action":"rpc","owner":"alice","actor":"alice","relay":true,
+            "binding":"peer","consent":true,"method":action,"params":credential}),
+        )
+        .await;
+        assert_eq!(denied["error"], "unsupported-operation");
+    }
+    let mut answer = json!({"action":"direct-terminal-answer","owner":"alice","profileId":"fixture",
+        "revision":revision,"sessionId":"unknown","promptId":"random","answer":"yes"});
+    assert_eq!(send(answer.clone()).await.0, 400);
+    answer["relay"] = json!(false);
+    assert_eq!(send(answer).await.1["error"], "invalid-request");
+    for mut request in [
+        json!({"action":"direct-terminal","owner":"alice","profileId":"fixture","revision":revision,"cols":80,"rows":24}),
+        json!({"action":"direct-sftp","owner":"alice","profileId":"fixture","revision":revision,"operation":{"method":"connect"}}),
+    ] {
+        assert_eq!(post(&app, request.clone(), "wrong").await.0, 401);
+        let (_, rpc) = send(
+            json!({"action":"rpc","owner":"alice","actor":"alice","relay":true,
+            "binding":"peer","consent":true,"method":request["action"],"params":request}),
+        )
+        .await;
+        assert_eq!(rpc["error"], "unsupported-operation");
+        for key in ["actor", "binding", "relay", "command", "password", "host"] {
+            let mut invalid = request.clone();
+            invalid[key] = json!("untrusted");
+            assert_eq!(send(invalid).await.1["error"], "invalid-request");
+        }
+        if keepwork_mcp::ssh_files::available() {
+            assert_eq!(send(request.clone()).await.1["error"], "ssh-key-missing");
+        }
+        request["owner"] = json!("bob");
+        assert_eq!(send(request.clone()).await.1["error"], "stale-revision");
+        request["owner"] = json!("alice");
+        request["revision"] = json!("outdated");
+        assert_eq!(send(request).await.1["error"], "stale-revision");
+    }
+}

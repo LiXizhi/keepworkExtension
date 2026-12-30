@@ -1,4 +1,4 @@
-use super::{error, identifier, now, API, COMMAND, FRAME, TTL};
+use super::{error, identifier, now, password, vault, API, COMMAND, FRAME, TTL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ impl Profile {
     }
 }
 
-fn ssh_binary() -> Option<PathBuf> {
+pub(super) fn ssh_binary() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         let path = PathBuf::from("/usr/bin/ssh");
@@ -104,8 +104,25 @@ pub fn available() -> bool {
 }
 
 fn ssh_arguments(profile: &Profile) -> Vec<String> {
+    arguments(profile, Transport::Restricted)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Transport {
+    Restricted,
+    Terminal,
+    Sftp,
+}
+
+pub(super) fn arguments(profile: &Profile, mode: Transport) -> Vec<String> {
+    let restricted = mode == Transport::Restricted;
     let mut args = vec![
-        "-T".into(),
+        if mode == Transport::Terminal {
+            "-tt"
+        } else {
+            "-T"
+        }
+        .into(),
         "-F".into(),
         if cfg!(windows) {
             "NUL".into()
@@ -114,8 +131,17 @@ fn ssh_arguments(profile: &Profile) -> Vec<String> {
         },
     ];
     for option in [
-        "BatchMode=yes",
-        "StrictHostKeyChecking=yes",
+        if restricted {
+            "BatchMode=yes"
+        } else {
+            "BatchMode=no"
+        },
+        if restricted {
+            "StrictHostKeyChecking=yes"
+        } else {
+            "StrictHostKeyChecking=ask"
+        },
+        "UpdateHostKeys=no",
         "ForwardAgent=no",
         "ForwardX11=no",
         "ClearAllForwardings=yes",
@@ -124,13 +150,18 @@ fn ssh_arguments(profile: &Profile) -> Vec<String> {
         "PermitLocalCommand=no",
         "ProxyCommand=none",
         "ProxyJump=none",
-        "RequestTTY=no",
         "EscapeChar=none",
         "ConnectTimeout=8",
         "ServerAliveInterval=10",
         "ServerAliveCountMax=1",
     ] {
         args.extend(["-o".into(), option.into()]);
+    }
+    if mode == Transport::Sftp {
+        args.push("-s".into());
+    }
+    if restricted {
+        args.extend(["-o".into(), "RequestTTY=no".into()]);
     }
     if !profile.identity_file.is_empty() {
         args.extend([
@@ -147,8 +178,12 @@ fn ssh_arguments(profile: &Profile) -> Vec<String> {
         profile.user.clone(),
         "--".into(),
         profile.host.clone(),
-        COMMAND.into(),
     ]);
+    match mode {
+        Transport::Restricted => args.push(COMMAND.into()),
+        Transport::Sftp => args.push("sftp".into()),
+        Transport::Terminal => {}
+    }
     args
 }
 
@@ -292,6 +327,8 @@ pub struct Manager {
     #[cfg(unix)]
     identities: tokio::sync::Mutex<()>,
     profiles: Mutex<Result<Vec<Profile>, String>>,
+    profile_edits: tokio::sync::Mutex<()>,
+    pub(super) direct: super::direct::Sessions,
     connections: tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Connection>>>>,
     transfers: Mutex<BTreeMap<String, Transfer>>,
 }
@@ -309,11 +346,19 @@ impl Manager {
             #[cfg(unix)]
             identities: tokio::sync::Mutex::new(()),
             profiles: Mutex::new(profiles),
+            profile_edits: Default::default(),
+            direct: Default::default(),
             connections: tokio::sync::Mutex::new(BTreeMap::new()),
             transfers: Mutex::new(BTreeMap::new()),
         }
     }
-    fn profile(&self, owner: &str, id: &str, actor: &str, relay: bool) -> Result<Profile, String> {
+    pub(super) fn profile(
+        &self,
+        owner: &str,
+        id: &str,
+        actor: &str,
+        relay: bool,
+    ) -> Result<Profile, String> {
         self.profiles
             .lock()
             .map_err(|_| error())?
@@ -351,12 +396,15 @@ impl Manager {
         connections.insert(profile.id.clone(), Arc::clone(&connection));
         Ok(connection)
     }
-    pub async fn execute(&self, body: Value) -> Result<Value, String> {
+    pub async fn execute(&self, mut body: Value) -> Result<Value, String> {
         let owner = body["owner"]
             .as_str()
             .filter(|s| account(s))
             .ok_or_else(error)?;
         let action = body["action"].as_str().unwrap_or("");
+        if action != "save-with-password" && body.get("password").is_some() {
+            return Err("invalid-request".into());
+        }
         if action != "rpc"
             && ["relay", "actor", "binding"]
                 .iter()
@@ -412,29 +460,61 @@ impl Manager {
         }
         if action == "profiles" {
             let profiles = self.profiles.lock().map_err(|_| error())?;
-            let value = json!({"api":API,"sshConfigApi":"hosts-v1","profiles":profiles.as_ref().map_err(Clone::clone)?.iter().filter(|p|p.owner==owner).collect::<Vec<_>>()});
+            let owned: Vec<_> = profiles
+                .as_ref()
+                .map_err(Clone::clone)?
+                .iter()
+                .filter(|p| p.owner == owner)
+                .collect();
+            let mut value = json!({"api":API,"sshConfigApi":"hosts-v1","profiles":owned});
+            if available() {
+                value["sshDirectApi"] = json!("openssh-v1");
+                if vault::SUPPORTED {
+                    value["sshPasswordApi"] = json!("system-v1");
+                    value["savedPasswordIds"] = json!(owned
+                        .iter()
+                        .filter(|p| password::saved(p))
+                        .map(|p| &p.id)
+                        .collect::<Vec<_>>());
+                }
+                value["sshTerminal"] = json!(super::direct::terminal_supported());
+            } else {
+                value["sshDirectError"] = json!("ssh-client-unavailable");
+            }
             #[cfg(unix)]
             if super::identities::available() {
-                let mut value = value;
                 value["identityApi"] = json!("managed-v1");
                 return Ok(value);
             }
             return Ok(value);
         }
-        if action == "save" {
+        if matches!(action, "save" | "save-with-password") {
+            let owner = owner.to_owned();
+            let change = if action == "save-with-password" {
+                if !available() {
+                    return Err(vault::UNSUPPORTED.into());
+                }
+                if body
+                    .as_object()
+                    .is_none_or(|fields| fields.len() != 4 || !fields.contains_key("password"))
+                {
+                    return Err("invalid-request".into());
+                }
+                password::Change::parse(body["password"].take())?
+            } else {
+                password::Change::Keep
+            };
             let mut profile: Profile =
                 serde_json::from_value(body["profile"].clone()).map_err(|_| error())?;
-            profile.owner = owner.into();
+            profile.owner = owner.clone();
             if profile.id.is_empty() {
                 profile.id = uuid::Uuid::new_v4().to_string();
             }
-            let expected_revision = profile.revision.clone();
-            profile.revision = uuid::Uuid::new_v4().to_string();
             profile.validate()?;
             #[cfg(unix)]
             super::identities::validate_reference(
                 &self.home,
-                owner,
+                &owner,
                 Path::new(&profile.identity_file),
             )?;
             if profile.relay_consent
@@ -443,27 +523,23 @@ impl Manager {
             {
                 return Err(error());
             }
-            {
-                let mut stored = self.profiles.lock().map_err(|_| error())?;
-                let mut next = stored.as_ref().map_err(Clone::clone)?.clone();
-                if next.iter().any(|p| p.id == profile.id && p.owner != owner) {
-                    return Err(error());
-                }
-                if let Some(previous) = next.iter().find(|p| p.id == profile.id) {
-                    if expected_revision != previous.revision {
-                        return Err("stale-revision".into());
-                    }
-                } else if !expected_revision.is_empty() {
-                    return Err("stale-revision".into());
-                }
-                next.retain(|p| p.id != profile.id);
-                if next.len() >= 32 {
-                    return Err("ssh-profile-limit".into());
-                }
-                next.push(profile.clone());
-                self.persist(&next)?;
-                *stored = Ok(next);
+            let _edit = self.profile_edits.lock().await;
+            let before = self.profile_snapshot()?;
+            let previous = before.iter().find(|p| p.id == profile.id);
+            if previous.is_some_and(|p| p.owner != owner) {
+                return Err(error());
             }
+            if previous.map(|p| p.revision.as_str()).unwrap_or("") != profile.revision {
+                return Err("stale-revision".into());
+            }
+            if previous.is_none() && before.len() >= 32 {
+                return Err("ssh-profile-limit".into());
+            }
+            change.revise(&mut profile, previous);
+            let mut next = before.clone();
+            next.retain(|p| p.id != profile.id);
+            next.push(profile.clone());
+            self.persist(&profile.id, before, next, change).await?;
             self.connections.lock().await.remove(&profile.id);
             self.transfers
                 .lock()
@@ -473,27 +549,25 @@ impl Manager {
         }
         let id = body["profileId"].as_str().unwrap_or("");
         if action == "remove" || action == "disconnect" {
-            self.profile(owner, id, owner, false)?;
+            let _edit = self.profile_edits.lock().await;
+            let before = self.profile_snapshot()?;
+            let index = before
+                .iter()
+                .position(|p| p.owner == owner && p.id == id)
+                .ok_or_else(error)?;
+            let mut next = before.clone();
+            if action == "remove" {
+                next.remove(index);
+            } else {
+                password::Change::Keep.revise(&mut next[index], Some(&before[index]));
+            }
+            self.persist(id, before, next, password::Change::Keep)
+                .await?;
             self.connections.lock().await.remove(id);
             self.transfers
                 .lock()
                 .map_err(|_| error())?
                 .retain(|_, t| t.profile != id);
-            if action == "remove" {
-                let mut stored = self.profiles.lock().map_err(|_| error())?;
-                let mut next = stored.as_ref().map_err(Clone::clone)?.clone();
-                next.retain(|p| p.id != id);
-                self.persist(&next)?;
-                *stored = Ok(next);
-            } else {
-                let mut stored = self.profiles.lock().map_err(|_| error())?;
-                let mut next = stored.as_ref().map_err(Clone::clone)?.clone();
-                if let Some(profile) = next.iter_mut().find(|p| p.id == id && p.owner == owner) {
-                    profile.revision = uuid::Uuid::new_v4().to_string();
-                }
-                self.persist(&next)?;
-                *stored = Ok(next);
-            }
             return Ok(json!({}));
         }
         if action != "rpc" {
@@ -693,8 +767,22 @@ impl Manager {
         Ok((result, opened))
     }
 
-    fn persist(&self, profiles: &[Profile]) -> Result<(), String> {
-        super::exports::write(&self.home, &self.home.join("profiles.json"), &profiles)
+    fn profile_snapshot(&self) -> Result<Vec<Profile>, String> {
+        self.profiles.lock().map_err(|_| error())?.clone()
+    }
+
+    async fn persist(
+        &self,
+        id: &str,
+        before: Vec<Profile>,
+        next: Vec<Profile>,
+        change: password::Change,
+    ) -> Result<(), String> {
+        let saved = change
+            .persist(self.home.clone(), id.into(), before, next)
+            .await?;
+        *self.profiles.lock().map_err(|_| error())? = Ok(saved);
+        Ok(())
     }
 }
 

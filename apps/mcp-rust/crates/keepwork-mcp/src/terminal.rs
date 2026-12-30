@@ -83,6 +83,8 @@ mod native;
 #[cfg(all(windows, any(target_vendor = "win7", feature = "win7-compat")))]
 #[path = "terminal/winpty.rs"]
 mod winpty;
+#[cfg(any(not(any(target_vendor = "win7", feature = "win7-compat")), windows))]
+pub(crate) use backend::SshCommand;
 pub use backend::{route, TerminalManager};
 
 /// Same deny-list as `src/core/terminal.ts`. Never weaken it.

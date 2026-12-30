@@ -1,6 +1,6 @@
 [package]
 name = "keepwork-mcp"
-version = "0.2.322"
+version = "0.2.325"
 description = "Keepwork local MCP daemon (Rust)"
 edition.workspace = true
 license.workspace = true
@@ -44,6 +44,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 unicode-normalization = "0.1"
+zeroize = "1"
 
 [dev-dependencies]
 http-body-util = "0.1"
@@ -60,6 +61,12 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 [target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
 windows-future = "0.3.2"

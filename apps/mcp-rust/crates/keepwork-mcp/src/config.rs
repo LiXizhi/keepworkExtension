@@ -24,6 +24,8 @@ pub struct ConfigFile {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InstanceInfo {
+    #[serde(rename = "instanceId")]
+    pub instance_id: String,
     pub pid: u32,
     pub port: u16,
     #[serde(rename = "startedAt")]
@@ -238,12 +240,14 @@ mod tests {
     #[test]
     fn instance_json_shape_matches_node() {
         let info = InstanceInfo {
+            instance_id: "test-instance".into(),
             pid: 1,
             port: 8089,
             started_at: "2026-01-01T00:00:00.000Z".to_string(),
             name: "keepwork-mcp".to_string(),
         };
         let text = serde_json::to_string_pretty(&info).unwrap();
+        assert!(text.contains("\"instanceId\": \"test-instance\""));
         assert!(text.contains("\"startedAt\""));
         assert!(text.contains("\"name\": \"keepwork-mcp\""));
     }

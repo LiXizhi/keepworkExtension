@@ -41,7 +41,7 @@ The `computer_use` MCP tool adds Windows primary-screen computer use with revoca
 
 This repository contains the shared Keepwork MCP runtime and its separately packaged applications.
 
-Optional Rust MCP SSH read-only files support independently authorized folders, members, expiry and explicit relay consent. [Setup, privacy, limits and tests](docs/remote-ssh-files-design.md).
+AIChat can use the local Rust MCP and system OpenSSH to open a remote terminal or browse and transfer files with SFTP. Expand a saved host to preview supported CLI histories over SFTP or view the full session list from a matching online AIChat device signed in to your account. On macOS and Windows, you can save an SSH account password in Keychain or Credential Manager for both connections. The remote computer only needs a normal SSH account and the corresponding server features. Keepwork device shares and legacy read-only connections retain separate access controls. See [setup, privacy, limits and tests](docs/remote-ssh-files-design.md).
 
 ## Repository layout
 

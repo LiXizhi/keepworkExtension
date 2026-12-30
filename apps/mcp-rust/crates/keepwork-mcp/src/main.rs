@@ -8,6 +8,9 @@ use keepwork_mcp::{cli, config, mcp, paths};
 use std::sync::Arc;
 
 fn main() {
+    if let Some(status) = keepwork_mcp::ssh_files::run_helper() {
+        std::process::exit(status);
+    }
     let args = match cli::parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(message) => {
@@ -107,6 +110,7 @@ async fn run(args: cli::Args) -> i32 {
     let _ = keepwork_mcp::terminal::health();
 
     let _ = config::write_instance(&InstanceInfo {
+        instance_id: state.instance_id.clone(),
         pid: std::process::id(),
         port,
         started_at: started_at.clone(),

@@ -1,5 +1,6 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const h = require('./harness.cjs');
@@ -113,4 +114,18 @@ test('admin status is loopback-only metadata without Node-only fields', async ()
   assert.equal(body.port, rust.port);
   assert.ok(Array.isArray(body.clients));
   assert.equal(body.nodeVersion, undefined);
+});
+
+test('the SSH machine hint matches only the current daemon and stays out of public health', async () => {
+  const status = await (await fetch(`${rust.base}/admin/status`)).json();
+  const marker = JSON.parse(await fs.readFile(path.join(rust.home, '.keepwork-mcp', 'instance.json'), 'utf8'));
+  assert.equal(marker.name, 'keepwork-mcp');
+  assert.match(marker.instanceId, /^[a-f0-9-]{36}$/);
+  assert.equal(status.instanceId, marker.instanceId);
+  assert.equal(rust.health.instanceId, undefined);
+  const other = await h.startRust();
+  try {
+    const second = await (await fetch(`${other.base}/admin/status`)).json();
+    assert.notEqual(second.instanceId, marker.instanceId);
+  } finally { await other.stop(); }
 });

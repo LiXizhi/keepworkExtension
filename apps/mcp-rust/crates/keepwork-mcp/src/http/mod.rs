@@ -28,6 +28,8 @@ pub struct AppState {
     pub require_auth: bool,
     pub token: String,
     pub started_at: String,
+    /// Ephemeral correlation hint for same-account views. Never a credential.
+    pub instance_id: String,
     pub identity: Identity,
     pub sessions: Mutex<SessionStore>,
     pub terminals: TerminalManager,
@@ -109,6 +111,7 @@ impl AppState {
             require_auth,
             token,
             started_at,
+            instance_id: uuid::Uuid::new_v4().to_string(),
             identity,
             bumi_bridge: bumi_bridge::Bridge::new(),
             sessions: Mutex::new(SessionStore::default()),
@@ -900,7 +903,7 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
             if let Some(denied) = authorize(&state, &headers, &query) {
                 return denied;
             }
-            crate::ssh_files::route(&state.ssh_files, req).await
+            crate::ssh_files::route(&state, origin, req).await
         }
         (_, path) if path == "/agents/personas" || path.starts_with("/agents/personas/") => {
             let origin = headers
@@ -1065,6 +1068,7 @@ fn admin_status(state: &AppState) -> Response {
     body.insert("port".into(), serde_json::json!(state.port));
     body.insert("uptimeMs".into(), serde_json::json!(uptime_ms));
     body.insert("startedAt".into(), serde_json::json!(state.started_at));
+    body.insert("instanceId".into(), serde_json::json!(state.instance_id));
     body.insert(
         "workspaceRoot".into(),
         serde_json::json!(state.root.to_string_lossy()),

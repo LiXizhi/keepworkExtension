@@ -1,19 +1,27 @@
-//! Owner-selected, read-only folders on this computer or a restricted SSH host.
+//! Local OpenSSH sessions and the separate legacy read-only sharing service.
 //! Independent of local `/fs` grants and of chat write permissions.
+mod askpass;
 mod client;
 mod config_hosts;
 #[cfg(unix)]
 mod confined;
+mod direct;
 mod exports;
 mod http;
 #[cfg(unix)]
 mod identities;
 #[cfg(unix)]
 mod local;
+mod password;
 mod server;
+mod sftp;
 #[cfg(unix)]
 mod terminal_roots;
+mod vault;
 
+pub use askpass::run_helper;
+#[cfg(any(not(any(target_vendor = "win7", feature = "win7-compat")), windows))]
+pub(crate) use askpass::TerminalLogin;
 pub use client::{available, Manager};
 pub use http::route;
 pub use server::serve_stdio;
