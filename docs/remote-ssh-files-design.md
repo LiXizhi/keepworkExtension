@@ -33,14 +33,16 @@ macOS 使用钥匙串，Windows 使用当前用户在本机的凭据管理器。
 - 默认「仅访问指定目录」，初始不勾选目录。机主可选 1 至 8 个目录。AIChat 只解释 `ls`、`pwd`、`cd`、`cat`、`help`、`clear` 和 `exit`，虚拟根目录只列选中的名称。此模式不启动系统 shell，不向对端提供本机绝对路径、文件句柄或授权 ID。已共享目录逐次验证 `local:` 授权的成员、根和有效期。临时目录单独授权，不进入普通文件共享列表。
 - 机主选择「完全访问」并额外勾选风险确认后，AIChat 才可为远程申请在回环 `/terminal/sessions` 新建 PTY。对方能以本机服务的系统账号执行任意命令及读写共享目录外的文件。断开不撤销已执行的命令或保证终止独立后台任务。普通文件共享、会话内容和模型工具的权限独立管理。
 
+Windows 上的「仅访问指定目录」和「共享这台电脑的文件」均支持本机 NTFS 盘上的子文件夹。机主可从已共享给申请人的目录中选择，也可为本次终端临时添加文件夹。这两种本机授权均无需安装 OpenSSH。目录联接、符号链接、其他重解析点、文件硬链接和备用数据流不在授权范围内。Windows Rust MCP 在 `export-list` 返回 `localShareApi: "members-v1"` 和 `sshExportSupported: false`，外部 SSH 文件服务端仍由 macOS/Linux 提供。
+
 ### 仅限本机的临时目录接口
 
-POSIX Rust MCP 在 `POST /ssh-files` 的 `export-list` 响应中声明 `terminalRootsApi: "readonly-v1"`。下列动作仅供机主页面调用，复用 Origin 和配对校验。团队中继的 `rpc` 不接受这些动作，也不能把临时授权当作文件配置。请求均带 `owner`、`member`、`sessionId`，拒绝额外字段。缺少能力时不自动改为完全访问。
+支持临时目录的 Windows、macOS 和 Linux Rust MCP 在 `/health` 和 `POST /ssh-files` 的 `export-list` 响应中声明 `terminalRootsApi: "readonly-v1"`。下列动作仅供机主页面调用，复用 Origin 和配对校验。团队中继的 `rpc` 不接受这些动作，也不能把临时授权当作文件配置。请求均带 `owner`、`member`、`sessionId`，拒绝额外字段。缺少能力时不自动改为完全访问。
 
 | 动作 | 参数及作用 |
 | --- | --- |
 | `terminal-roots-create` | 机主选中的绝对路径数组 `roots` 和毫秒截止时间 `expiresAt`。打开并固定目录，返回 `grantId`。仅驻留内存，同时最多 16 份，最长 30 分钟。 |
-| `terminal-roots-read` | `grantId`、目录序号 `index`、相对路径 `path`、`method`。按目录描述符逐级打开，拒绝越界、链接和敏感路径。读前后核对授权和目录身份。 `list` 最多返回 128 条，`cat` 仅返回不含 NUL 的 UTF-8 文本，最多 64 KiB。 |
+| `terminal-roots-read` | `grantId`、目录序号 `index`、相对路径 `path`、`method`。相对已打开的父目录逐级查找，拒绝越界、链接和敏感路径。读前后核对授权和目录身份。`list` 最多返回 128 条，`cat` 仅返回不含 NUL 的 UTF-8 文本，最多 64 KiB。 |
 | `terminal-roots-revoke` | 使用 `grantId` 撤销并丢弃在途结果。会话结束时机主主动撤销，进程内另有过期清理。 |
 
 ## 兼容旧客户端的受限 SSH 文件服务
@@ -82,7 +84,7 @@ flowchart LR
 
 ## 协议与兼容
 
-Rust `/health` 中的 `sshFilesApi: "readonly-v1"` 仅表示旧的只读协议。AIChat 在 `POST /ssh-files` 的 `profiles` 响应中识别 `sshDirectApi: "openssh-v1"`，再启用直连。能力缺失或未知时，不把受限访问当作直连，也不自动改用其他主机或本机终端。旧客户端可继续使用原协议。Node MCP 不实现此接口，普通聊天不受影响。
+Rust `/health` 在系统 OpenSSH 可用时以 `sshFilesApi: "readonly-v1"` 声明旧版只读协议。本机临时目录使用独立的 `terminalRootsApi` 声明，旧版 Rust MCP 可通过 `export-list` 声明已有的目录能力。AIChat 在 `POST /ssh-files` 的 `profiles` 响应中识别 `sshDirectApi: "openssh-v1"` 后启用直连。缺少直连能力时，旧客户端可继续使用受限文件协议，AIChat 不会改用其他主机或本机终端。Node MCP 不提供 `/ssh-files`。两端可使用不同产品版本，普通聊天继续可用。
 
 `POST /ssh-files` 仅在回环可用，必须有允许的 Origin，沿用可选 MCP Bearer 配对认证。机主通过 `profiles/save/remove/disconnect` 管理连接，通过 `export-list/export-create/export-revoke` 管理旧版目录授权。中继适配器只允许 `action: rpc` 的 `catalog/roots/list/open/read/close`，不能转发配置、SSH 终端或 SFTP 操作。
 

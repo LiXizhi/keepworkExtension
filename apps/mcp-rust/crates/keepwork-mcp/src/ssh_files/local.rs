@@ -172,6 +172,10 @@ impl Shares {
             return Err(UNAVAILABLE.into());
         }
         let directory = Root::open(&root).map_err(|_| UNAVAILABLE)?;
+        #[cfg(windows)]
+        if directory.overlaps(home).map_err(|_| UNAVAILABLE)? {
+            return Err(UNAVAILABLE.into());
+        }
         let mut share_users: Vec<String> =
             serde_json::from_value(body["shareUsers"].clone()).map_err(|_| UNAVAILABLE)?;
         if share_users.len() > 32 {

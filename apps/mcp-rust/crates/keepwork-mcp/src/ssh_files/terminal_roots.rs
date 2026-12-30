@@ -98,16 +98,25 @@ fn open_roots(home: &Path, paths: Vec<PathBuf>) -> Result<Vec<(PathBuf, Root)>, 
             return Err(error());
         }
         let root = Root::open(&path)?;
-        // Recheck resolved spelling too, e.g. an alias for HOME on a
-        // case-insensitive filesystem. Never open a symlink in place of a root.
-        let canonical = path.canonicalize().map_err(|_| error())?;
-        if home.starts_with(&canonical)
-            || canonical.starts_with(home)
-            || Path::new("/private/etc").starts_with(&canonical)
-            || !root.same(&canonical)
-            || roots
-                .iter()
-                .any(|(_, other)| other.identity() == root.identity())
+        #[cfg(windows)]
+        if root.overlaps(home)? {
+            return Err(error());
+        }
+        #[cfg(unix)]
+        {
+            // Check aliases for the protected paths on case-insensitive filesystems.
+            let canonical = path.canonicalize().map_err(|_| error())?;
+            if home.starts_with(&canonical)
+                || canonical.starts_with(home)
+                || Path::new("/private/etc").starts_with(&canonical)
+                || !root.same(&canonical)
+            {
+                return Err(error());
+            }
+        }
+        if roots
+            .iter()
+            .any(|(_, other)| other.identity() == root.identity())
         {
             return Err(error());
         }

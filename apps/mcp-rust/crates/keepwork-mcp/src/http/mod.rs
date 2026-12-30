@@ -140,6 +140,11 @@ impl AppState {
                 serde_json::json!(crate::ssh_files::API),
             );
         }
+        #[cfg(any(unix, windows))]
+        caps.insert(
+            "terminalRootsApi".into(),
+            serde_json::json!(crate::ssh_files::TERMINAL_ROOTS_API),
+        );
         caps.insert(
             "folderBrowserApi".into(),
             serde_json::json!(crate::folders::FOLDER_BROWSER_API),

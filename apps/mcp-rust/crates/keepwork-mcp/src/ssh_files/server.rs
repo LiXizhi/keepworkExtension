@@ -39,7 +39,7 @@ struct Service {
 }
 
 // Local folders and the restricted SSH command accept the same read-only operations.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn validate_params(method: &str, params: &Value) -> Result<(), String> {
     let params = params.as_object().ok_or_else(error)?;
     let fields: &[&str] = match method {
@@ -56,7 +56,7 @@ pub(super) fn validate_params(method: &str, params: &Value) -> Result<(), String
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn list(root: &super::confined::Root, params: &Value) -> Result<Value, String> {
     let offset = params
         .get("offset")
@@ -75,7 +75,7 @@ pub(super) fn list(root: &super::confined::Root, params: &Value) -> Result<Value
     }))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn chunk(bytes: &[u8], params: &Value) -> Result<Value, String> {
     let offset = params["offset"]
         .as_u64()

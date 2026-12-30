@@ -12,7 +12,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        #[cfg(not(windows))]
         let parent = std::env::temp_dir().canonicalize().unwrap();
+        // Windows CI can inherit TEMP under another user's profile. Use the
+        // checkout drive so opening ancestors does not depend on that ACL.
+        #[cfg(windows)]
+        let parent = std::env::current_dir().unwrap().canonicalize().unwrap();
         let home = parent.join(format!("kp-ssh-files-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join("shared/sub")).unwrap();
         std::fs::write(home.join("private.txt"), "not shared").unwrap();
@@ -44,6 +49,22 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.home);
     }
+}
+
+#[cfg(windows)]
+fn dos_path(path: &std::path::Path) -> &str {
+    let path = path.to_str().unwrap();
+    path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
+#[cfg(windows)]
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    // A junction on the same volume needs no symlink privilege or Developer Mode.
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", dos_path(link), dos_path(target)])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[cfg(unix)]
@@ -396,7 +417,7 @@ async fn http_managed_identity_is_local_owner_scoped_and_reuses_the_request() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod local_shares {
     use super::*;
     use base64::Engine;
@@ -546,6 +567,7 @@ mod local_shares {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn overlapping_grants_are_rejected_and_insecure_settings_do_not_disable_ssh() {
         use std::os::unix::fs::PermissionsExt;
         let f = Fixture::new();
@@ -587,6 +609,7 @@ mod local_shares {
         for index in 0..12 {
             std::fs::write(shared.join(format!("file-{index:02}")), "sample").unwrap();
         }
+        #[cfg(unix)]
         std::os::unix::fs::symlink(f.home.join("private.txt"), shared.join("link")).unwrap();
         std::fs::hard_link(f.home.join("private.txt"), shared.join("hard")).unwrap();
         let app = f.app();
@@ -608,7 +631,13 @@ mod local_shares {
         assert_eq!(second["next"], Value::Null);
         assert_eq!(ok(page(0)).await, first);
 
-        for path in ["../private.txt", "link", "hard", "/private.txt"] {
+        for path in [
+            "../private.txt",
+            #[cfg(unix)]
+            "link",
+            "hard",
+            "/private.txt",
+        ] {
             denied(rpc(id, "open", json!({"rootId":root,"path":path}))).await;
         }
         denied(rpc(id, "list", json!({"rootId":"other","path":""}))).await;
@@ -636,13 +665,61 @@ mod local_shares {
         denied(open.clone()).await;
         request(&f.app(), open, 400).await;
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shares_hide_junctions_and_accept_unicode_filenames() {
+        let f = Fixture::new();
+        let shared = f.home.join("shared");
+        let outside = f.home.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("private.txt"), "outside share").unwrap();
+        std::fs::write(shared.join("资料.txt"), "public text").unwrap();
+        junction(&shared.join("junction"), &outside);
+
+        let app = f.app();
+        let mut invalid = create(&f);
+        invalid["root"] = json!(shared.join("junction"));
+        request(&app, invalid, 400).await;
+        let grant = request(&app, create(&f), 200).await;
+        let id = &grant["id"];
+        let roots = request(&app, rpc(id, "roots", json!({})), 200).await;
+        let root = &roots["roots"][0]["id"];
+        let op = |method, path| rpc(id, method, json!({"rootId":root,"path":path}));
+        assert_eq!(
+            request(&app, op("list", ""), 200).await["items"],
+            json!([{"name":"sub","directory":true},{"name":"资料.txt","directory":false}])
+        );
+        request(&app, op("list", "junction"), 400).await;
+        for path in [
+            "junction/private.txt",
+            r"sub\notes.txt",
+            "sub/notes.txt:stream",
+        ] {
+            request(&app, op("open", path), 400).await;
+        }
+        let opened = request(&app, op("open", "资料.txt"), 200).await;
+        let chunk = request(
+            &app,
+            rpc(id, "read", json!({"handle":opened["handle"],"offset":0})),
+            200,
+        )
+        .await;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(chunk["data"].as_str().unwrap())
+                .unwrap(),
+            b"public text"
+        );
+    }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod terminal_roots {
     use super::local_shares::{request, rpc};
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use uuid::Uuid;
 
@@ -671,8 +748,21 @@ mod terminal_roots {
 
     #[tokio::test]
     async fn private_to_owner_session_never_exported_or_relayed() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
         let f = Fixture::new();
         let app = f.app();
+        let health = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), 200);
+        let health: Value =
+            serde_json::from_slice(&to_bytes(health.into_body(), 32768).await.unwrap()).unwrap();
+        assert_eq!(health["terminalRootsApi"], "readonly-v1");
         let mut body = create(&f);
         fs::create_dir(f.home.join("second")).unwrap();
         fs::write(f.home.join("second/notes.txt"), "second root").unwrap();
@@ -738,7 +828,12 @@ mod terminal_roots {
         let f = Fixture::new();
         let app = f.app();
         let shared = f.home.join("shared");
+        #[cfg(unix)]
         symlink(&shared, f.home.join("alias")).unwrap();
+        #[cfg(windows)]
+        junction(&f.home.join("alias"), &shared);
+        let settings = f.home.join("ssh-files-v1");
+        fs::create_dir_all(&settings).unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         for (field, value) in [
             ("member", json!("_guest")),
@@ -756,6 +851,9 @@ mod terminal_roots {
             ("roots", json!(["/"])),
             ("roots", json!(["/etc"])),
             ("roots", json!([f.home])),
+            ("roots", json!([settings])),
+            #[cfg(windows)]
+            ("roots", json!([dos_path(&settings)])),
             ("roots", json!([f.home.join("alias/sub")])),
             ("roots", json!([shared, f.home.join("private.txt")])),
         ] {
@@ -816,6 +914,7 @@ mod terminal_roots {
         let f = Fixture::new();
         let app = f.app();
         let shared = f.home.join("shared");
+        #[cfg(unix)]
         symlink(f.home.join("private.txt"), shared.join("link")).unwrap();
         fs::hard_link(f.home.join("private.txt"), shared.join("hard")).unwrap();
         fs::write(shared.join(".env"), "private").unwrap();
@@ -830,6 +929,7 @@ mod terminal_roots {
             "",
             "../private.txt",
             "/private.txt",
+            #[cfg(unix)]
             "link",
             "hard",
             ".env",
@@ -855,6 +955,61 @@ mod terminal_roots {
         let result = request(&app, op("list", "sub"), 200).await;
         assert_eq!(result["items"].as_array().unwrap().len(), 128);
         assert_eq!(result["limited"], true);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn accepts_dos_roots_and_unicode_names_but_keeps_junctions_outside_the_grant() {
+        let f = Fixture::new();
+        let app = f.app();
+        let shared = f.home.join("shared");
+        let outside = f.home.join("outside");
+        let file = "资料.txt";
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("private.txt"), "outside share").unwrap();
+        fs::write(shared.join(file), "shared text").unwrap();
+        junction(&shared.join("junction"), &outside);
+
+        let mut body = create(&f);
+        body["roots"] = json!([dos_path(&shared)]);
+        let grant = request(&app, body.clone(), 200).await;
+        let op = |method, path| read(&body, &grant, 0, method, path);
+        assert_eq!(
+            request(&app, op("list", ""), 200).await["items"],
+            json!([{"name":"sub","directory":true},{"name":file,"directory":false}])
+        );
+        assert_eq!(
+            request(&app, op("cat", file), 200).await,
+            json!({"text":"shared text"})
+        );
+        request(&app, op("list", "junction"), 400).await;
+        for path in [
+            "junction/private.txt",
+            r"sub\notes.txt",
+            "sub/notes.txt:stream",
+        ] {
+            request(&app, op("cat", path), 400).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn concurrent_root_listings_each_scan_the_whole_directory() {
+        let f = Fixture::new();
+        let app = f.app();
+        let shared = f.home.join("shared");
+        for index in 0..64 {
+            fs::write(shared.join(format!("notes-{index:02}.txt")), "").unwrap();
+        }
+        let body = create(&f);
+        let grant = request(&app, body.clone(), 200).await;
+        let list = || request(&app, read(&body, &grant, 0, "list", ""), 200);
+        let expected = list().await;
+        assert_eq!(expected["items"].as_array().unwrap().len(), 65);
+        let (first, second, third) = tokio::join!(list(), list(), list());
+        for result in [first, second, third] {
+            assert_eq!(result, expected);
+        }
     }
 }
 
