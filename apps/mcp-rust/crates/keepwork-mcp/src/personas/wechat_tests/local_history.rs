@@ -114,6 +114,7 @@ async fn restored_offscreen_image_uses_only_the_verified_live_row_for_that_click
     assert_eq!(packet["action"], "open-image");
     assert_eq!(packet["rowKey"], current);
     assert_eq!(packet["seekImage"], true);
+    assert!(packet.get("switchConversation").is_none());
     assert!(calls.iter().all(|p| p["action"] != "send"));
 }
 

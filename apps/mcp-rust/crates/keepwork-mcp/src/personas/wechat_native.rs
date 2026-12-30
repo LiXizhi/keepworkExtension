@@ -365,6 +365,7 @@ try {
             "fill-draft" => 75,
             "fill-target-draft" | "submit-target-text" | "read-visual-chat" => 30,
             "open-image" if input["seekImage"] == true => 105,
+            "fetch-images" => 110,
             "read" | "verify-row" | "open-image" => 18,
             "directory" if input["window"]["unified"] == true => 165,
             "directory" => 125,
@@ -400,7 +401,7 @@ try {
         };
         let packet = serde_json::to_vec(&json!({"script":script,"request":input,"ocr":ocr}))
             .map_err(|_| PersonaError::bad(failure))?;
-        let limit = if action == "directory" {
+        let limit = if matches!(action, "directory" | "fetch-images") {
             8 * 1024 * 1024
         } else if action == "read-chat" && input["includeImageCache"] == true {
             4 * 1024 * 1024

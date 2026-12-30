@@ -70,6 +70,18 @@ pub(super) fn desktop_wechat_connect_click(
         if cfg!(windows) && data["operation"] == "directory-open-image" {
             let image = data["imageKey"].as_str().filter(|s| s.len() == 44 && !s.chars().any(char::is_control)).ok_or_else(invalid)?;
             format!("wechat-open-image-v1\n{challenge}\n{time}\n{account}\n{id}\n{name}\n{image}")
+        } else if cfg!(windows) && data["operation"] == "directory-fetch-images" {
+            let row = data["rowKey"].as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+                .ok_or_else(invalid)?;
+            let target = match data["imageKeys"].as_array().map(Vec::as_slice) {
+                Some([]) => "refresh",
+                Some([key]) => key.as_str().filter(|s| s.len() == 44
+                    && base64::engine::general_purpose::STANDARD.decode(s).is_ok_and(|v| v.len() == 32))
+                    .ok_or_else(invalid)?,
+                _ => return Err(invalid()),
+            };
+            format!("wechat-fetch-images-v1\n{challenge}\n{time}\n{account}\n{id}\n{name}\n{row}\n{target}")
         } else {
             let checked = data["snapshotTime"].as_i64().ok_or_else(invalid)?;
             if let Some(op @ ("read-visual-chat" | "watch-visual-chat")) = data["operation"].as_str() {

@@ -1442,6 +1442,24 @@ test('chat media deduplicates verified avatars and opens only an unchanged uniqu
     assert.equal(result.trim(),'media pass');
 });
 
+test('image fetch verifies fresh viewers, keeps verified copies and stops on user takeover',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript}=require('../src/core/wechatWindowScript.ts');
+    const functions=['Get-WechatNoticeKey','Find-WxChatImage','Seek-WxChatImage','Open-WxChatImage',
+        'Assert-WxImageBatch','Read-WxOpenedCopy','Get-WxImageCopies'].map(name=>{
+        const start=wechatWindowScript.indexOf('function '+name+'(');
+        const end=wechatWindowScript.indexOf('\n}',start);
+        assert.ok(start>=0 && end>start,name);
+        return wechatWindowScript.slice(start,end+2);
+    }).join('\n');
+    const fixture=fs.readFileSync(path.join(__dirname,'fixtures/wechat-image-copies.ps1'),'utf8');
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const result=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:fixture.replace('# NATIVE_FETCH_FUNCTIONS',()=>functions),windowsHide:true,encoding:'utf8',timeout:15000});
+    assert.equal(result.trim(),'copies pass');
+});
+
 test('native chat read requires separate consent and returns stable visible text and image markers from a single matching chat',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');

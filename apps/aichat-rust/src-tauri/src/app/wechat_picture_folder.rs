@@ -1,15 +1,16 @@
-//! A private read-only picture picker. No path crosses the main-document bridge,
+//! A private picture picker. Only a distinct native selection grants saving.
+//! No path crosses the main-document bridge,
 //! and a selection never becomes a workspace root or a folder-selected event.
 use super::{launch::trusted_main_document_origin, state::AppCore};
 use crate::{files::atomic_json_write, runtime::sha256_hex};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::{ImageFormat, ImageReader};
+use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{Cursor, ErrorKind, Read},
+    io::{Cursor, ErrorKind, Read, Write},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Component, Path, PathBuf, Prefix},
     sync::{Arc, Mutex},
@@ -18,15 +19,20 @@ use tauri::{AppHandle, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    FileDispositionInfo, GetFileInformationByHandle, GetFileType, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
 };
 
 const MAX_ENTRIES: usize = 500;
 const MAX_FILES: usize = 160;
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SCAN_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_URL: usize = 1_500_000;
+const MAX_COPY: usize = (MAX_URL - "data:image/jpeg;base64,".len()) / 4 * 3;
+const READ_ONLY: &str = "当前大图文件夹只允许读取，请重新选择并允许保存";
+const SAVE_FAILED: &str = "无法保存微信大图，请检查位置、同名文件和写入权限";
 const INVALID: &str = "微信大图文件夹请求无效";
 const UNAVAILABLE: &str = "微信大图文件夹不可用，请重新选择或移除";
 const STALE: &str = "微信大图文件夹授权已变更，请重新加载";
@@ -39,6 +45,8 @@ struct Args {
     scope: String,
     id: Option<String>,
     file_id: Option<String>,
+    image_key: Option<String>,
+    data_url: Option<String>,
 }
 
 impl Args {
@@ -48,11 +56,17 @@ impl Args {
             || args.scope.len() > 1024
             || args.scope.chars().any(char::is_control)
             || !matches!(
-                (op, &args.id, &args.file_id),
-                ("pick" | "get", None, None)
-                    | ("remove" | "list", Some(_), None)
-                    | ("read", Some(_), Some(_))
+                (op, &args.id, &args.file_id, &args.image_key, &args.data_url),
+                ("pick" | "pick-save" | "get", None, None, None, None)
+                    | ("remove" | "list", Some(_), None, None, None)
+                    | ("read", Some(_), Some(_), None, None)
+                    | ("lookup", Some(_), None, Some(_), None)
+                    | ("save", Some(_), None, Some(_), Some(_))
             )
+            || args.image_key.as_ref().is_some_and(|s| {
+                s.len() != 44 || !matches!(STANDARD.decode(s), Ok(key) if key.len() == 32)
+            })
+            || args.data_url.as_ref().is_some_and(|s| s.len() > MAX_URL)
             || args
                 .id
                 .as_ref()
@@ -85,8 +99,11 @@ pub(super) async fn desktop_wechat_picture_folder(
         intents.bind_document(&document, &origin)?;
     }
     let args = Args::parse(&op, args)?;
-    let current = || -> Result<(), String> {
-        if trusted_main_document_origin(&window, &state)? != origin
+    let store = grant_path(&state.profile_dir, &origin, &args.scope);
+    let state = Arc::clone(state.inner());
+    let sender = window.clone();
+    let current = move || -> Result<(), String> {
+        if trusted_main_document_origin(&sender, &state)? != origin
             || !state
                 .launch_intents
                 .lock()
@@ -97,7 +114,7 @@ pub(super) async fn desktop_wechat_picture_folder(
         }
         Ok(())
     };
-    let selection = if op == "pick" {
+    let selection = if matches!(op.as_str(), "pick" | "pick-save") {
         if !window.is_focused().unwrap_or(false) {
             return Err("请在主窗口点击选择微信大图文件夹".into());
         }
@@ -105,7 +122,11 @@ pub(super) async fn desktop_wechat_picture_folder(
             .dialog()
             .file()
             .set_parent(&window)
-            .set_title("选择微信大图文件夹（仅读取本层 JPG 和 PNG 图片）")
+            .set_title(if op == "pick-save" {
+                "选择文件夹，允许 Keepwork 自动保存微信聊天大图并读取本层 JPG 和 PNG 图片"
+            } else {
+                "选择微信大图文件夹（仅读取本层 JPG 和 PNG 图片）"
+            })
             .blocking_pick_folder();
         current()?;
         picked
@@ -114,13 +135,13 @@ pub(super) async fn desktop_wechat_picture_folder(
     } else {
         None
     };
-    let store = grant_path(&state.profile_dir, &origin, &args.scope);
-    let response =
-        tauri::async_runtime::spawn_blocking(move || execute(&store, &op, args, selection))
-            .await
-            .map_err(|_| UNAVAILABLE)??;
-    current()?;
-    Ok(response)
+    tauri::async_runtime::spawn_blocking(move || {
+        let response = execute(&store, &op, args, selection, &current)?;
+        current()?;
+        Ok(response)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
 }
 
 fn grant_path(profile: &Path, origin: &str, scope: &str) -> PathBuf {
@@ -140,11 +161,19 @@ struct Grant {
     id: String,
     path: PathBuf,
     identity: Identity,
+    // Absent on all legacy and read-only grants. Keep only opaque names and
+    // checksums in the profile. An unrelated file with that name is not a hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved: Option<HashMap<String, String>>,
 }
 
 impl Grant {
     fn display(&self) -> Value {
-        json!({"id": self.id, "name": self.path.file_name().unwrap_or_default().to_string_lossy()})
+        let mut view = json!({"id": self.id, "name": self.path.file_name().unwrap_or_default().to_string_lossy()});
+        if self.saved.is_some() {
+            view["writable"] = json!(true);
+        }
+        view
     }
 
     fn load(store: &Path) -> Result<Option<Self>, String> {
@@ -174,19 +203,29 @@ fn execute(
     op: &str,
     args: Args,
     selection: Option<PathBuf>,
+    current: impl Fn() -> Result<(), String>,
 ) -> Result<Value, String> {
     let mut listings = LISTINGS.lock().map_err(|_| STORAGE)?;
-    if op == "pick" {
+    if matches!(op, "pick" | "pick-save") {
         let Some(path) = selection else {
             return Ok(Value::Null);
         };
         let (_guards, identity) = open_folder(&path)?;
+        let previous = Grant::load(store).ok().flatten();
+        let saved = (op == "pick-save").then(|| {
+            previous
+                .as_ref()
+                .filter(|g| g.identity == identity)
+                .and_then(|g| g.saved.clone())
+                .unwrap_or_default()
+        });
         let grant = Grant {
             id: Uuid::new_v4().to_string(),
             path,
             identity,
+            saved,
         };
-        let previous = Grant::load(store).ok().flatten();
+        current()?;
         atomic_json_write(store, &grant).map_err(|_| STORAGE)?;
         if let Some(old) = previous {
             listings.retain(|l| l.grant != old.id);
@@ -198,10 +237,11 @@ fn execute(
         // A moved or deleted folder must remain removable without reopening it.
         return Ok(saved.map_or(Value::Null, |grant| grant.display()));
     }
-    let grant = saved
+    let mut grant = saved
         .filter(|g| Some(&g.id) == args.id.as_ref())
         .ok_or(STALE)?;
     if op == "remove" {
+        current()?;
         fs::remove_file(store).map_err(|_| STORAGE)?;
         listings.retain(|l| l.grant != grant.id);
         return Ok(Value::Bool(true));
@@ -211,6 +251,37 @@ fn execute(
         return Err(UNAVAILABLE.into());
     }
     match op {
+        "save" | "lookup" => {
+            let key = args.image_key.as_deref().ok_or(INVALID)?;
+            let scope = store.file_name().and_then(|s| s.to_str()).ok_or(INVALID)?;
+            let stem = format!(
+                "WeChat-{}",
+                sha256_hex(format!("{scope}\0{key}").as_bytes())
+            );
+            if op == "lookup" {
+                return Ok(match lookup(&grant, &stem)? {
+                    Some(p) => Value::String(format!(
+                        "data:{};base64,{}",
+                        p.mime,
+                        STANDARD.encode(p.bytes)
+                    )),
+                    None => Value::Null,
+                });
+            }
+            if grant.saved.is_none() {
+                return Err(READ_ONLY.into());
+            }
+            let (extension, bytes) = viewer_copy(args.data_url.as_deref().ok_or(INVALID)?)?;
+            if let Some(previous) = lookup(&grant, &stem)? {
+                if previous.bytes != bytes {
+                    return Err(CHANGED.into());
+                }
+            } else {
+                current()?;
+                save_copy(store, &mut grant, &stem, extension, &bytes)?;
+            }
+            Ok(Value::Bool(true))
+        }
         "list" => {
             let (files, result) = list(&grant)?;
             listings.retain(|l| l.grant != grant.id);
@@ -236,6 +307,133 @@ fn execute(
         }
         _ => Err(INVALID.into()),
     }
+}
+
+// The Windows viewer exports a crop of at most 10 MP, at least 1.45 times
+// a 32 px thumbnail on each axis. Decode, then emit only the rendered pixels:
+// metadata, extra frames and arbitrary bytes after the picture stay off disk.
+fn viewer_copy(url: &str) -> Result<(&'static str, Vec<u8>), String> {
+    let (format, payload) = if let Some(p) = url.strip_prefix("data:image/png;base64,") {
+        (ImageFormat::Png, p)
+    } else if let Some(p) = url.strip_prefix("data:image/jpeg;base64,") {
+        (ImageFormat::Jpeg, p)
+    } else {
+        return Err(INVALID.into());
+    };
+    let bytes = STANDARD.decode(payload).map_err(|_| INVALID)?;
+    if bytes.len() > MAX_COPY || image::guess_format(&bytes).ok() != Some(format) {
+        return Err(INVALID.into());
+    }
+    let reader = || {
+        let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(10_000);
+        limits.max_image_height = Some(10_000);
+        limits.max_alloc = Some(80 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+    };
+    let (w, h) = reader().into_dimensions().map_err(|_| INVALID)?;
+    if w.min(h) < 46 || u64::from(w) * u64::from(h) > 10_000_000 {
+        return Err(INVALID.into());
+    }
+    let rgb = reader().decode().map_err(|_| INVALID)?.into_rgb8();
+    if rgb.dimensions() != (w, h) {
+        return Err(INVALID.into());
+    }
+    let mut output = Vec::new();
+    if format == ImageFormat::Png {
+        use image::{
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+            ImageEncoder,
+        };
+        PngEncoder::new_with_quality(&mut output, CompressionType::Default, FilterType::Adaptive)
+            .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+            .map_err(|_| INVALID)?;
+        if output.len() <= MAX_COPY {
+            return Ok(("png", output));
+        }
+    }
+    for quality in [90, 75, 60] {
+        output.clear();
+        JpegEncoder::new_with_quality(&mut output, quality)
+            .encode(&rgb, w, h, ExtendedColorType::Rgb8)
+            .map_err(|_| INVALID)?;
+        if output.len() <= MAX_COPY {
+            return Ok(("jpg", output));
+        }
+    }
+    Err(INVALID.into())
+}
+
+fn lookup(grant: &Grant, stem: &str) -> Result<Option<Picture>, String> {
+    let index = grant.saved.as_ref().ok_or(READ_ONLY)?;
+    for extension in ["jpg", "png"] {
+        let name = format!("{stem}.{extension}");
+        let Some(expected) = index.get(&name) else {
+            continue;
+        };
+        let mut budget = MAX_COPY as u64;
+        if let Some(p) = picture(grant, Path::new(&name), &mut budget) {
+            if sha256_hex(&p.bytes) == *expected {
+                return Ok(Some(p));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn save_copy(
+    store: &Path,
+    grant: &mut Grant,
+    stem: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    // Refuse collisions across formats, including unreadable or broken links.
+    // CREATE_NEW with no sharing also protects against a racing creator.
+    for ext in ["jpg", "png"] {
+        if !matches!(fs::symlink_metadata(grant.path.join(format!("{stem}.{ext}"))),
+            Err(e) if e.kind() == ErrorKind::NotFound)
+        {
+            return Err(SAVE_FAILED.into());
+        }
+    }
+    let name = format!("{stem}.{extension}");
+    let mut file = OpenOptions::new()
+        .access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(grant.path.join(&name))
+        .map_err(|_| SAVE_FAILED)?;
+    let result = (|| -> Result<(), String> {
+        identity(&file, false).ok_or(SAVE_FAILED)?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| SAVE_FAILED)?;
+        grant
+            .saved
+            .as_mut()
+            .ok_or(READ_ONLY)?
+            .insert(name, sha256_hex(bytes));
+        atomic_json_write(store, grant).map_err(|_| STORAGE.into())
+    })();
+    if result.is_err() {
+        // Roll back only the exact file we created, never a path replacement.
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: file is still open exclusively and disposition is valid for the call.
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of_val(&disposition) as u32,
+            );
+        }
+    }
+    result
 }
 
 fn identity(file: &File, directory: bool) -> Option<Identity> {

@@ -327,6 +327,7 @@ async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_sess
         .await
         .unwrap();
     assert_eq!(view["windowsImageOpenVersion"], 1);
+    assert_eq!(view["windowsImageSwitchVersion"], 1);
     assert_eq!(view["windowsChatMediaVersion"], 1);
     assert_eq!(view["windowsAutoMediaVersion"], 1);
     assert_eq!(view["windowsImageCacheVersion"], 1);
@@ -360,7 +361,7 @@ async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_sess
     assert!(legacy.get("viewerCopy").is_none());
     assert!(f.mock.lock().unwrap().calls.last().unwrap().get("includeImageCache").is_none());
     read["windowsImageCacheVersion"] = json!(1);
-    let cached = f.action(read).await.unwrap();
+    let cached = f.action(read.clone()).await.unwrap();
     assert_eq!(cached["viewerCopy"]["url"], avatar);
     assert_eq!(cached["viewerCopy"]["key"], image);
     assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["includeImageCache"], true);
@@ -376,7 +377,7 @@ async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_sess
         json!({"time":time,"signature":STANDARD.encode(key.sign(signed.as_bytes()).as_ref())});
     let input = json!({"action":"directory-open-image","directoryId":view["directoryId"],
         "recipient":"合成会话","rowKey":"8.2","windowsImageOpenVersion":1,"draftSession":session,
-        "imageKey":image,"click":click,"windowsAutoMediaVersion":1});
+        "imageKey":image,"click":click,"windowsAutoMediaVersion":1,"windowsImageSwitchVersion":1});
     for (field, value) in [
         ("imageKey", json!(STANDARD.encode([13; 32]))),
         ("draftSession", json!("stale")),
@@ -393,6 +394,62 @@ async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_sess
         json!({"requested":true})
     );
     assert!(f.action(input).await.is_err());
+    assert_eq!(view["windowsImageFetchVersion"], 1);
+    let sign = |target: &str, time: i64| {
+        let signed = format!("wechat-fetch-images-v1\n{session}\n{time}\nowner\npersona\n合成会话\n8.2\n{target}");
+        json!({"time":time,"signature":STANDARD.encode(key.sign(signed.as_bytes()).as_ref())})
+    };
+    read["draftSession"] = json!(session);
+    read["windowsImageFetchVersion"] = json!(1);
+    read["imageFetchClick"] = sign("refresh", time - 20_000);
+    assert!(f.action(read.clone()).await.unwrap()["imageFetchTicket"].is_null());
+    {
+        let mut mock = f.mock.lock().unwrap();
+        let history = &mut mock.receipt.as_mut().unwrap()["history"];
+        history["restored"] = json!(false);
+        history["reason"] = json!("interrupted");
+    }
+    read["imageFetchClick"] = sign("refresh", time + 1);
+    assert!(f.action(read.clone()).await.unwrap()["imageFetchTicket"].is_null());
+    // The same un-restored viewport is eligible when the read is complete.
+    f.mock.lock().unwrap().receipt.as_mut().unwrap()["history"]["reason"] = json!("start");
+    let time = time + 1;
+    read["imageFetchClick"] = sign("refresh", time + 1);
+    let response = f.action(read.clone()).await.unwrap();
+    let ticket = response["imageFetchTicket"].as_str().unwrap();
+    let mut fetch = json!({"action":"directory-fetch-images","directoryId":view["directoryId"],
+        "recipient":"合成会话","rowKey":"8.2","windowsImageFetchVersion":1,"draftSession":session,
+        "imageKeys":[image],"windowsAutoMediaVersion":1,"imageFetchTicket":ticket});
+    for (field, value) in [
+        ("imageKeys", json!([STANDARD.encode([11; 32])])),
+        ("imageKeys", json!([image,image])),
+        ("imageFetchTicket", json!("wrong")),
+        ("draftSession", json!("other")),
+        ("background", json!(true)),
+        ("rowKey", json!("8.3")),
+        ("recipient", json!("另一会话")),
+        ("windowsAutoMediaVersion", json!(0)),
+    ] {
+        let mut invalid = fetch.clone();
+        invalid[field] = value;
+        assert!(f.action(invalid).await.is_err());
+    }
+    let valid = json!({"verified":true,"recipient":"合成会话","copies":[{"key":image,"url":avatar}]});
+    f.mock.lock().unwrap().receipt = Some(valid.clone());
+    assert_eq!(f.action(fetch.clone()).await.unwrap(), valid);
+    assert!(f.action(fetch.clone()).await.is_err());
+    assert!(f.mock.lock().unwrap().calls.last().unwrap().get("imageFetchTicket").is_none());
+    fetch.as_object_mut().unwrap().remove("imageFetchTicket");
+    fetch["click"] = sign("refresh", time + 2);
+    assert!(f.action(fetch.clone()).await.is_err());
+    fetch["click"] = sign(&image, time + 2);
+    assert_eq!(f.action(fetch.clone()).await.unwrap(), valid);
+    assert!(f.action(fetch.clone()).await.is_err());
+    let mut swapped = valid;
+    swapped["copies"][0]["key"] = json!(STANDARD.encode([11; 32]));
+    f.mock.lock().unwrap().receipt = Some(swapped);
+    fetch["click"] = sign(&image, time + 3);
+    assert!(f.action(fetch).await.is_err());
     let mock = f.mock.lock().unwrap();
     let calls: Vec<_> = mock
         .calls
@@ -402,6 +459,7 @@ async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_sess
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["imageKey"], image);
     assert_eq!(calls[0]["seekImage"], true);
+    assert_eq!(calls[0]["switchConversation"], true);
     assert!(calls[0].get("click").is_none());
 }
 

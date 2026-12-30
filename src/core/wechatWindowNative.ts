@@ -62,6 +62,7 @@ public static class WxWindow {
     uint tick;
     bool active, stopped;
     public bool VerifyPosition;
+    public uint? ExpectedInput;
     public TranscriptInput(IntPtr hwnd) {
       target=hwnd;
       tick=InputTick();
@@ -73,6 +74,7 @@ public static class WxWindow {
       Point next;
       uint now=InputTick();
       IntPtr front=GetForegroundWindow();
+      if (ExpectedInput.HasValue && (front!=target || ExpectedInput.Value!=now)) return stopped=true;
       if (!GetPhysicalCursorPos(out next)) return stopped=true;
       bool moved=next.X!=cursor.X || next.Y!=cursor.Y;
       bool input=now!=tick;
@@ -1506,13 +1508,38 @@ public static class WxWindow {
   // The user may already have an image open. Sample only its Weixin-owned
   // client surface, without activating, moving, opening or closing a window.
   // Never copy the desktop, toolbar, clipboard, or an unmatched viewer image.
+  static bool PhotoViewerTitle(IntPtr view) {
+    string title=WindowText(view);
+    return title=="图片和视频" || title=="Photos and Videos" || title=="圖片和影片";
+  }
   static bool IsPhotoViewer(IntPtr view,int pid) {
     int actual; uint affinity;
     if(view==IntPtr.Zero || GetWindowThreadProcessId(view,out actual)==0 || actual!=pid ||
        !IsWindowVisible(view) || IsIconic(view) || GetAncestor(view,2)!=view ||
        !GetWindowDisplayAffinity(view,out affinity) || affinity!=0)return false;
-    string title=WindowText(view);
-    return title=="图片和视频" || title=="Photos and Videos" || title=="圖片和影片";
+    return PhotoViewerTitle(view);
+  }
+  // Zero only means absent. A minimized, protected or ambiguous viewer is
+  // occupied too. Never reuse or close it on behalf of an image fetch.
+  public static IntPtr PhotoViewer(IntPtr main,int pid) {
+    IntPtr view=IntPtr.Zero, occupied=new IntPtr(-1);
+    if(main==IntPtr.Zero || WindowProcess(main)!=pid)return occupied;
+    foreach(IntPtr h in ProcessWindows(pid)) {
+      if(h==main || !IsWindowVisible(h) || !PhotoViewerTitle(h))continue;
+      if(view!=IntPtr.Zero || !IsPhotoViewer(h,pid))return occupied;
+      view=h;
+    }
+    return view;
+  }
+  public static int ClickPhoto(IntPtr main,int pid,int x,int y,uint tick) {
+    if(PhotoViewer(main,pid)!=IntPtr.Zero || GetForegroundWindow()!=main || InputTick()!=tick)return -1;
+    return ClickVerifiedClient(main,pid,x,y,false,tick);
+  }
+  public static bool CloseFetchedViewer(IntPtr main,int pid,IntPtr view,uint tick) {
+    if(view==main || !IsPhotoViewer(view,pid) || PhotoViewer(main,pid)!=view ||
+        GetForegroundWindow()!=view || WxTyping.Blocked() || InputTick()!=tick)return false;
+    UIntPtr result;
+    return SendMessageTimeout(view,0x0010,IntPtr.Zero,IntPtr.Zero,0x23,800,out result)!=IntPtr.Zero;
   }
   static Bitmap SmallSample(Bitmap source,Rectangle bounds) {
     var small=new Bitmap(48,36,PixelFormat.Format24bppRgb);
@@ -1572,6 +1599,9 @@ public static class WxWindow {
     }
   }
   public static string[] OpenViewerCopy(IntPtr main,int pid,string[] previews) {
+    return OpenViewerCopy(main,pid,previews,IntPtr.Zero);
+  }
+  public static string[] OpenViewerCopy(IntPtr main,int pid,string[] previews,IntPtr expected) {
     try {
       int actual;
       if(main==IntPtr.Zero || GetWindowThreadProcessId(main,out actual)==0 || actual!=pid)return null;
@@ -1582,7 +1612,7 @@ public static class WxWindow {
         view=h;
       }
       Rect r;
-      if(view==IntPtr.Zero || !GetClientRect(view,out r))return null;
+      if(view==IntPtr.Zero || (expected!=IntPtr.Zero && view!=expected) || !GetClientRect(view,out r))return null;
       int dpi=(int)GetDpiForWindow(view);
       if(dpi<96 || dpi>240 || r.Right<160 || r.Bottom<180 || (long)r.Right*r.Bottom>10000000)return null;
       int top=(41*dpi+48)/96;
@@ -1590,9 +1620,11 @@ public static class WxWindow {
       using(var surface=new Bitmap(r.Right,r.Bottom,PixelFormat.Format24bppRgb))
       using(var mask=new Region(area)) {
         foreach(uint flags in new uint[]{3,1}) {
+          if(expected!=IntPtr.Zero && GetForegroundWindow()!=expected)return null;
           if(!IsPhotoViewer(view,pid) || !PrintClientMask(view,surface,mask,flags))continue;
           Rect fresh;
-          if(!IsPhotoViewer(view,pid) || !GetClientRect(view,out fresh) ||
+          if((expected!=IntPtr.Zero && GetForegroundWindow()!=expected) ||
+             !IsPhotoViewer(view,pid) || !GetClientRect(view,out fresh) ||
              fresh.Right!=r.Right || fresh.Bottom!=r.Bottom)return null;
           using(var canvas=surface.Clone(area,PixelFormat.Format24bppRgb)) {
             var result=MatchViewerCopy(canvas,previews);
@@ -1634,7 +1666,7 @@ public static class WxWindow {
         SetPhysicalCursorPos(previous.X, previous.Y);
     }
   }
-  static int ClickVerifiedClient(IntPtr main,int pid,int physicalX,int physicalY,bool searchPopup) {
+  static int ClickVerifiedClient(IntPtr main,int pid,int physicalX,int physicalY,bool searchPopup,uint? expectedInput=null) {
     Point screen = new Point { X=physicalX, Y=physicalY };
     IntPtr hit=WindowFromPhysicalPoint(screen), previousDpi=IntPtr.Zero;
     bool pressed=false;
@@ -1654,6 +1686,8 @@ public static class WxWindow {
       IntPtr coords=new IntPtr((client.Y << 16) | client.X);
       if (WxTyping.Blocked() || !MouseMessage(hit,0x0200,0,coords) || !HitMatches(main,pid,screen,hit,searchPopup)) return -1;
       // The hover message can take 1.2s. Stop here, never between down and up.
+      if(expectedInput.HasValue && (PhotoViewer(main,pid)!=IntPtr.Zero ||
+          GetForegroundWindow()!=main || InputTick()!=expectedInput.Value))return -1;
       if (WxTyping.Blocked()) return -1;
       pressed=true;
       if (!MouseMessage(hit,0x0201,1,coords)) return 0;

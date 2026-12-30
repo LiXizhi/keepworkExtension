@@ -23,15 +23,20 @@ impl Temp {
     }
 
     fn call(&self, op: &str, args: Value) -> Result<Value, String> {
-        execute(&self.store(), op, Args::parse(op, args)?, None)
+        execute(&self.store(), op, Args::parse(op, args)?, None, || Ok(()))
     }
 
     fn pick(&self) -> Value {
+        self.select("pick")
+    }
+
+    fn select(&self, op: &str) -> Value {
         execute(
             &self.store(),
-            "pick",
-            Args::parse("pick", json!({"scope":"a"})).unwrap(),
+            op,
+            Args::parse(op, json!({"scope":"a"})).unwrap(),
             Some(self.folder()),
+            || Ok(()),
         )
         .unwrap()
     }
@@ -97,6 +102,168 @@ fn accepts_only_bounded_arguments_and_no_renderer_paths() {
     )
     .is_err());
     assert!(Args::parse("write", json!({"scope":"owner"})).is_err());
+    let id = Uuid::new_v4().to_string();
+    for key in [
+        STANDARD.encode([0u8; 31]),
+        STANDARD.encode([0u8; 33]),
+        "../x".repeat(11),
+    ] {
+        assert!(Args::parse("lookup", json!({"scope":"a","id":id,"imageKey":key})).is_err());
+    }
+    let key = STANDARD.encode([0u8; 32]);
+    assert!(Args::parse(
+        "save",
+        json!({"scope":"a","id":id,"imageKey":key,"dataUrl":"x".repeat(MAX_URL+1)})
+    )
+    .is_err());
+    assert!(Args::parse(
+        "save",
+        json!({"scope":"a","id":id,"imageKey":key,"dataUrl":"a","path":"test.png"})
+    )
+    .is_err());
+    assert!(Args::parse(
+        "lookup",
+        json!({"scope":"a","id":id,"imageKey":key,"dataUrl":"a"})
+    )
+    .is_err());
+    assert!(Args::parse("pick-save", json!({"scope":"a","id":id})).is_err());
+}
+
+fn picture_url(format: ImageFormat, width: u32, height: u32) -> String {
+    let mut output = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(width, height)
+        .write_to(&mut output, format)
+        .unwrap();
+    format!(
+        "data:{};base64,{}",
+        format.to_mime_type(),
+        STANDARD.encode(output.into_inner())
+    )
+}
+
+#[test]
+fn saving_needs_a_new_explicit_grant_and_a_current_document() {
+    let temp = Temp::new();
+    let old = temp.pick();
+    let key = STANDARD.encode([1u8; 32]);
+    let url = picture_url(ImageFormat::Png, 320, 180);
+    let input = json!({"scope":"a","id":old["id"],"imageKey":key,"dataUrl":url});
+    assert!(!fs::read_to_string(temp.store()).unwrap().contains("saved"));
+    assert_eq!(temp.call("save", input.clone()).unwrap_err(), READ_ONLY);
+    assert_eq!(
+        temp.call("pick-save", json!({"scope":"a"})).unwrap(),
+        Value::Null
+    );
+    assert_eq!(temp.call("get", json!({"scope":"a"})).unwrap(), old);
+    let grant = temp.select("pick-save");
+    assert_eq!(grant["writable"], true);
+    assert_eq!(temp.call("get", json!({"scope":"a"})).unwrap(), grant);
+    assert_eq!(temp.call("save", input).unwrap_err(), STALE);
+    let args = Args::parse(
+        "save",
+        json!({"scope":"a","id":grant["id"],"imageKey":key,"dataUrl":url}),
+    )
+    .unwrap();
+    assert_eq!(
+        execute(&temp.store(), "save", args, None, || Err(STALE.into())).unwrap_err(),
+        STALE
+    );
+    assert_eq!(fs::read_dir(temp.folder()).unwrap().count(), 0);
+    assert_eq!(temp.pick().get("writable"), None);
+}
+
+#[test]
+fn saved_pictures_are_deduplicated_checked_and_retrievable_without_a_listing() {
+    for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+        let temp = Temp::new();
+        let grant = temp.select("pick-save");
+        let id = &grant["id"];
+        let key = STANDARD.encode([255u8; 32]);
+        let url = picture_url(format, 360, 240);
+        let input = json!({"scope":"a","id":id,"imageKey":key,"dataUrl":url});
+        let find = json!({"scope":"a","id":id,"imageKey":key});
+        assert_eq!(temp.call("lookup", find.clone()).unwrap(), Value::Null);
+        assert_eq!(temp.call("save", input.clone()).unwrap(), true);
+        assert_eq!(temp.call("save", input.clone()).unwrap(), true);
+        assert_eq!(fs::read_dir(temp.folder()).unwrap().count(), 1);
+        let path = fs::read_dir(temp.folder())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(image::guess_format(&bytes).unwrap(), format);
+        assert_eq!(image::image_dimensions(&path).unwrap(), (360, 240));
+        let data_url = format!(
+            "data:{};base64,{}",
+            format.to_mime_type(),
+            STANDARD.encode(&bytes)
+        );
+        assert_eq!(temp.call("lookup", find.clone()).unwrap(), data_url);
+        assert_eq!(
+            temp.call(
+                "lookup",
+                json!({"scope":"a","id":id,"imageKey":STANDARD.encode([1u8;32])})
+            )
+            .unwrap(),
+            Value::Null
+        );
+        let list = temp.call("list", json!({"scope":"a","id":id})).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(
+            temp.call("read", json!({"scope":"a","id":id,"fileId":list[0]["id"]}))
+                .unwrap(),
+            STANDARD.encode(&bytes)
+        );
+        let outside = temp.0.join("outside");
+        fs::hard_link(&path, &outside).unwrap();
+        assert_eq!(temp.call("lookup", find.clone()).unwrap(), Value::Null);
+        assert!(temp.call("save", input.clone()).is_err());
+        fs::remove_file(outside).unwrap();
+        image::DynamicImage::new_rgb8(180, 200).save(&path).unwrap();
+        let replacement = fs::read(&path).unwrap();
+        assert_eq!(temp.call("lookup", find.clone()).unwrap(), Value::Null);
+        assert!(temp.call("save", input).is_err());
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        assert_eq!(
+            temp.call("remove", json!({"scope":"a","id":id})).unwrap(),
+            true
+        );
+        assert_eq!(temp.call("lookup", find).unwrap_err(), STALE);
+        assert!(path.is_file());
+    }
+}
+
+#[test]
+fn rejects_fake_thumbnails_redirects_and_non_image_payloads() {
+    let temp = Temp::new();
+    let grant = temp.select("pick-save");
+    let key = STANDARD.encode([9u8; 32]);
+    let good = picture_url(ImageFormat::Png, 320, 180);
+    let save = |url: &str| {
+        temp.call(
+            "save",
+            json!({"scope":"a","id":grant["id"],"imageKey":key,"dataUrl":url}),
+        )
+    };
+    for bad in [
+        "data:image/jpeg;base64,/9j/".into(),
+        "data:image/png;base64,iVBORw0KGgo=".into(),
+        good.replace("image/png", "image/jpeg"),
+        good.replace("image/png", "text/plain"),
+        picture_url(ImageFormat::Png, 32, 32),
+        picture_url(ImageFormat::Png, 10_001, 48),
+    ] {
+        assert!(save(&bad).is_err());
+    }
+    assert_eq!(fs::read_dir(temp.folder()).unwrap().count(), 0);
+    let old = temp.0.join("old");
+    fs::rename(temp.folder(), &old).unwrap();
+    junction::create(&old, temp.folder()).unwrap();
+    assert_eq!(save(&good).unwrap_err(), UNAVAILABLE);
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 0);
+    junction::delete(temp.folder()).unwrap();
 }
 
 #[test]
