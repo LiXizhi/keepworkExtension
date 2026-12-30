@@ -62,6 +62,9 @@ pub(super) fn handle_home(app: &AppHandle, core: &Arc<AppCore>, main: &WebviewWi
     } {
         return false;
     }
+    if !pet_host::pet_available(core) {
+        return false;
+    }
     if !core.settings().pet_visible {
         return true;
     }

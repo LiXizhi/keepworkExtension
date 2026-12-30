@@ -61,7 +61,8 @@
   });
   const publish = () => {
     report.dictating = dictating;
-    const state = { iframePetInput: !!document.querySelector("iframe"), ready: true, context,
+    const state = { pet: { imageData: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", isEgg: false },
+      iframePetInput: !!document.querySelector("iframe"), ready: true, context,
       target: 'session', petDictationAudioVersion: 1, dictating, draft, ...presentation };
     if (presentation) return window.aichatDesktop.publishPetState(state);
     return invoke('desktop_publish_pet_state', { state, document: window.__AICHAT_PET_AUDIO_DOCUMENT__ });

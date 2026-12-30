@@ -106,6 +106,8 @@ impl PetHitRegion {
 #[derive(Default)]
 struct PetPointerState {
     regions: Vec<PetHitRegion>,
+    // One bit per CSS pixel, relative to the artwork, independent of drag position.
+    mask: Option<(usize, Vec<u8>)>,
     epoch: u64,
     held: bool,
     applied: Option<bool>,
@@ -496,6 +498,8 @@ pub fn sanitize_pet_state(
             "scale": prefs.scale,
         },
         "pet": {
+            "artReady": raw_pet["isEgg"] != true && (!image_data.is_empty()
+                || (raw_pet.get("imageData").is_none() && !sheet_url.is_empty())),
             "name": pet_name,
             "imageData": image_data,
             "sheetUrl": sheet_url,
@@ -735,6 +739,18 @@ impl PetController {
 
     pub fn update_hit_regions(&self, raw: &Value, epoch: u64) {
         let area = self.work_area();
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mask = raw.as_array().and_then(|items| {
+            let sprite = items.iter().take(7).find(|item| item["id"] == "pet")?;
+            let side = sprite["side"].as_u64().filter(|n| (1..=1024).contains(n))? as usize;
+            let encoded = sprite["mask"].as_str()?;
+            let len = (side * side).div_ceil(8);
+            if encoded.len() != len.div_ceil(3) * 4 {
+                return None;
+            }
+            let bits = STANDARD.decode(encoded).ok()?;
+            (bits.len() == len).then_some((side, bits))
+        });
         let regions = raw
             .as_array()
             .map(|regions| {
@@ -750,6 +766,7 @@ impl PetController {
             .unwrap_or_default();
         if let Ok(mut pointer) = self.pointer_state.lock() {
             if pointer.epoch == epoch {
+                pointer.mask = mask;
                 pointer.regions = regions;
             }
         }
@@ -800,10 +817,14 @@ impl PetController {
         // report, and immediately after a move onto another monitor.
         let pixels = pet_pixels_for(&prefs.appearance, prefs.scale, area);
         let (left, top) = clamp_pet_position(prefs.left, prefs.top, pixels, area);
-        (local_x >= left as f64
-            && local_x < (left + pixels) as f64
-            && local_y >= top as f64
-            && local_y < (top + pixels + 16) as f64)
+        let dx = local_x as i32 - left;
+        let dy = local_y as i32 - top;
+        ((0..pixels).contains(&dx) && (0..pixels).contains(&dy)
+            && pointer.mask.as_ref().is_none_or(|(side, bits)| {
+                let index = (dy as usize * side / pixels as usize) * side
+                    + dx as usize * side / pixels as usize;
+                bits[index / 8] & (1 << (index % 8)) != 0
+            }))
             || pointer
                 .regions
                 .iter()

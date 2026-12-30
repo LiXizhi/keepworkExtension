@@ -104,7 +104,16 @@ async fn mac_read_failure_disables_drafting_and_refresh_recovers_the_same_bindin
     assert_eq!(failed["connectionMode"], "macos");
     assert!(failed["rows"].is_null() && failed["draftSession"].is_null());
     Arc::get_mut(&mut f.service).unwrap().native = native;
-    let recovered = f.action(check).await.unwrap();
+    f.mock.lock().unwrap().snapshot["displayCrop"] = json!(true);
+    let recovered = f.action(check.clone()).await.unwrap();
+    assert!(recovered.get("displayCrop").is_none());
+    assert_eq!(f.service.lock().binding.as_ref().unwrap().window.display_crop, Some(true));
+    f.mock.lock().unwrap().snapshot.as_object_mut().unwrap().remove("displayCrop");
+    f.mock.lock().unwrap().snapshot["systemCapture"]=json!(true);
+    let updated=f.action(check).await.unwrap();
+    assert!(updated.get("systemCapture").is_none());
+    assert_eq!(f.service.lock().binding.as_ref().unwrap().window.system_capture,Some(true));
+    assert_eq!(f.service.lock().binding.as_ref().unwrap().window.display_crop, None);
     assert_eq!(recovered["status"], PREVIEW_ONLY);
     assert_eq!(recovered["rows"][0]["name"], "合成会话");
     assert!(recovered["draftSession"].is_string());
@@ -115,7 +124,7 @@ async fn mac_read_failure_disables_drafting_and_refresh_recovers_the_same_bindin
 async fn visual_read_is_separate_from_watch_and_stops_on_session_change() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    for mac in [false,true] {
+    for (mac,ax) in [(false,false),(true,false),(true,true)] {
         let mut f=Fixture::new();
         let signing=Ed25519KeyPair::from_seed_unchecked(&[6;32]).unwrap();
         let service=Arc::get_mut(&mut f.service).unwrap();
@@ -131,8 +140,10 @@ async fn visual_read_is_separate_from_watch_and_stops_on_session_change() {
         let time=now_ms();
         let nonce=initial["connectChallenge"].as_str().unwrap();
         let sign=|data:String|STANDARD.encode(signing.sign(data.as_bytes()).as_ref());
-        let s=f.action(json!({"action":"connect-windows-direct","choice":"","windowsDirectConnectVersion":1,
-            "click":{"time":time,"signature":sign(format!("wechat-connect-v1\n{nonce}\n{time}\nowner\npersona\n"))}})).await.unwrap();
+        let choice=if ax {"ax"} else {""};
+        let connect=if ax {"connect-mac-accessibility"} else {"connect-windows-direct"};
+        let s=f.action(json!({"action":connect,"choice":choice,"windowsDirectConnectVersion":1,"macAccessibilityReadVersion":1,
+            "click":{"time":time,"signature":sign(format!("wechat-connect-v1\n{nonce}\n{time}\nowner\npersona\n{choice}"))}})).await.unwrap();
         assert_eq!(s["visualChatVersion"],1);
         assert_eq!(s["connectionMode"],if mac{"macos"}else{"windows"});
         let packet=|op:&str,t:i64|json!({"action":op,"visualChatVersion":1,"recipient":"合成会话","draftSession":s["draftSession"],
@@ -148,6 +159,12 @@ async fn visual_read_is_separate_from_watch_and_stops_on_session_change() {
         assert!(view["visualWatch"].is_null());
         assert!(f.action(read).await.is_err());
         let start=packet("watch-visual-chat",time+1);
+        if ax {
+            assert_eq!(s["accessibilityOnly"],true);
+            assert!(s["windowsSubmitTextVersion"].is_null() && s["windowsDraftFillVersion"].is_null());
+            assert!(f.action(start).await.is_err());
+            continue;
+        }
         assert_eq!(f.action(start.clone()).await.unwrap()["visualWatch"]["enabled"],true);
         assert!(f.action(start).await.is_err());
         let stop=json!({"action":"stop-visual-chat","visualChatVersion":1,"draftSession":s["draftSession"]});

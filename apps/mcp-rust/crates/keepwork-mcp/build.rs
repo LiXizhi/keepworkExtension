@@ -79,6 +79,9 @@ fn main() {
             "AppKit",
             "ApplicationServices",
             "Vision",
+            "CoreMedia",
+            "CoreVideo",
+            "VideoToolbox",
             "Security",
             "CoreGraphics",
         ] {

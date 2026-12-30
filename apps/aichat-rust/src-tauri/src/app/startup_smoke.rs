@@ -1713,6 +1713,32 @@ async fn exercise(
     dock_reopen(&app, &fixture).await?;
     pet_approval(&app, &fixture).await?;
     check_screenshot_bridge(&app, &fixture, false).await?;
+    // Keep the real main window visible while isolating the two readiness signals.
+    ui(&app, |app, core| {
+        let main = app.get_webview_window("main").ok_or("Missing main window")?;
+        core.update_settings(|settings| settings.pet_visible = true);
+        pet_host::sync_pet_visibility(app, core);
+        let pet = app.get_webview_window("pet").ok_or("Missing signed-in pet")?;
+        let selected = core.pet.snapshot()["pet"].clone();
+        for (signed_in, art, expected) in [
+            (false, selected.clone(), false),
+            (true, json!({}), false),
+            (true, json!({"isEgg":true, "sheetUrl":"https://cdn.keepwork.com/egg.webp"}), false),
+            (true, selected, true),
+        ] {
+            core.signed_in.store(signed_in, Ordering::Relaxed);
+            core.pet.update_raw_state(json!({"pet":art}));
+            pet_host::sync_pet_visibility(app, core);
+            if !main.is_visible().map_err(|e| e.to_string())?
+                || pet.is_visible().map_err(|e| e.to_string())? != expected
+            {
+                return Err(format!("Unexpected desktop surface for sign-in={signed_in}, pet expected={expected}"));
+            }
+        }
+        println!("{}", json!({"case":"pet-waits-for-sign-in-and-art"}));
+        Ok(())
+    }).await?;
+
     if fixture.unexpected.load(Ordering::Relaxed) != 0 {
         return Err(
             "Unexpected IPC failure, runtime probe, or network path reached the fixture".into(),
@@ -1785,6 +1811,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                 super::screenshot::desktop_capture_screenshot,
                 super::screenshot::desktop_get_screenshot_permission,
                 super::screenshot::desktop_set_screenshot_permission,
+                super::commands::desktop_report_startup_signin,
                 pet_host::desktop_publish_pet_state,
                 pet_host::desktop_remote_voice_handoff,
                 super::pet_approval::desktop_return_to_pet_after_approval,

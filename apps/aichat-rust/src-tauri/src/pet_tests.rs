@@ -808,3 +808,37 @@ fn dragged_pet_crosses_onto_the_monitor_under_the_cursor() {
     assert!(saved.contains("\"monitorY\": -1440"));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pet_art_waits_for_selected_sprite_and_resets_on_navigation() {
+    let pet = command_controller();
+    let url = "https://cdn.keepwork.com/white.webp";
+    let data = "data:image/webp;base64,AAAA";
+    for (art, ready) in [
+        (json!({}), false),
+        (json!({"isEgg":true,"imageData":data}), false),
+        (json!({"sheetUrl":url,"imageData":""}), false),
+        (json!({"sheetUrl":url,"imageData":data,"isEgg":false}), true),
+        (json!({"sheetUrl":url}), true),
+    ] {
+        assert_eq!(pet.update_raw_state(json!({"pet":art}))["pet"]["artReady"], ready);
+    }
+    assert_eq!(pet.reset_state()["pet"]["artReady"], false);
+}
+
+#[test]
+fn pet_mask_skips_clear_pixels_and_bottom_padding() {
+    let pet = command_controller();
+    let snap = pet.snapshot();
+    let x = snap["petLeft"].as_i64().unwrap() as i32;
+    let y = snap["petTop"].as_i64().unwrap() as i32;
+    let size = snap["petPixels"].as_i64().unwrap() as i32;
+    let hit = |dx, dy| pet.pointer_interactive(Some((x + dx, y + dy)), false);
+    assert!(!hit(0, size));
+    // A 2x2 mask with only the upper right and lower left pixels painted.
+    pet.update_hit_regions(&json!([{"id":"pet","side":2,"mask":"Bg=="}]), pet.hit_regions_epoch());
+    assert!(!hit(0, 0));
+    assert!(hit(size - 1, 0));
+    assert!(hit(0, size - 1));
+    assert!(!hit(size - 1, size - 1));
+}

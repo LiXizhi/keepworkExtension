@@ -1,3 +1,4 @@
+import { createPetMask } from "./petMask";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { DesktopPetBridge } from "./types";
@@ -116,6 +117,7 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
   };
   let waiting: PendingTurn | null = null;
   let choosing = false;
+  const petMask = createPetMask(scheduleHitRegions);
   let hitRegionsQueued = false;
   let hitRegionsSignature = "";
   let jelly: Animation | undefined;
@@ -135,7 +137,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
         if (!el.getClientRects().length) return [];
         const { left, top, width, height } = el.getBoundingClientRect();
         if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return [];
-        return [{ id, left, top, width, height }];
+        const mask = id === "pet" ? petMask($("art"), state.petPixels || 112) : undefined;
+        return [{ id, left, top, width, height, ...mask }];
       });
       const epoch = state.hitRegionsEpoch;
       const signature = JSON.stringify([epoch, regions]);
@@ -571,7 +574,8 @@ function ensureDesktopPetBridge(): DesktopPetBridge {
     const art = $("art");
     if (art.dataset.appearance !== appearance) art.dataset.appearance = appearance;
     if (art.textContent !== "") art.textContent = "";
-    const image = appearance === "dragon" || bumi ? "" : pet.imageData || pet.sheetUrl;
+    art.hidden = pet.artReady === false;
+    const image = art.hidden || appearance === "dragon" || bumi ? "" : pet.imageData || pet.sheetUrl;
     setArtStyle("backgroundImage", image ? `url(${JSON.stringify(image)})` : "");
     setArtStyle("backgroundSize", image ? pet.bgSize || "400% 400%" : "");
     setArtStyle("backgroundPosition", image || bumi ? pet.bgPos || "0% 0%" : "");

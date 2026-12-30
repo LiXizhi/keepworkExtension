@@ -4,6 +4,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Vision/Vision.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <Security/Security.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <unistd.h>
@@ -44,6 +45,21 @@ static CGRect bounds(NSDictionary *entry){
     CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds],&r);
     return r;
 }
+// Preview is read-only. A daemon without an AppKit event loop can see a
+// stale NSRunningApplication.active after activation. Check the live stack
+// instead. Never use this test to authorize keyboard or pointer input.
+static BOOL previewOnTop(NSArray *stack, pid_t pid, CGWindowID wid, CGRect frame) {
+    CGPoint center=CGPointMake(CGRectGetMidX(frame),CGRectGetMidY(frame));
+    for (NSDictionary *entry in stack) {
+        if ([entry[(__bridge NSString *)kCGWindowLayer] intValue]!=0) continue;
+        CGRect current=bounds(entry);
+        if (!CGRectContainsPoint(current,center)) continue;
+        return [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue]==pid &&
+            [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]==wid &&
+            CGRectEqualToRect(current,frame);
+    }
+    return NO;
+}
 static NSArray *discover(void){
     NSMutableArray *list=[NSMutableArray array];
     for(NSDictionary *entry in windows()){
@@ -80,6 +96,168 @@ static CGRect axFrame(id element) {
     return frame;
 }
 
+// Read only the selected window's title and (after a signed click) its
+// visible transcript. No AX actions, scrolling, clipboard or pixel access.
+static NSString *axLabel(id node) {
+    for (NSString *key in @[@"AXValue", @"AXTitle", @"AXDescription"]) {
+        id value=axAttribute(node,(__bridge CFStringRef)key);
+        if (![value isKindOfClass:NSString.class]) continue;
+        NSString *s=[value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (s.length && s.length<=2000) return s;
+    }
+    return nil;
+}
+
+static NSArray *axChildren(id node) {
+    id children=axAttribute(node,kAXVisibleChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class] || ![children count])
+        children=axAttribute(node,kAXChildrenAttribute);
+    return [children isKindOfClass:NSArray.class] ? children : @[];
+}
+
+static BOOL axOwned(id node, pid_t pid) {
+    pid_t owner=0;
+    return axElement(node) && AXUIElementGetPid((__bridge AXUIElementRef)node,&owner)==kAXErrorSuccess && owner==pid;
+}
+
+static CGRect axSelectedBounds(pid_t pid, CGWindowID wid) {
+    CGRect selected=CGRectNull;
+    NSArray *stack=windows();
+    for (NSDictionary *entry in stack) {
+        if ([entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]==wid &&
+            [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue]==pid &&
+            [entry[(__bridge NSString *)kCGWindowLayer] intValue]==0) selected=bounds(entry);
+    }
+    if (CGRectIsEmpty(selected)) return CGRectNull;
+    for (NSDictionary *entry in stack) {
+        if ([entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]!=wid &&
+            [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue]==pid &&
+            CGRectEqualToRect(bounds(entry),selected)) return CGRectNull;
+    }
+    return selected;
+}
+
+// Match AXWindows by a unique frame inside the signed process. Never
+// substitute the focused window when the authorized window disappears.
+static id axSelectedWindow(pid_t pid, CGRect rect) {
+    if (CGRectIsEmpty(rect)) return nil;
+    id app=CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!app) return nil;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app,0.3);
+    id list=axAttribute(app,kAXWindowsAttribute), match=nil;
+    if (![list isKindOfClass:NSArray.class]) return nil;
+    for (id window in list) {
+        if (!axOwned(window,pid) || !CGRectEqualToRect(axFrame(window),rect)) continue;
+        if (match) return nil;
+        match=window;
+    }
+    return match;
+}
+
+typedef struct {
+    pid_t pid;
+    CGRect window;
+    KWLive live;
+    const void *flag;
+    NSTimeInterval deadline;
+    int remaining;
+} KWAXRead;
+
+static BOOL axScan(KWAXRead *scan, id node, int depth, CGRect transcript,
+                   NSMutableArray *titles, NSMutableArray *lists, NSMutableArray *texts) {
+    if (depth>18 || --scan->remaining<0 || !scan->live(scan->flag) ||
+        NSProcessInfo.processInfo.systemUptime>scan->deadline) return NO;
+    if (!axOwned(node,scan->pid)) return YES;
+    CGRect frame=axFrame(node), window=scan->window;
+    NSString *role=axAttribute(node,kAXRoleAttribute);
+    if (![role isKindOfClass:NSString.class] || [role isEqual:@"AXTextArea"] ||
+        [role isEqual:@"AXTextField"] || [role isEqual:@"AXButton"] ||
+        [role isEqual:@"AXMenu"] || [role isEqual:@"AXSheet"] ||
+        [axAttribute(node,CFSTR("AXHidden")) isEqual:@YES]) return YES;
+    BOOL positioned=!CGRectIsEmpty(frame);
+    CGFloat x=frame.origin.x-window.origin.x, y=frame.origin.y-window.origin.y;
+    BOOL label=[role isEqual:@"AXStaticText"] || [role isEqual:@"AXHeading"];
+    if (texts) {
+        if (positioned && !CGRectIntersectsRect(transcript,frame)) return YES;
+        if (!label && positioned && ([role isEqual:@"AXRow"] || [role isEqual:@"AXCell"] ||
+            [role isEqual:@"AXGroup"]) && !axChildren(node).count) label=YES;
+        if (label && positioned && CGRectContainsRect(transcript,frame)) {
+            NSString *text=axLabel(node);
+            if (text) [texts addObject:@{@"text":text,@"y":@(y),@"x":@(x)}];
+            return YES;
+        }
+    } else {
+        if (positioned && (!CGRectIntersectsRect(window,frame) ||
+            CGRectGetMaxX(frame)<window.origin.x+205)) return YES;
+        if (label && positioned && x>=205 && x<window.size.width-100 && y>=0 &&
+            y<59 && frame.size.height<=50 && CGRectContainsRect(window,frame)) {
+            NSString *title=axLabel(node);
+            if (title && title.length<=128 && ![title containsString:@"…"] &&
+                ![title containsString:@"..."] && [title rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location==NSNotFound)
+                [titles addObject:title];
+            return YES;
+        }
+        if ([role isEqual:@"AXScrollArea"] || [role isEqual:@"AXList"] ||
+            [role isEqual:@"AXTable"] || [role isEqual:@"AXOutline"]) {
+            if (positioned && x>=205 && y>=35 && y<150 && frame.size.width>=250 &&
+                frame.size.height>=90 && CGRectContainsRect(window,frame))
+                [lists addObject:node];
+            if (positioned && frame.size.width<window.size.width-100) return YES;
+        }
+        if (positioned && y>=150) return YES;
+    }
+    if (label) return YES;
+    for (id child in axChildren(node))
+        if (!axScan(scan,child,depth+1,transcript,titles,lists,texts)) return NO;
+    return YES;
+}
+
+static NSDictionary *axChat(id window, KWAXRead *scan, NSDictionary *packet) {
+    NSMutableArray *titles=[NSMutableArray array], *lists=[NSMutableArray array];
+    if (!axScan(scan,window,0,CGRectZero,titles,lists,nil))
+        return fail(@"读取辅助功能超时或已取消，请刷新重试。");
+    if (titles.count!=1 || lists.count!=1)
+        return fail(@"微信未通过辅助功能提供唯一的聊天标题和消息列表。请在微信中打开一个会话后刷新；若仍无内容，当前版本可能未公开这些控件。");
+    NSString *name=titles.firstObject;
+    id list=lists.firstObject;
+    CGRect rect=axFrame(list);
+    NSString *anchor=digest([[NSString stringWithFormat:@"ax:%@:%@",packet[@"window"][@"hwnd"],name] dataUsingEncoding:NSUTF8StringEncoding]);
+    if ([packet[@"action"] isEqual:@"read"])
+        return @{@"status":@"仅可预览会话",@"rows":@[@{@"name":name,@"preview":@"",@"time":@"",@"pinned":@NO,@"draftAnchor":anchor}]};
+    if (![packet[@"action"] isEqual:@"read-visual-chat"] || ![packet[@"recipient"] isEqual:name] ||
+        ![packet[@"draftAnchor"] isEqual:anchor] || packet[@"observeOnly"]) return fail(@"当前会话已变化，请刷新后重新读取。");
+    NSMutableArray *texts=[NSMutableArray array];
+    if (!axScan(scan,list,0,rect,nil,nil,texts)) return fail(@"读取辅助功能超时或已取消，请刷新重试。");
+    if (!texts.count) return fail(@"微信没有通过辅助功能公开可见消息文字。");
+    [titles removeAllObjects]; [lists removeAllObjects];
+    if (!axScan(scan,window,0,CGRectZero,titles,lists,nil) || titles.count!=1 || lists.count!=1 ||
+        ![titles.firstObject isEqual:name] || ![lists.firstObject isEqual:list] || !CGRectEqualToRect(rect,axFrame(list)))
+        return fail(@"微信会话已变化，请重新读取。");
+    [texts sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"y" ascending:YES],
+                                  [NSSortDescriptor sortDescriptorWithKey:@"x" ascending:YES]]];
+    NSMutableArray *messages=[NSMutableArray array];
+    for (NSUInteger i=texts.count>20?texts.count-20:0; i<texts.count; i++) {
+        NSString *text=texts[i][@"text"];
+        NSString *key=digest([[NSString stringWithFormat:@"%lu:%@",(unsigned long)i,text] dataUsingEncoding:NSUTF8StringEncoding]);
+        [messages addObject:@{@"id":key,@"direction":@"unknown",@"text":text}];
+    }
+    return @{@"messages":messages,@"stamp":anchor,@"atTail":@NO,@"empty":@NO,@"group":@NO};
+}
+
+static NSDictionary *axReadChat(pid_t pid, CGWindowID wid, NSDictionary *packet, KWLive live, const void *flag) {
+    if (!AXIsProcessTrusted()) return fail(@"请在系统设置中允许辅助功能，然后重新连接。");
+    if (![packet[@"action"] isEqual:@"read"] && ![packet[@"action"] isEqual:@"read-visual-chat"])
+        return fail(@"辅助功能连接仅允许手动读取。");
+    CGRect rect=axSelectedBounds(pid,wid);
+    id window=axSelectedWindow(pid,rect);
+    if (!window) return fail(@"辅助功能无法唯一匹配已授权的微信窗口，请展开微信主窗口后刷新。");
+    KWAXRead scan={pid,rect,live,flag,NSProcessInfo.processInfo.systemUptime+6,900};
+    NSDictionary *result=axChat(window,&scan,packet);
+    if (!live(flag) || !CGRectEqualToRect(rect,axSelectedBounds(pid,wid)) ||
+        ![window isEqual:axSelectedWindow(pid,rect)]) return fail(@"微信窗口已变化，请重新连接。");
+    return result;
+}
+
 static BOOL axCanPress(id button) {
     CFArrayRef actions = NULL;
     if (AXUIElementCopyActionNames((__bridge AXUIElementRef)button, &actions) != kAXErrorSuccess) return NO;
@@ -109,13 +287,156 @@ static SCStreamConfiguration *windowCaptureConfig(CGSize size) API_AVAILABLE(mac
     return cfg;
 }
 
+// A visible window can be listed successfully while WindowServer fails to
+// create a still image. Keep the exact single-window filter and take one
+// complete frame. Never retain the request's borrowed cancellation pointer.
+API_AVAILABLE(macos(14.0))
+@interface KWFirstFrame : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic,strong) dispatch_semaphore_t ready;
+@property(nonatomic,strong) id image;
+@property(nonatomic) BOOL finished;
+@property(atomic) BOOL sawBlank;
+@end
+
+// ScreenCaptureKit can mark its initial solid-color surface "complete".
+// Inspect only the interior, excluding shadows and rounded window corners.
+static BOOL hasWindowDetail(CVPixelBufferRef buffer) {
+    if (CVPixelBufferGetPixelFormatType(buffer)!=kCVPixelFormatType_32BGRA ||
+        CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return NO;
+    size_t w=CVPixelBufferGetWidth(buffer), h=CVPixelBufferGetHeight(buffer);
+    size_t stride=CVPixelBufferGetBytesPerRow(buffer);
+    const uint8_t *base=CVPixelBufferGetBaseAddress(buffer);
+    size_t inset=MIN(32,MIN(w,h)/8);
+    int low=255,high=0;
+    for (size_t y=inset; base && y<h-inset && high-low<8; y+=MAX(1,h/128)) {
+        for (size_t x=inset; x<w-inset; x+=MAX(1,w/192)) {
+            const uint8_t *pixel=base+y*stride+4*x;
+            if (pixel[3]<128) continue;
+            low=MIN(low,pixel[1]);
+            high=MAX(high,pixel[1]);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
+    return high-low>=8;
+}
+
+@implementation KWFirstFrame
+- (instancetype)init {
+    if ((self = [super init])) _ready = dispatch_semaphore_create(0);
+    return self;
+}
+- (void)finish:(id)image {
+    @synchronized(self) {
+        if (_finished) return;
+        _finished = YES;
+        _image = image;
+        dispatch_semaphore_signal(_ready);
+    }
+}
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    [self finish:nil];
+}
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
+        ofType:(SCStreamOutputType)type {
+    if (type == SCStreamOutputTypeScreen) [self acceptFrame:sample];
+}
+- (void)acceptFrame:(CMSampleBufferRef)sample {
+    if (!CMSampleBufferIsValid(sample)) return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    NSNumber *status = [attachments.firstObject objectForKey:SCStreamFrameInfoStatus];
+    if (!status || status.integerValue != SCFrameStatusComplete) return;
+    CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
+    if (!buffer || !hasWindowDetail(buffer)) {
+        self.sawBlank=YES;
+        return;
+    }
+    CGImageRef image = NULL;
+    if (buffer && VTCreateCGImageFromCVPixelBuffer(buffer, NULL, &image) == noErr && image)
+        [self finish:CFBridgingRelease(image)];
+}
+@end
+
+static id firstWindowFrame(SCContentFilter *filter, CGSize size, CGRect crop, BOOL *blank) API_AVAILABLE(macos(14.0)) {
+    KWFirstFrame *output = [KWFirstFrame new];
+    SCStreamConfiguration *cfg = windowCaptureConfig(size);
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    if (!CGRectIsEmpty(crop)) {
+        cfg.sourceRect = crop;
+        if (@available(macOS 14.2,*)) cfg.includeChildWindows = NO;
+    }
+    cfg.queueDepth = 3;
+    cfg.capturesAudio = NO;
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
+    dispatch_queue_t queue = dispatch_queue_create("keepwork.wechat.frame", DISPATCH_QUEUE_SERIAL);
+    if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL])
+        return nil;
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        if (error) [output finish:nil];
+    }];
+    long timeout = dispatch_semaphore_wait(output.ready, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC));
+    [output finish:nil];
+    [stream stopCaptureWithCompletionHandler:nil];
+    [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:NULL];
+    *blank=timeout && output.sawBlank;
+    return timeout ? nil : output.image;
+}
+
+// Use the system window selector, never a screen rectangle: other apps can
+// cover the chat between discovery and capture. No shared clipboard state.
+static id systemWindowImage(pid_t pid, CGWindowID wid, CGRect rect, KWLive live, const void *flag) {
+    if (!wid || !live(flag) || !CGRectEqualToRect(axSelectedBounds(pid,wid),rect)) return nil;
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *dir=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil])
+        return nil;
+    NSString *file=[dir stringByAppendingPathComponent:@"window.png"];
+    @try {
+        NSTask *task=[NSTask new];
+        task.executableURL=[NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
+        task.arguments=@[@"-x",@"-o",@"-a",[NSString stringWithFormat:@"-l%u",wid],@"-t",@"png",file];
+        task.standardInput=NSFileHandle.fileHandleWithNullDevice;
+        task.standardOutput=NSFileHandle.fileHandleWithNullDevice;
+        task.standardError=NSFileHandle.fileHandleWithNullDevice;
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        task.terminationHandler=^(NSTask *finished){(void)finished; dispatch_semaphore_signal(done);};
+        if (!live(flag) || ![task launchAndReturnError:nil]) return nil;
+        if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC))) {
+            if (task.running) [task terminate];
+            return nil;
+        }
+        if (task.terminationStatus || !live(flag) || !CGRectEqualToRect(axSelectedBounds(pid,wid),rect)) return nil;
+        NSData *data=[NSData dataWithContentsOfFile:file];
+        if (!data.length) return nil;
+        CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+        if (!provider) return nil;
+        CGImageRef image=CGImageCreateWithPNGDataProvider(provider,NULL,false,kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider);
+        return CFBridgingRelease(image);
+    } @finally {
+        [fm removeItemAtPath:file error:nil];
+        [fm removeItemAtPath:dir error:nil];
+    }
+}
+
+static NSUInteger captureScale(CGImageRef image, CGSize size) {
+    if (!image || size.width<=0 || size.height<=0) return 0;
+    for (NSUInteger scale=1; scale<=2; ++scale)
+        if (CGImageGetWidth(image)==size.width*scale && CGImageGetHeight(image)==size.height*scale)
+            return scale;
+    return 0;
+}
+
 @interface KWChatWindow : NSObject
 @property(nonatomic,strong) NSRunningApplication *app;
 @property(nonatomic) CGWindowID wid;
 @property(nonatomic) CGRect frame;
 @property(nonatomic,strong) NSMutableData *rgba;
 @property(nonatomic,strong) id bitmap;
+@property(nonatomic,copy) NSString *captureFailure;
 @property(nonatomic) int w,h,edge,editor;
+@property(nonatomic) BOOL foregroundCapture;
+@property(nonatomic) BOOL systemCapture;
+@property(nonatomic) NSUInteger imageScale;
 @property(nonatomic) KWLive live;
 @property(nonatomic) const void *flag;
 @end
@@ -124,29 +445,64 @@ static SCStreamConfiguration *windowCaptureConfig(CGSize size) API_AVAILABLE(mac
 - (BOOL)capture API_AVAILABLE(macos(14.0)) {
     if(!_live(_flag) || _app.terminated)return NO;
     dispatch_semaphore_t sem=dispatch_semaphore_create(0);
-    __block id img=nil;
-    __block CGRect rect=CGRectZero;
+    __block NSError *failure=nil;
+    __block SCContentFilter *selected=nil;
+    __block CGRect rect=CGRectZero, crop=CGRectZero;
+    BOOL foreground=_foregroundCapture;
     CGWindowID wanted=_wid;
     pid_t pid=_app.processIdentifier;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *error){
-        if (error) { dispatch_semaphore_signal(sem); return; }
+        if (error) { failure=error; dispatch_semaphore_signal(sem); return; }
         for(SCWindow *win in content.windows){
             if(win.windowID!=wanted || win.owningApplication.processID!=pid || win.windowLayer!=0)continue;
             rect=win.frame;
             if(rect.size.width<600 || rect.size.height<380 || rect.size.width*rect.size.height>10000000)break;
-            SCContentFilter *filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:win];
-            SCStreamConfiguration *cfg=windowCaptureConfig(rect.size);
-            [SCScreenshotManager captureImageWithFilter:filter configuration:cfg completionHandler:^(CGImageRef image,NSError *err){
-                if(image && !err)img=CFBridgingRelease(CGImageRetain(image));
-                dispatch_semaphore_signal(sem);
-            }];
-            return;
+            if (foreground) {
+                // A display-relative filter still includes ONLY the authorized
+                // window. Crop in display-local points, never read desktop pixels.
+                for (SCDisplay *display in content.displays) {
+                    if (!CGRectContainsRect(display.frame,rect)) continue;
+                    selected=[[SCContentFilter alloc] initWithDisplay:display includingWindows:@[win]];
+                    if (@available(macOS 14.2,*)) selected.includeMenuBar=NO;
+                    crop=CGRectOffset(rect,-display.frame.origin.x,-display.frame.origin.y);
+                    break;
+                }
+            } else {
+                selected=[[SCContentFilter alloc] initWithDesktopIndependentWindow:win];
+            }
+            break;
         }
         dispatch_semaphore_signal(sem);
     }];
-    if(dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) || !img || !_live(_flag))return NO;
-    if(_w && !CGRectEqualToRect(rect,_frame))return NO;
-    _frame=rect;_w=(int)rect.size.width;_h=(int)rect.size.height;_bitmap=img;
+    if (dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))) {
+        self.captureFailure=@"微信窗口截图超时，请刷新重试。";
+        return NO;
+    }
+    if (!_live(_flag) || _app.terminated) return NO;
+    if (failure) {
+        self.captureFailure=[NSString stringWithFormat:@"macOS 无法列出窗口（%ld），请检查屏幕录制权限后刷新。",(long)failure.code];
+        return NO;
+    }
+    if (foreground && !selected && !CGRectIsEmpty(rect)) {
+        self.captureFailure=@"请将微信窗口完整放在一台显示器内，再刷新。";
+        return NO;
+    }
+    if (!selected || (!CGRectIsEmpty(_frame) && !CGRectEqualToRect(rect,_frame))) return NO;
+    _frame=rect;
+    BOOL blank=NO;
+    id img=_systemCapture ? systemWindowImage(pid,wanted,rect,_live,_flag)
+                          : firstWindowFrame(selected,rect.size,crop,&blank);
+    if (blank) {
+        self.captureFailure=@"微信窗口持续返回空白画面，未读取到会话。若微信开启了屏幕共享保护，请在微信中手动处理。";
+        return NO;
+    }
+    if (!_live(_flag) || _app.terminated) return NO;
+    _imageScale=captureScale((__bridge CGImageRef)img,rect.size);
+    if (!_imageScale) {
+        self.captureFailure=@"已找到微信窗口，但 macOS 未返回完整画面。请将微信主窗口置前，检查屏幕录制权限后刷新。";
+        return NO;
+    }
+    _w=(int)rect.size.width;_h=(int)rect.size.height;_bitmap=img;
     _rgba=[NSMutableData dataWithLength:(NSUInteger)_w*_h*4];
     CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx=CGBitmapContextCreate(_rgba.mutableBytes,_w,_h,8,_w*4,space,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
@@ -169,7 +525,7 @@ static SCStreamConfiguration *windowCaptureConfig(CGSize size) API_AVAILABLE(mac
 }
 - (NSArray *)ocr:(CGRect)region {
     if(CGRectIsEmpty(region) || !CGRectContainsRect(CGRectMake(0,0,_w,_h),region))return @[];
-    CGImageRef crop=CGImageCreateWithImageInRect((__bridge CGImageRef)_bitmap,CGRectApplyAffineTransform(region,CGAffineTransformMakeScale(2,2)));
+    CGImageRef crop=CGImageCreateWithImageInRect((__bridge CGImageRef)_bitmap,CGRectApplyAffineTransform(region,CGAffineTransformMakeScale(_imageScale,_imageScale)));
     if(!crop)return @[];
     VNRecognizeTextRequest *req=[VNRecognizeTextRequest new];
     req.recognitionLanguages=@[@"zh-Hans",@"en-US"];req.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
@@ -506,13 +862,69 @@ static SCStreamConfiguration *windowCaptureConfig(CGSize size) API_AVAILABLE(mac
     return @{@"state":@"unknown"};
 }
 
+// Only the list preview requested by Connect/Refresh may raise the app.
+// Never replay a draft, a send, or a background observation.
+- (BOOL)previewVisible {
+    return _live(_flag) && !_app.terminated &&
+        previewOnTop(windows(),_app.processIdentifier,_wid,_frame);
+}
+- (BOOL)preparePreviewRetry {
+    if (!_live(_flag) || _app.terminated || !CGPreflightScreenCaptureAccess()) return NO;
+    if (![self previewVisible]) [_app activateWithOptions:0];
+    for (int i=0; i<20 && _live(_flag); i++) {
+        if ([self previewVisible]) {
+            usleep(200000);
+            return [self previewVisible];
+        }
+        usleep(50000);
+    }
+    return NO;
+}
+
+- (NSString *)previewFailure {
+    if (_captureFailure) return _captureFailure;
+    if (!_rgba.length) return @"macOS 未返回可读取的微信窗口图像。";
+    // Distinguish a masked or empty image from a layout mismatch. Do not
+    // log or persist any pixels or OCR results.
+    int low=255, high=0;
+    for (int y=16; y<_h-16; y+=8) {
+        for (int x=16; x<_w-16; x+=8) {
+            Pixel pixel=[self pixel:x y:y];
+            if (pixel.a<128) continue;
+            low=MIN(low,pixel.g);
+            high=MAX(high,pixel.g);
+        }
+    }
+    if (high-low<8) return @"macOS 返回了空白微信画面，窗口内容可能受保护。请在微信中手动处理。";
+    return @"已获取微信画面，但未识别到会话列表。请使用浅色模式，展开左侧会话列表并放大窗口后刷新。";
+}
+
 - (NSDictionary *)act:(NSDictionary *)p API_AVAILABLE(macos(14.0)) {
     NSString *op=p[@"action"],*name=p[@"recipient"],*body=p[@"text"];
-    if(![self capture])return fail(@"无法截取微信窗口，请将微信主窗口移到当前桌面并取消最小化，再点刷新。");
-    if(![self layout])return fail(@"未识别到微信会话列表，请展开左侧会话列表并放大窗口，再点刷新。");
+    // Follow-up reads must use the same pixel mapping as the preview, or
+    // the exact avatar comparison will reject the selected conversation.
+    self.systemCapture=[op isEqual:@"read"] || [p[@"window"][@"systemCapture"] boolValue];
+    if (![op isEqual:@"read"]) self.foregroundCapture=[p[@"window"][@"displayCrop"] boolValue];
+    BOOL captured=[self capture];
+    BOOL recognized=captured && [self layout];
+    if (!recognized && [op isEqual:@"read"] && !CGRectIsEmpty(_frame)) {
+        CGRect original=_frame;
+        if (![self preparePreviewRetry])
+            return fail([[self previewFailure] stringByAppendingString:@" 未能确认原窗口位置，未重试。"]);
+        self.captureFailure=nil;
+        self.systemCapture=NO;
+        self.foregroundCapture=YES;
+        captured=[self capture];
+        if (!CGRectEqualToRect(original,_frame) || ![self previewVisible])
+            return fail(@"微信窗口已移动或切换，请重新刷新会话列表。");
+        recognized=captured && [self layout];
+    }
+    if (!recognized && [op isEqual:@"read"] && !CGRectIsEmpty(_frame)) return fail([self previewFailure]);
+    if(!captured)return fail(self.captureFailure ?: @"无法截取微信窗口，请将微信主窗口移到当前桌面并取消最小化，再点刷新。");
+    if(!recognized)return fail(@"未识别到微信会话列表，请展开左侧会话列表并放大窗口，再点刷新。");
     if([op isEqual:@"read"]){
         NSArray *rows=[self rows];
-        return @{@"status":@"仅可预览会话",@"rows":rows,@"notice":rows.count?@"可按会话读取当前可见的文字，识别结果可能有误。":@"未识别到微信会话，请展开会话列表。"};
+        return @{@"status":@"仅可预览会话",@"displayCrop":@(_foregroundCapture),@"systemCapture":@(_systemCapture),@"rows":rows,@"notice":rows.count?@"可按会话读取当前可见的文字，识别结果可能有误。":@"未识别到微信会话，请展开会话列表。"};
     }
     BOOL reading=[op isEqual:@"read-visual-chat"],sending=[op isEqual:@"submit-target-text"];
     if(!reading && !sending && ![op isEqual:@"fill-target-draft"])return blocked();
@@ -581,9 +993,52 @@ static SCStreamConfiguration *windowCaptureConfig(CGSize size) API_AVAILABLE(mac
 }
 @end
 
+// The user supplies a PNG. This operation has no window grant and must
+// never enter discovery, capture, Accessibility or message delivery.
+static NSDictionary *recognizeScreenshot(NSString *encoded) {
+    if (![encoded isKindOfClass:NSString.class] || encoded.length>7000000)
+        return fail(@"请选择较小的聊天截图。");
+    NSData *data=[[NSData alloc] initWithBase64EncodedString:encoded options:0];
+    const uint8_t *bytes=data.bytes;
+    if (data.length<33 || memcmp(bytes,"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",16)!=0)
+        return fail(@"无法读取截图，请重新选择图片。");
+    uint32_t w=0,h=0;
+    memcpy(&w,bytes+16,4); memcpy(&h,bytes+20,4);
+    w=CFSwapInt32BigToHost(w); h=CFSwapInt32BigToHost(h);
+    if (!w || !h || w>4096 || h>4096 || (uint64_t)w*h>8000000)
+        return fail(@"请选择较小的聊天截图。");
+    CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    if (!provider) return fail(@"无法读取截图，请重新选择图片。");
+    CGImageRef image=CGImageCreateWithPNGDataProvider(provider,NULL,false,kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    if (!image) return fail(@"无法读取截图，请重新选择图片。");
+    VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    CGImageRelease(image);
+    VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
+    request.recognitionLanguages=@[@"zh-Hans",@"en-US"];
+    request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection=NO;
+    if (![handler performRequests:@[request] error:nil]) return fail(@"本机文字识别失败，请重试。");
+    NSArray *ordered=[request.results sortedArrayUsingComparator:^NSComparisonResult(VNRecognizedTextObservation *a,VNRecognizedTextObservation *b){
+        return [@(CGRectGetMidY(b.boundingBox)) compare:@(CGRectGetMidY(a.boundingBox))];
+    }];
+    NSMutableArray *lines=[NSMutableArray array];
+    NSUInteger length=0;
+    for (VNRecognizedTextObservation *item in ordered) {
+        VNRecognizedText *candidate=[item topCandidates:1].firstObject;
+        if (!candidate.string.length || candidate.confidence<0.4) continue;
+        length+=candidate.string.length;
+        if (length>24000 || lines.count>=500) return fail(@"截图文字过多，请分段截取。");
+        [lines addObject:candidate.string];
+    }
+    return @{@"version":@1,@"lines":lines};
+}
+
 static NSDictionary *perform(NSDictionary *packet,KWLive live,const void *flag){
     if(@available(macOS 14.0,*)){
-        if(!CGPreflightScreenCaptureAccess()){
+        if ([packet[@"action"] isEqual:@"recognize-screenshot"]) return recognizeScreenshot(packet[@"png"]);
+        BOOL ax=[packet[@"action"] isEqual:@"discover"] ? [packet[@"accessibilityOnly"] boolValue] : [packet[@"window"][@"accessibilityOnly"] boolValue];
+        if(!ax && !CGPreflightScreenCaptureAccess()){
             if([packet[@"action"] isEqual:@"discover"])CGRequestScreenCaptureAccess();
             return fail(@"请在系统设置的隐私与安全性中允许屏幕录制，然后重新打开桌面端。");
         }
@@ -596,6 +1051,7 @@ static NSDictionary *perform(NSDictionary *packet,KWLive live,const void *flag){
         pid_t pid=[grant[@"pid"] intValue];
         NSRunningApplication *app=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         if(!official(app) || ![started(app) isEqual:grant[@"started"]])return fail(@"Mac 微信已重新启动，请重新连接");
+        if(ax)return axReadChat(pid,(CGWindowID)[grant[@"hwnd"] longLongValue],packet,live,flag);
         KWChatWindow *window=[KWChatWindow new];
         window.app=app;window.wid=(CGWindowID)[grant[@"hwnd"] longLongValue];window.flag=flag;window.live=live;
         return [window act:packet];

@@ -56,6 +56,7 @@ export interface PetSnapshot {
   nativeDragTracking?: boolean;
   preferences?: { appearance?: string; scale?: number };
   pet?: {
+    artReady?: boolean;
     name?: string;
     imageData?: string;
     sheetUrl?: string;

@@ -8,8 +8,15 @@ impl PersonaWechat {
         let challenge = state.connect_challenge.as_ref().ok_or_else(denied)?;
         let time = input["click"]["time"].as_i64().ok_or_else(denied)?;
         let choice = input["choice"].as_str().ok_or_else(denied)?;
+        let ax = input["action"] == "connect-mac-accessibility";
+        let valid_choice = if ax {
+            self.mac && input["macAccessibilityReadVersion"] == 1 &&
+                (choice == "ax" || (choice.starts_with("ax") && choice.len() == 64 && choice[2..].bytes().all(|b| b.is_ascii_hexdigit())))
+        } else {
+            choice.is_empty() || (choice.len() == 64 && choice.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
         if input["windowsDirectConnectVersion"] != 1 || now_ms().abs_diff(time) > 15000
-            || !(choice.is_empty() || (choice.len() == 64 && choice.bytes().all(|b| b.is_ascii_hexdigit())))
+            || !valid_choice
         {
             return Err(denied());
         }
@@ -55,7 +62,7 @@ impl PersonaWechat {
                     let mut state = self.lock();
                     state.check_idle()?;
                     let b = state.binding.as_mut().filter(|b| {
-                        b.belongs_to(owner, id) && !b.snapshot.expired
+                        b.belongs_to(owner, id) && b.window.accessibility_only.is_none() && !b.snapshot.expired
                             && matches!(b.snapshot.status.as_str(), PREVIEW_ONLY | "已连接")
                             && input["draftSession"].as_str() == Some(&b.draft_session)
                     }).ok_or_else(|| PersonaError::bad(CHANGED))?;
@@ -503,7 +510,7 @@ impl PersonaWechat {
                 return Ok(self.view_locked(&mut state, owner, id));
             }
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
-            Some("connect-windows-direct") => true,
+            Some("connect-windows-direct" | "connect-mac-accessibility") => true,
             Some("connect-windows") if !self.mac => true,
             Some(
                 "directory-sync" | "directory-stop" | "directory-read" | "directory-resume"
@@ -557,11 +564,13 @@ impl PersonaWechat {
                 ));
             }
         };
+        let ax = input["action"] == "connect-mac-accessibility";
+        let direct = ax || input["action"] == "connect-windows-direct";
         let (mut op, current_window) = {
             let mut state = self.lock();
             state.check_idle()?;
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
-            if input["action"] == "connect-windows-direct" {
+            if direct {
                 self.consume_click(&mut state, owner, id, input)?;
                 if state.binding.as_ref().is_some_and(|b| !b.snapshot.expired) {
                     return Ok(self.view_locked(&mut state, owner, id));
@@ -583,10 +592,11 @@ impl PersonaWechat {
         if !still_exists() {
             return Err(PersonaError::bad("分身已删除，请重新选择"));
         }
-        let mut window = if input["action"] == "connect-windows-direct" {
+        let mut window = if direct {
             // Discovery returns only signed-client candidates. Never accept an HWND
             // or permission bits supplied by the browser.
-            let result = op.call(json!({"action":"discover"}), CHANGED).await?;
+            let discover = if ax { json!({"action":"discover","accessibilityOnly":true}) } else { json!({"action":"discover"}) };
+            let result = op.call(discover, CHANGED).await?;
             let candidates = result["windows"].as_array().ok_or_else(|| PersonaError::bad(CHANGED))?;
             let mut choices = Vec::new();
             let mut selected = None;
@@ -594,10 +604,12 @@ impl PersonaWechat {
                 let mut window = Window::from_selection(entry.clone(), false, false)?;
                 let key = super::util::sha256_hex(&[window.pid.to_string().as_bytes(), b":",
                     window.hwnd.as_bytes(), b":", window.started.as_bytes()]);
+                let key = if ax { format!("ax{}", &key[..62]) } else { key };
                 choices.push(json!({"key":key,"minimized":entry["minimized"] == true}));
-                if input["choice"] == key || (input["choice"] == "" && candidates.len() == 1) {
+                if input["choice"] == key || (input["choice"] == (if ax { "ax" } else { "" }) && candidates.len() == 1) {
                     window.draft_only = true;
-                    window.target_draft_version = Some(1);
+                    window.accessibility_only = ax.then_some(true);
+                    window.target_draft_version = (!ax).then_some(1);
                     selected = Some(window);
                 }
             }
@@ -636,6 +648,14 @@ impl PersonaWechat {
                 CHANGED,
             )
             .await;
+        if self.mac {
+            window.system_capture = read.as_ref().ok()
+                .filter(|result| result["status"] == PREVIEW_ONLY && result["systemCapture"] == true)
+                .map(|_| true);
+            window.display_crop = read.as_ref().ok()
+                .filter(|result| result["status"] == PREVIEW_ONLY && result["displayCrop"] == true)
+                .map(|_| true);
+        }
         let snapshot: Snapshot = read
             .and_then(|v| {
                 serde_json::from_value(v)

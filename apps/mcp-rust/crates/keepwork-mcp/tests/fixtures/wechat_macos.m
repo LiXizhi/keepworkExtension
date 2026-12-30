@@ -9,8 +9,37 @@ static int writes, presses, clicks;
 static BOOL opaque, wrongWindow, disabled, disabledEditor, editTimeout, changedChat, pressTimeout, keepDraft;
 static BOOL changedText, revoked, noHitTesting;
 
+static int axBodyReads;
+static BOOL axOpaque, axSwitched;
+static AXError fixtureChat(NSString *node, CFStringRef name, CFTypeRef *out) {
+    NSDictionary *roles=@{@"testWindow":@"AXWindow",@"testTitle":@"AXStaticText",
+        @"testMessages":@"AXScrollArea",@"testMessage":@"AXStaticText",@"testDraft":@"AXTextArea",
+        @"testOffscreen":@"AXStaticText",@"testSidebar":@"AXStaticText"};
+    id value=nil;
+    if (CFEqual(name,kAXRoleAttribute)) value=roles[node];
+    if (CFEqual(name,kAXChildrenAttribute) && !axOpaque) {
+        if ([node isEqual:@"testWindow"]) value=@[@"testTitle",@"testMessages",@"testSidebar"];
+        if ([node isEqual:@"testMessages"]) value=@[@"testOffscreen",@"testMessage",@"testDraft"];
+    }
+    if (CFEqual(name,kAXValueAttribute)) {
+        if ([node isEqual:@"testTitle"]) value=axSwitched && axBodyReads ? @"新会话" : @"合成会话";
+        else { assert([node isEqual:@"testMessage"]); axBodyReads++; value=@"可见消息"; }
+    }
+    CGRect frame=CGRectMake(315,120,100,30);
+    if ([node isEqual:@"testWindow"]) frame=CGRectMake(0,0,880,640);
+    if ([node isEqual:@"testTitle"]) frame=CGRectMake(320,12,110,23);
+    if ([node isEqual:@"testMessages"]) frame=CGRectMake(300,60,580,420);
+    if ([node isEqual:@"testOffscreen"]) frame=CGRectMake(310,490,100,30);
+    if ([node isEqual:@"testSidebar"]) frame=CGRectMake(100,90,80,22);
+    if (CFEqual(name,kAXPositionAttribute)) { *out=AXValueCreate(kAXValueCGPointType,&frame.origin); return kAXErrorSuccess; }
+    if (CFEqual(name,kAXSizeAttribute)) { *out=AXValueCreate(kAXValueCGSizeType,&frame.size); return kAXErrorSuccess; }
+    *out=CFBridgingRetain(value);
+    return value ? kAXErrorSuccess : kAXErrorAttributeUnsupported;
+}
+
 static AXError fixtureAttribute(AXUIElementRef ref, CFStringRef name, CFTypeRef *out) {
     NSString *element = (__bridge NSString *)ref;
+    if ([element hasPrefix:@"test"]) return fixtureChat(element,name,out);
     BOOL field = [element isEqual:@"editor"];
     id result = nil;
     if (CFEqual(name, kAXFocusedWindowAttribute)) result = @"window";
@@ -149,9 +178,125 @@ static void check(NSString *action, NSString *expected, int edits, int sends, in
     assert(writes == edits && presses == sends && clicks == fallback);
 }
 
+@interface PreviewWindow : KWChatWindow
+@property int captures, raises;
+@property BOOL moved, lostFocus, blank;
+@end
+@implementation PreviewWindow
+- (BOOL)capture {
+    self.captures++;
+    self.frame = CGRectMake(self.moved && self.captures > 1 ? 10 : 0, 0, 880, 640);
+    return self.captures == 2 || self.blank;
+}
+- (BOOL)preparePreviewRetry { self.raises++; return YES; }
+- (BOOL)previewVisible { return !self.lostFocus; }
+- (BOOL)front { return NO; }
+- (BOOL)layout { return self.captures == 2; }
+- (NSArray *)rows { return @[]; }
+@end
+
+static void checkPreviewRetry(void) API_AVAILABLE(macos(14.0)) {
+    CGRect frame=CGRectMake(368,212,880,640);
+    NSDictionary *target=@{(__bridge NSString *)kCGWindowBounds:CFBridgingRelease(CGRectCreateDictionaryRepresentation(frame)),
+        (__bridge NSString *)kCGWindowOwnerPID:@42, (__bridge NSString *)kCGWindowNumber:@99,
+        (__bridge NSString *)kCGWindowLayer:@0};
+    NSMutableDictionary *other=[target mutableCopy];
+    other[(__bridge NSString *)kCGWindowNumber]=@100;
+    assert(previewOnTop(@[target,other],42,99,frame));
+    assert(!previewOnTop(@[other,target],42,99,frame));
+    assert(!previewOnTop(@[target],43,99,frame));
+    assert(!previewOnTop(@[target],42,99,CGRectOffset(frame,1,0)));
+    KWChatWindow *empty=[KWChatWindow new];
+    empty.w=880; empty.h=640;
+    empty.rgba=[NSMutableData dataWithLength:880*640*4];
+    assert([[empty previewFailure] containsString:@"空白"]);
+    empty.captureFailure=@"窗口读取失败";
+    assert([[empty previewFailure] isEqual:@"窗口读取失败"]);
+    for (int mode=0; mode<4; mode++) {
+        PreviewWindow *window = [PreviewWindow new];
+        window.moved = mode==1;
+        window.lostFocus = mode==2;
+        window.blank = mode==3;
+        NSDictionary *result = [window act:@{@"action":@"read"}];
+        assert(window.captures==2 && window.raises==1);
+        assert((result[@"rows"] != nil) == (mode==0 || mode==3));
+    }
+    for (NSString *action in @[@"read-visual-chat", @"fill-target-draft", @"submit-target-text"]) {
+        PreviewWindow *window = [PreviewWindow new];
+        assert([window act:@{@"action":action}][@"error"]);
+        assert(window.captures==1 && window.raises==0);
+    }
+}
+
+static void checkWindowFrame(void) API_AVAILABLE(macos(14.0)) {
+    KWFirstFrame *output = [KWFirstFrame new];
+    CVPixelBufferRef pixels = NULL;
+    assert(CVPixelBufferCreate(NULL, 64, 32, kCVPixelFormatType_32BGRA, NULL, &pixels) == 0);
+    CMVideoFormatDescriptionRef format = NULL;
+    assert(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format) == 0);
+    CMSampleBufferRef sample = NULL;
+    CMSampleTimingInfo time = {kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid};
+    assert(CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, format, &time, &sample) == 0);
+    NSArray *info = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, true);
+    NSMutableDictionary *entry = info.firstObject;
+    for (NSNumber *status in @[@(SCFrameStatusIdle), @(SCFrameStatusBlank), @(SCFrameStatusStopped)]) {
+        entry[SCStreamFrameInfoStatus] = status;
+        [output acceptFrame:sample];
+        assert(!output.finished);
+    }
+    entry[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
+    CVPixelBufferLockBaseAddress(pixels,0);
+    memset(CVPixelBufferGetBaseAddress(pixels),255,CVPixelBufferGetBytesPerRow(pixels)*32);
+    CVPixelBufferUnlockBaseAddress(pixels,0);
+    [output acceptFrame:sample];
+    assert(!output.finished && output.sawBlank);
+    CVPixelBufferLockBaseAddress(pixels,0);
+    memset(CVPixelBufferGetBaseAddress(pixels)+16*CVPixelBufferGetBytesPerRow(pixels),0,64*4);
+    for (int i=0; i<64; i++)
+        ((uint8_t *)CVPixelBufferGetBaseAddress(pixels))[16*CVPixelBufferGetBytesPerRow(pixels)+i*4+3]=255;
+    CVPixelBufferUnlockBaseAddress(pixels,0);
+    [output acceptFrame:sample];
+    assert(output.finished && output.image);
+    assert(captureScale((__bridge CGImageRef)output.image,CGSizeMake(32,16))==2);
+    assert(captureScale((__bridge CGImageRef)output.image,CGSizeMake(64,32))==1);
+    assert(captureScale((__bridge CGImageRef)output.image,CGSizeMake(64,16))==0);
+    [output finish:nil];
+    assert(CGImageGetWidth((__bridge CGImageRef)output.image) == 64);
+    KWFirstFrame *cancelled = [KWFirstFrame new];
+    [cancelled finish:nil];
+    [cancelled acceptFrame:sample];
+    assert(!cancelled.image);
+    CFRelease(sample);
+    CFRelease(format);
+    CVPixelBufferRelease(pixels);
+}
+
+static bool chatLive(const void *flag) { return !revoked; }
+static void checkAccessibleChat(void) {
+    KWAXRead scan={42,CGRectMake(0,0,880,640),chatLive,NULL,NSProcessInfo.processInfo.systemUptime+6,900};
+    NSDictionary *view=axChat(@"testWindow",&scan,@{@"action":@"read"});
+    assert([view[@"rows"][0][@"name"] isEqual:@"合成会话"] && axBodyReads==0);
+    NSMutableDictionary *read=[@{@"action":@"read-visual-chat",@"recipient":@"其他",
+        @"draftAnchor":view[@"rows"][0][@"draftAnchor"]} mutableCopy];
+    assert(axChat(@"testWindow",&scan,read)[@"error"] && axBodyReads==0);
+    read[@"recipient"]=@"合成会话";
+    NSDictionary *result=axChat(@"testWindow",&scan,read);
+    assert([result[@"messages"][0][@"text"] isEqual:@"可见消息"] && axBodyReads==1);
+    axSwitched=YES; axBodyReads=0;
+    assert(axChat(@"testWindow",&scan,read)[@"error"] && axBodyReads==1);
+    axSwitched=NO; axOpaque=YES;
+    assert(axChat(@"testWindow",&scan,read)[@"error"]);
+    axOpaque=NO; revoked=YES;
+    assert(axChat(@"testWindow",&scan,read)[@"error"]);
+    revoked=NO;
+}
+
 int main(void) {
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
+            checkAccessibleChat();
+            checkPreviewRetry();
+            checkWindowFrame();
             checkList();
             NSString *send = @"submit-target-text";
             buttonTitle = @"发送";

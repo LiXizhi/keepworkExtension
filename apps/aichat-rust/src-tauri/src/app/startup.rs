@@ -368,7 +368,7 @@ pub fn run() {
         entry_url: Mutex::new(initial_entry),
         local_source_enabled: AtomicBool::new(initial_local_source),
         zoom: Mutex::new(1.0),
-        signed_in: AtomicBool::new(true),
+        signed_in: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         pet_hide_handoff: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
@@ -677,6 +677,8 @@ pub fn run() {
                     &core_for_page_load.terminals,
                     &core_for_page_load.pet,
                 ) {
+                    core_for_page_load.signed_in.store(false, Ordering::Relaxed);
+                    pet_host::sync_pet_visibility(window.app_handle(), &core_for_page_load);
                     broadcast_pet_state(window.app_handle(), &core_for_page_load);
                 }
             })
@@ -863,6 +865,7 @@ pub fn run() {
             super::bumi::remote_input::bumi_remote_voice_status,
             super::bumi::voice_input::bumi_voice_input,
             super::browser_surface::desktop_browser_surface,
+            super::browser_surface::desktop_wechat_web,
             super::screenshot::desktop_capture_screenshot,
             super::screenshot::desktop_get_screenshot_permission,
             super::screenshot::desktop_set_screenshot_permission,

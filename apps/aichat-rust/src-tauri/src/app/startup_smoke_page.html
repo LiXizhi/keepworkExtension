@@ -1,6 +1,10 @@
 <!doctype html><meta charset="utf-8"><title>Isolated startup fixture</title>
 <div id="startup-progress" role="progressbar">Loading fixture packages</div>
 <div id="app"><div class="loading" aria-busy="true">Loading workspace…</div></div><script>
+const pet = { imageData: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", isEgg: false };
+const invoke = window.__TAURI_INTERNALS__.invoke;
+invoke("desktop_report_startup_signin", { signedIn: true })
+  .then(() => invoke("desktop_publish_pet_state", { state: { pet } }));
 const poll = setInterval(async () => {
   try {
     const response = await fetch('/gate', { cache: 'no-store' });
@@ -22,7 +26,7 @@ addEventListener('aichat:remote-phone', ({ detail }) => {
     detail.status = 'active';
     detail.liveVersion = 1;
     const publish = state => window.__TAURI_INTERNALS__.invoke('desktop_publish_pet_state', {state:{
-      remotePhoneVersion:1, remoteDialogue:{id:detail.id, state}
+      pet, remotePhoneVersion:1, remoteDialogue:{id:detail.id, state}
     }});
     // Once listening, WebKit must still be able to acquire a fresh microphone.
     publish('starting').then(() => publish('listening'));

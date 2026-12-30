@@ -30,7 +30,9 @@ pub(crate) async fn handle_inner(
     let owner = owner_hash(headers)?;
     let input = if method == "POST" {
         let route: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
-        if route.len() == 4 && route[3] == "reply-image" {
+        if cfg!(target_os = "macos") && route.len() == 4 && route[3] == "wechat-screenshot" {
+            read_json_bounded(headers, req, 7_001_024).await?
+        } else if route.len() == 4 && route[3] == "reply-image" {
             read_json_bounded(headers, req, 7 * 1024 * 1024 + 65_536).await?
         } else if route.len() == 4 && route[3] == "messages" {
             read_json_bounded(headers, req, vision::MAX_BODY_WITH_IMAGES).await?
@@ -112,6 +114,18 @@ pub(crate) async fn handle_inner(
                 .await
                 .map(|view| ok_json(&view))
                 .map_err(|error| error.into_persona_error())
+        }
+        #[cfg(target_os = "macos")]
+        ("POST", Some(id), Some("wechat-screenshot")) => {
+            store.require(&store.lock(), &owner, id)?;
+            if input["version"] != 1 || !wechat_native::available() {
+                return Err(PersonaError::unsupported("当前助手不支持本机截图识别"));
+            }
+            let png = input["png"].as_str().filter(|s| !s.is_empty() && s.len() <= 7_000_000)
+                .ok_or_else(|| PersonaError::bad("请选择较小的聊天截图。"))?;
+            let result = wechat_native::request(json!({"action":"recognize-screenshot","png":png})).await?;
+            store.require(&store.lock(), &owner, id)?;
+            Ok(ok_json(&result))
         }
         ("POST", Some(id), Some(action)) => {
             if matches!(action, "feishu-preview" | "feishu-settings" | "wecom-cli") {

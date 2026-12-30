@@ -122,7 +122,8 @@ pub(super) fn dismiss_main_window(app: &AppHandle, core: &Arc<AppCore>, action: 
     if core.quitting.load(Ordering::Relaxed) {
         return;
     }
-    let show_pet = core.settings().pet_visible;
+    // A user may still close or minimize AIChat while signing in.
+    let show_pet = core.settings().pet_visible && super::pet_host::pet_available(core);
     if !show_pet {
         sync_main_window_voice_state(app, core);
         match action {

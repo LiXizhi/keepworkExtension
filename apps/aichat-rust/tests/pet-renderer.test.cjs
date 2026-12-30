@@ -3605,3 +3605,46 @@ for (const firstMoved of [false, true]) {
     assert.equal(pet.calls.filter(call => call.name === "open").length, firstMoved ? 0 : 1);
   });
 }
+
+test("pending pet snapshots never paint the egg or preload the default dragon", async () => {
+  const pet = await renderer(snapshot({ pet: { artReady: false, sheetUrl: "https://cdn.keepwork.com/egg.webp" } }));
+  const art = pet.element("art");
+  assert.equal(art.hidden, true);
+  assert.equal(art.style.backgroundImage, "");
+  pet.publish({ pet: { artReady: true, imageData: "data:image/webp;base64,AAAA" } });
+  assert.equal(art.hidden, false);
+  assert.match(art.style.backgroundImage, /data:image\/webp/);
+  const css = fs.readFileSync(path.join(__dirname, "../src/pet.css"), "utf8");
+  assert.doesNotMatch(css, /#art\s*\{[^}]*dragon_green/);
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, "../pet.html"), "utf8"), /🐉/);
+});
+
+test("pet frame mask follows the current sprite and ignores transparent holes", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../src/petMask.ts"), "utf8");
+  const code = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const exports = {};
+  let image, draws = 0, changes = 0;
+  const css = { backgroundImage: 'url("fixture.webp")', backgroundSize: "400% 400%", backgroundPosition: "66.667% 100%" };
+  const ctx = {
+    drawImage(_, x, y, w, h) {
+      assert.deepEqual([x, y, w, h], draws++ ? [0, 0, 256, 256] : [512, 768, 256, 256]);
+    },
+    getImageData() { return { data: [0,0,0,0, 0,0,0,255, 0,0,0,128, 0,0,0,0] }; },
+  };
+  vm.runInNewContext(code, {
+    exports, btoa, Image: class { constructor() { image = this; } },
+    getComputedStyle: () => css, document: { createElement: () => ({ getContext: () => ctx }) },
+  });
+  const mask = exports.createPetMask(() => changes++);
+  assert.equal(mask({}, 2).mask, "AA==");
+  image.naturalWidth = image.naturalHeight = 1024;
+  image.onload();
+  assert.equal(changes, 1);
+  assert.equal(mask({}, 2).mask, "Bg==");
+  assert.equal(mask({}, 2).mask, "Bg==");
+  css.backgroundPosition = "0% 0%";
+  mask({}, 2);
+  assert.equal(draws, 2);
+});

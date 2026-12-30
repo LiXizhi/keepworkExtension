@@ -472,3 +472,99 @@ SectionEnd
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.ok(fs.statSync(path.join(temp, 'Keepwork-launch-hooks-fixture.exe')).size > 0);
 });
+
+test('Mac WeChat Web uses a separate one-shot trusted click and no Windows bridge', async () => {
+  const windows = renderer('rust','win32',false,false,{crypto,entryUrl});
+  assert.equal(windows.window.aichatDesktop.wechatWeb,undefined);
+  const ui = renderer('rust','darwin',false,false,{crypto,entryUrl});
+  const button = ui.document.createElement('button');
+  button.closest = selector => selector.includes('data-wechat-web') ? button : null;
+  ui.document.body.appendChild(button);
+  const bridge = ui.window.aichatDesktop;
+  assert.equal(bridge.capabilities.wechatWebVersion,1);
+  ui.fire(button,'click',{isTrusted:false});
+  await assert.rejects(bridge.wechatWeb(documentId), /请点击微信网页版/);
+  ui.fire(button,'click',{isTrusted:true});
+  await bridge.wechatWeb(documentId);
+  assert.equal(ui.calls.at(-1).command,'desktop_wechat_web');
+  await assert.rejects(bridge.wechatWeb(documentId), /请点击微信网页版/);
+  assert.match(fs.readFileSync(path.join(app,'src-tauri/permissions/desktop-commands.toml'),'utf8'), /"desktop_wechat_web"/);
+});
+
+test('WeChat Web preview limits visible bubbles and rejects ambiguous and foreign pages', () => {
+  const script = fs.readFileSync(path.join(app,'src-tauri/src/wechat_web.js'),'utf8');
+  const node = (innerText,top=10) => ({innerText,getBoundingClientRect:()=>({top,bottom:top+100,left:10,right:500,width:490,height:100})});
+  const chat = node('');
+  chat.querySelectorAll = () => [...Array.from({length:22},(_,i)=>node('line'+i)),node('outside',500)];
+  const titles = [node('title')];
+  const page = {location:{origin:'https://web.wechat.com'},innerWidth:800,innerHeight:700,getComputedStyle:()=>({visibility:'visible',opacity:'1'}),
+    document:{querySelectorAll:selector=>selector.includes('title_name') ? titles : [chat]}};
+  const read = () => vm.runInNewContext(script,page);
+  assert.equal(read(),['title',...Array.from({length:20},(_,i)=>'line'+(i+2))].join('\n\n'));
+  titles.push(node('other'));
+  assert.equal(read(),'');
+  titles.pop();
+  page.location.origin='https://web.wechat.com.example.org';
+  assert.equal(read(),'');
+});
+
+test('Mac WeChat channel click authorizes one inline open and separate layout updates',async()=>{
+  const ui=renderer('rust','darwin',false,false,{crypto,entryUrl});
+  const bridge=ui.window.aichatDesktop;
+  assert.equal(bridge.capabilities.wechatInlineVersion,1);
+  const button=ui.document.createElement('button');
+  button.closest=selector=>selector.includes('data-act="wechat"')?button:null;
+  ui.document.body.appendChild(button);
+  const bounds={x:320,y:75,width:1024,height:740};
+  await assert.rejects(bridge.wechatWeb(documentId,bounds), /请点击微信网页版/);
+  ui.fire(button,'click',{isTrusted:true});
+  await bridge.wechatWeb(documentId,bounds);
+  assert.equal(ui.calls.at(-1).command,'desktop_wechat_web');
+  await assert.rejects(bridge.wechatWeb(documentId,bounds), /请点击微信网页版/);
+  await bridge.wechatLayout(documentId,null);
+  assert.equal(ui.calls.at(-1).command,'desktop_wechat_web');
+});
+
+test('WeChat Web actions consume only their own trusted clicks and allow cancellation',async()=>{
+  const ui=renderer('rust','darwin',false,false,{crypto,entryUrl});
+  const bridge=ui.window.aichatDesktop;
+  assert.equal(bridge.capabilities.wechatActionVersion,1);
+  const button=ui.document.createElement('button');
+  button.dataset.wechatAction='send';
+  button.closest=selector=>selector.includes('data-wechat-action')?button:null;
+  ui.document.body.appendChild(button);
+  ui.fire(button,'click',{isTrusted:false});
+  await assert.rejects(bridge.wechatAction(documentId,'send','fixture'),/点击/);
+  ui.fire(button,'click',{isTrusted:true});
+  await assert.rejects(bridge.wechatAction(documentId,'auto','fixture'),/点击/);
+  ui.fire(button,'click',{isTrusted:true});
+  await bridge.wechatAction(documentId,'send','fixture');
+  assert.equal(ui.calls.at(-1).command,'desktop_wechat_web');
+  await assert.rejects(bridge.wechatAction(documentId,'send','fixture'),/点击/);
+  assert.equal(bridge.capabilities.wechatLoginStateVersion,1);
+  assert.equal(bridge.capabilities.wechatLoginEventsVersion,1);
+  await bridge.wechatLoginState(documentId);
+  assert.equal(ui.calls.at(-1).args.action.op,'login-state');
+  await assert.rejects(bridge.wechatAction(documentId,'send','fixture'),/点击/);
+  assert.equal(bridge.capabilities.wechatAllowlistVersion,1);
+  assert.equal(bridge.capabilities.wechatIncomingVersion,1);
+  assert.equal(bridge.capabilities.wechatDiscussionVersion,1);
+  assert.equal(bridge.capabilities.wechatMenuCutoutVersion,1);
+  assert.equal(bridge.capabilities.wechatBackgroundVersion,undefined);
+  button.dataset.wechatAction='allowlist';
+  await assert.rejects(bridge.wechatAction(documentId,'allowlist'),/点击/);
+  ui.fire(button,'click',{isTrusted:true});
+  await bridge.wechatAction(documentId,'allowlist','@fixture','','',['A','Group B']);
+  assert.deepEqual([...ui.calls.at(-1).args.action.allowlist],['A','Group B']);
+  await bridge.wechatAction(documentId,'background-wait');
+  assert.equal(ui.calls.at(-1).args.action.op,'background-wait');
+  await bridge.wechatAction(documentId,'stop');
+  for(const op of ['discuss','review-send']){
+    button.dataset.wechatAction=op;
+    await assert.rejects(bridge.wechatAction(documentId,op,'body'),/点击/);
+    ui.fire(button,'click',{isTrusted:true});
+    await bridge.wechatAction(documentId,op,'body');
+    assert.equal(ui.calls.at(-1).args.action.op,op);
+    await assert.rejects(bridge.wechatAction(documentId,op,'body'),/点击/);
+  }
+});

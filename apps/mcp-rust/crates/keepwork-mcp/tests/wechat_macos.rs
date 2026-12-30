@@ -9,6 +9,8 @@ fn mac_wechat_verifies_controls_and_dispatches_at_most_once() {
         .args(["-fobjc-arc", "-fblocks", "-Wall", "-Werror"])
         .args(["-framework", "AppKit", "-framework", "ApplicationServices"])
         .args(["-framework", "ScreenCaptureKit", "-framework", "Vision"])
+        .args(["-framework", "CoreVideo"])
+        .args(["-framework", "CoreMedia", "-framework", "VideoToolbox"])
         .args(["-framework", "Security", "-framework", "CoreGraphics"])
         .args(["tests/fixtures/wechat_macos.m", "-o"])
         .arg(&executable)

@@ -170,11 +170,17 @@ pub fn build_main_window_init_script_with_launch_capability(
   }}
   const launchEnabled = !!launchCapability && !!launchDocument && chatPage;
   let launchLive = launchEnabled;
+  let webChatClick = false;
+  let webAction = null;
   let wechatClickUntil = 0;
   let wechatSubmitUntil = 0;
   let wechatVisual = null;
   if (launchEnabled && ["win32","darwin"].includes(bootstrap.platform)) {{
     window.addEventListener("click", event => {{
+      webAction = event.isTrusted && event.target?.closest?.("button[data-wechat-action]")?.dataset.wechatAction;
+      setTimeout(() => {{ webAction = null; }});
+      webChatClick = !!(event.isTrusted && event.target?.closest?.('button[data-wechat-web]'));
+      setTimeout(() => {{ webChatClick = false; }});
       wechatClickUntil = event.isTrusted && event.target?.closest?.('button[data-act="wechat"],button[data-wechat-connect]')
         ? performance.now() + 15000 : 0;
       wechatSubmitUntil = event.isTrusted && event.target?.closest?.('button[data-wechat-submit]')
@@ -238,7 +244,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     petVoiceAudioVersion: 1,
     startupSignIn: true,
     ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1, desktopScreenshotFullAccessVersion: 1, desktopScreenshotToolPolicyVersion: 1, bumiClassroomVersion: 1, bumiBoxReadAloudVersion: 1, bumiBoxReadAloudStreamVersion: 1, bumiBoxSpeechGestureVersion: 1, classroomLayoutVersion: 1, bumiCountedWalkVersion: 1, bumiWalkIntentVersion: 1 }} : {{}}),
-    ...(launchEnabled && bootstrap.platform === "darwin" ? {{ petCameraPresentationVersion: 1 }} : {{}}),
+    ...(launchEnabled && bootstrap.platform === "darwin" ? {{ petCameraPresentationVersion: 1, wechatWebVersion: 1, wechatInlineVersion: 1, wechatProfileVersion: 1, wechatActionVersion: 1, wechatPersonaVersion: 1, wechatLoginStateVersion: 1, wechatLoginEventsVersion: 1, wechatChatPickerVersion: 1, wechatAllowlistVersion: 1, wechatIncomingVersion: 1, wechatDiscussionVersion: 1, wechatMenuCutoutVersion: 1, wechatSessionsVersion: 1 }} : {{}}),
     ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1 }} : {{}}),
     ...(launchEnabled && ["win32","darwin"].includes(bootstrap.platform) ? {{ wechatConnectVersion: 1, wechatSubmitTextVersion: 1, wechatVisualVersion: 1 }} : {{}}),
     ...(["darwin", "win32"].includes(bootstrap.platform) ? {{ browserSurfaceVersion: 1, remoteDialogueVersion: 1, remotePhoneVersion: 1, remotePhoneCaptionVersion: 1, remotePhoneActivityVersion: 1 }} : {{}}),
@@ -249,6 +255,21 @@ pub fn build_main_window_init_script_with_launch_capability(
     const bridge = Object.freeze({{
       version: 1,
       capabilities,
+      ...(capabilities.wechatWebVersion === 1 ? {{
+        wechatAction: (session,op,text="",ticket="",recipient="",allowlist=[]) => {{
+          if (!["stop","next","deliver","background-next","background-wait","background-deliver","background-skip"].includes(op) && (!webAction || webAction!==op)) return Promise.reject(new Error("请点击微信操作按钮"));
+          webAction=null;
+          return invokeLaunch("desktop_wechat_web", {{ session, action:{{op,text,ticket,recipient,allowlist}} }});
+        }},
+        wechatLoginState: session => invokeLaunch("desktop_wechat_web", {{ session, action:{{op:"login-state"}} }}),
+        wechatLayout: (session,layout) => invokeLaunch("desktop_wechat_web", {{ session, layout, resize:true }}),
+        wechatWeb: (session,layout,profile) => {{
+          if (!webChatClick && !(layout && wechatClickUntil && performance.now() <= wechatClickUntil)) return Promise.reject(new Error("请点击微信网页版"));
+          webChatClick = false;
+          wechatClickUntil = 0;
+          return invokeLaunch("desktop_wechat_web", {{ session, layout, profile }});
+        }},
+      }} : {{}}),
       ...(capabilities.wechatConnectVersion === 1 ? {{
         wechatVisualClick: (owner,id,challenge,submit) => {{
           const gate=wechatVisual;

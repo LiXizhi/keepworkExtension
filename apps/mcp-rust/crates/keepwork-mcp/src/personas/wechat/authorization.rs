@@ -2,6 +2,13 @@
 struct Window {
     #[serde(skip)]
     draft_only: bool,
+    #[serde(rename = "accessibilityOnly", skip_deserializing, skip_serializing_if = "Option::is_none")]
+    accessibility_only: Option<bool>,
+    // Native-only capture mode. Keep avatar checks in the same color space.
+    #[serde(rename = "displayCrop", skip_deserializing, skip_serializing_if = "Option::is_none")]
+    display_crop: Option<bool>,
+    #[serde(rename = "systemCapture", skip_deserializing, skip_serializing_if = "Option::is_none")]
+    system_capture: Option<bool>,
     hwnd: String,
     pid: u32,
     started: String,
@@ -519,6 +526,12 @@ impl PersonaWechat {
         }
         if self.mac {
             view["macWechatVersion"] = json!(1);
+            view["macScreenshotOcrVersion"] = json!(1);
+            view["macSystemCaptureVersion"] = json!(1);
+            #[cfg(target_os="macos")]
+            if self.click_key.is_some() {
+                view["macAccessibilityReadVersion"] = json!(1);
+            }
         } else {
             view["windowsDirectoryVersion"] = json!(1);
             view["windowsImagePreviewVersion"] = json!(1);
@@ -535,6 +548,19 @@ impl PersonaWechat {
                 view["connectChallenge"] = json!(state.connect_challenge
                     .get_or_insert_with(|| uuid::Uuid::new_v4().to_string()));
             }
+        }
+        #[cfg(any(target_os="macos", all(windows, not(target_vendor = "win7"))))]
+        if let Some(b) = state.binding.as_ref().filter(|b| b.window.accessibility_only == Some(true) && !b.snapshot.expired) {
+            view["connectionMode"] = json!("macos");
+            view["accessibilityOnly"] = json!(true);
+            view["status"] = json!(b.snapshot.status);
+            view["last"] = json!(b.checked);
+            view["rows"] = json!(b.snapshot.rows);
+            if b.snapshot.status == PREVIEW_ONLY && self.click_key.is_some() {
+                view["draftSession"] = json!(b.draft_session);
+                view["visualChatVersion"] = json!(1);
+            }
+            return view;
         }
         // Targeted drafting has its own native grant. Never infer it from send/read.
         #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]

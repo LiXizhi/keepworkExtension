@@ -175,9 +175,11 @@ pub(super) fn reset(window: &WebviewWindow) {
 pub(super) fn reset(window: &WebviewWindow) {
     let _ = window.with_webview(|webview| {
         extern "C" {
+            fn kw_chat_detach(owner: *mut std::ffi::c_void);
             fn keepwork_browser_surface_reset(owner: *mut std::ffi::c_void);
         }
         unsafe {
+            kw_chat_detach(webview.inner());
             keepwork_browser_surface_reset(webview.inner());
         }
     });
@@ -257,5 +259,180 @@ mod tests {
         );
         rounded["bounds"]["width"] = json!(427);
         assert!(validate_command("bounds", &rounded).is_err());
+    }
+}
+
+#[tauri::command]
+pub(super) async fn desktop_wechat_web(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+    document: String,
+    token: String,
+    session: String,
+    layout: Option<Value>,
+    resize: Option<bool>,
+    profile: Option<String>,
+    action: Option<Value>,
+) -> Result<String, String> {
+    let origin = super::launch::trusted_main_document_origin(&window, &state)?;
+    {
+        let mut intents = state.launch_intents.lock().unwrap();
+        intents.authenticate(&token)?;
+        intents.bind_document(&document, &origin)?;
+    }
+    let resize = resize.unwrap_or(false);
+    if resize && action.is_some() {
+        return Err("Invalid WeChat operation".into());
+    }
+    let op = action.as_ref().and_then(|a| a["op"].as_str()).unwrap_or("");
+    let background = matches!(op, "login-state" | "current-chat" | "open-chat" | "test" | "read-all" | "send-to" | "allowlist" | "background-next" | "background-wait" | "background-deliver" | "background-skip");
+    let stopping = matches!(op, "login-state" | "stop" | "background-next" | "background-wait" | "background-deliver" | "background-skip");
+    if (!resize && !stopping && !window.is_focused().unwrap_or(false)) || uuid::Uuid::parse_str(&session).is_err() {
+        return Err("请在桌面端重新点击微信网页版".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    return Err("WeChat Web requires macOS".into());
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void, CStr, CString};
+        type Reply = tokio::sync::oneshot::Sender<String>;
+        extern "C" fn complete(context: *mut c_void, text: *const c_char) {
+            // The native window consumes this sender once, on import, replacement or close.
+            let sender = unsafe { Box::from_raw(context.cast::<Reply>()) };
+            let value = if text.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+            };
+            let _ = sender.send(value);
+        }
+        let geometry = match layout {
+            Some(mut bounds) => {
+                validate_command("bounds", &json!({"id":"wechat","bounds":bounds}))?;
+                if let Some(menu) = bounds.get("menu") {
+                    validate_command("bounds", &json!({"id":"wechat","bounds":menu}))?;
+                }
+                let zoom = *state.zoom.lock().map_err(|_| "Browser zoom unavailable")?;
+                bounds["zoom"] = json!(zoom);
+                Some(CString::new(bounds.to_string()).map_err(|_| "Invalid bounds")?)
+            }
+            None if resize => Some(CString::new("{}").unwrap()),
+            None => None,
+        };
+        let profile = profile.map(|value| {
+            use sha2::{Digest, Sha256};
+            let id = uuid::Uuid::parse_str(&value).map_err(|_| "Invalid WeChat profile")?;
+            let digest = Sha256::digest(format!("keepwork.wechat/{origin}/{id}"));
+            let scoped = uuid::Builder::from_random_bytes(digest[..16].try_into().unwrap()).into_uuid();
+            CString::new(scoped.to_string()).map_err(|_| "Invalid WeChat profile")
+        }).transpose()?;
+        let action = action.map(|request| {
+            let op = request["op"].as_str().unwrap_or_default();
+            let text = request["text"].as_str().unwrap_or_default();
+            // Legacy auto-reply commands cannot convey the approved recipients.
+            if matches!(op, "watch" | "background" | "auto") {
+                return Err("请在微信左侧设置白名单后开启自动回复");
+            }
+            if !matches!(op, "login-state" | "current-chat" | "open-chat" | "read-all" | "send-to" | "read" | "send" | "test" | "stop" | "reload" | "compose" | "discuss" | "review-send" | "next" | "deliver" | "allowlist" | "background-next" | "background-wait" | "background-deliver" | "background-skip")
+                || text.len() > 8000 || text.contains('\0')
+                || matches!(op, "send-to" | "send" | "review-send" | "deliver" | "background-deliver") && text.trim().is_empty() {
+                return Err("Invalid WeChat action");
+            }
+            let text = match op {
+                "test" => "AIChat 微信收发测试",
+                "send-to" | "send" | "review-send" | "deliver" | "compose" | "discuss" | "allowlist" | "background-deliver" => text,
+                _ => "",
+            };
+            let ticket = request["ticket"].as_str().unwrap_or_default();
+            if matches!(op, "review-send" | "deliver" | "background-deliver" | "background-skip") && uuid::Uuid::parse_str(ticket).is_err() {
+                return Err("Invalid WeChat reply ticket");
+            }
+            let mut allowlist = Vec::new();
+            if op == "allowlist" {
+                let names = request["allowlist"].as_array().ok_or("Missing WeChat allowlist")?;
+                if names.is_empty() || names.len() > 20 {
+                    return Err("Invalid WeChat allowlist size");
+                }
+                for name in names {
+                    let name = name.as_str().ok_or("Invalid WeChat name")?;
+                    if name.is_empty() || name.trim() != name || name.chars().count() > 64 ||
+                        name.chars().any(|c| c.is_control() || matches!(c as u32, 0x2028..=0x202e | 0x2066..=0x2069)) ||
+                        allowlist.contains(&name) {
+                        return Err("Invalid WeChat name");
+                    }
+                    allowlist.push(name);
+                }
+            }
+            let recipient = if op == "test" {
+                "文件传输助手"
+            } else {
+                request["recipient"].as_str().unwrap_or_default()
+            };
+            if matches!(op, "send-to" | "open-chat") && (recipient.trim().is_empty() || recipient.len() > 512 ||
+                recipient.chars().any(|c| c.is_control() || matches!(c as u32, 0x202a..=0x202e | 0x2066..=0x2069))) {
+                return Err("Invalid WeChat recipient");
+            }
+            CString::new(json!({"op":op,"text":text,"ticket":ticket,"recipient":recipient,"allowlist":allowlist}).to_string()).map_err(|_| "Invalid action")
+        }).transpose()?;
+        let draft = CString::new(include_str!("../wechat_draft.js")).unwrap();
+        let session = CString::new(session).map_err(|_| "Invalid session")?;
+        let script = CString::new(include_str!("../wechat_web.js")).unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel::<String>();
+        window
+            .with_webview(move |view| {
+                extern "C" {
+                    fn kw_chat_action(
+                        owner: *mut c_void,
+                        key: *const c_char,
+                        request: *const c_char,
+                        script: *const c_char,
+                        reply: extern "C" fn(*mut c_void, *const c_char),
+                        context: *mut c_void,
+                    );
+                    fn kw_chat_open(
+                        owner: *mut c_void,
+                        key: *const c_char,
+                        script: *const c_char,
+                        geometry: *const c_char,
+                        profile: *const c_char,
+                        draft: *const c_char,
+                        page_script: *const c_char,
+                        reply: extern "C" fn(*mut c_void, *const c_char),
+                        context: *mut c_void,
+                    );
+                }
+                unsafe {
+                    if let Some(request) = action {
+                        let source = CString::new(if background {
+                            include_str!("../wechat_background.js")
+                        } else {
+                            include_str!("../wechat_action.js")
+                        }).unwrap();
+                        kw_chat_action(
+                            view.inner(), session.as_ptr(), request.as_ptr(), source.as_ptr(),
+                            complete, Box::into_raw(Box::new(send)).cast(),
+                        );
+                        return;
+                    }
+                    kw_chat_open(
+                        view.inner(),
+                        session.as_ptr(),
+                        if resize { std::ptr::null() } else { script.as_ptr() },
+                        geometry.as_ref().map_or(std::ptr::null(), |g| g.as_ptr()),
+                        profile.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                        draft.as_ptr(),
+                        concat!(include_str!("../wechat_page.js"), "\0").as_ptr().cast(),
+                        complete,
+                        Box::into_raw(Box::new(send)).cast(),
+                    );
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let result = receive.await.map_err(|_| "WeChat Web closed")?;
+        let current = super::launch::trusted_main_document_origin(&window, &state)?;
+        let mut intents = state.launch_intents.lock().unwrap();
+        intents.authenticate(&token)?;
+        intents.bind_document(&document, &current)?;
+        Ok(result)
     }
 }

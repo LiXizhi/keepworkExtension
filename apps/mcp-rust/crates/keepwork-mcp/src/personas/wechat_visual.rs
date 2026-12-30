@@ -153,7 +153,11 @@ impl PersonaWechat {
             let time = input["click"]["time"].as_i64().ok_or_else(denied)?;
             if b.snapshot.expired
                 || b.snapshot.status != PREVIEW_ONLY
-                || b.window.target_draft_version != Some(1)
+                || (if b.window.accessibility_only == Some(true) {
+                    action != "read-visual-chat"
+                } else {
+                    b.window.target_draft_version != Some(1)
+                })
                 || input["snapshotTime"] != b.checked
                 || time <= b.last_submit_click
                 || now_ms().abs_diff(time) > 15000

@@ -28,7 +28,9 @@ pub(super) fn desktop_report_startup_signin(
     signed_in: bool,
 ) -> Result<bool, String> {
     verify_main_sender(&window, &state)?;
-    state.signed_in.store(signed_in, Ordering::Relaxed);
+    if state.signed_in.swap(signed_in, Ordering::Relaxed) != signed_in {
+        super::pet_host::sync_pet_visibility(window.app_handle(), &state);
+    }
     Ok(signed_in)
 }
 

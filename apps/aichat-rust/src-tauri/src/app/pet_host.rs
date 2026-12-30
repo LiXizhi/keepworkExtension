@@ -903,6 +903,10 @@ pub fn ensure_pet_window(app: &AppHandle, core: &Arc<AppCore>, show_now: bool) {
     });
 }
 
+pub(super) fn pet_available(core: &AppCore) -> bool {
+    core.signed_in.load(Ordering::Relaxed) && core.pet.snapshot()["pet"]["artReady"] == true
+}
+
 pub(super) fn sync_pet_visibility(app: &AppHandle, core: &Arc<AppCore>) {
     if !core.settings().pet_visible {
         core.pet_visibility.present();
@@ -912,6 +916,15 @@ pub(super) fn sync_pet_visibility(app: &AppHandle, core: &Arc<AppCore>) {
         {
             if let Err(error) = dismiss_pet_view(&pet) {
                 eprintln!("[desktop] Cannot hide disabled desktop pet: {error}");
+            }
+        }
+        return;
+    }
+    if !pet_available(core) {
+        if let Some(pet) = app.get_webview_window("pet").filter(|w| w.is_visible().unwrap_or(false)) {
+            let _ = dismiss_pet_view(&pet);
+            if !main_window_voice_visible(app) {
+                show_main_window(app, core);
             }
         }
         return;
@@ -946,6 +959,12 @@ pub(super) fn ensure_pet_window_on_ui(
     presentation: PetPresentation,
     #[cfg(all(feature = "dev-bins", windows))] smoke_data_directory: Option<std::path::PathBuf>,
 ) {
+    if !matches!(presentation, PetPresentation::Hidden) && !pet_available(core) {
+        if !main_window_voice_visible(app) {
+            show_main_window(app, core);
+        }
+        return;
+    }
     if let Some(window) = app.get_webview_window("pet").or_else(|| {
         create_pet_window(
             app,
@@ -1117,6 +1136,9 @@ pub(super) fn desktop_publish_pet_state(
     #[cfg(any(target_os = "macos", windows))]
     let editing = incoming["classroomEditing"] == true;
     let snapshot = state_mgr.pet.update_raw_state(incoming);
+    if snapshot["pet"]["artReady"] != previous_teacher["pet"]["artReady"] {
+        sync_pet_visibility(&app, &state_mgr);
+    }
     #[cfg(any(target_os = "macos", windows))]
     {
         use crate::remote_voice::teacher_keys as keys;
@@ -1158,7 +1180,7 @@ pub(super) fn desktop_publish_pet_state(
         let pet = app
             .get_webview_window("pet")
             .ok_or("桌面宠物尚未就绪，请重试。")?;
-        if snapshot["ready"] != true
+        if !pet_available(&state_mgr) || snapshot["ready"] != true
             || snapshot["busy"] == true
             || snapshot["richDraft"] == true
             || snapshot["dictating"] == true
