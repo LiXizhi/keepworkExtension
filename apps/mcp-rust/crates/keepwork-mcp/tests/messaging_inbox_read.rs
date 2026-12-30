@@ -159,7 +159,7 @@ impl Fixture {
         remote: bool,
     ) -> Result<Value, keepwork_mcp::messaging::MessageError> {
         self.service
-            .inbox_action_request(OWNER, PERSONA, BINDING, conversation, "read", remote)
+            .inbox_action_request(OWNER, PERSONA, BINDING, conversation, "read", remote, None)
             .await
     }
 
@@ -227,7 +227,7 @@ async fn legacy_requests_and_cached_views_stay_local_and_only_dingtalk_advertise
     assert_eq!(f.unread(GROUP).await, 0);
     assert_eq!(
         f.service
-            .inbox_action_request(OWNER, PERSONA, FEISHU, GROUP, "read", false)
+            .inbox_action_request(OWNER, PERSONA, FEISHU, GROUP, "read", false, None)
             .await
             .unwrap(),
         json!({"ok":true})
@@ -351,25 +351,25 @@ async fn invalid_actions_foreign_owners_unsupported_channels_and_unassigned_grou
     let f = Fixture::new();
     assert!(f
         .service
-        .inbox_action_request(OTHER, PERSONA, BINDING, GROUP, "read", true)
+        .inbox_action_request(OTHER, PERSONA, BINDING, GROUP, "read", true, None)
         .await
         .is_err());
     assert!(f
         .service
-        .inbox_action_request(OWNER, PERSONA, BINDING, GROUP, "pause", true)
+        .inbox_action_request(OWNER, PERSONA, BINDING, GROUP, "pause", true, None)
         .await
         .is_err());
     assert!(f.read("missing", true).await.is_err());
     assert!(f.read("", true).await.is_err());
     assert!(f
         .service
-        .inbox_action_request(OWNER, PERSONA, FEISHU, GROUP, "read", true)
+        .inbox_action_request(OWNER, PERSONA, FEISHU, GROUP, "read", true, None)
         .await
         .is_err());
     f.custom(json!([{"channel":"dingtalk","account":PROFILE,"id":GROUP,"name":"Assigned group"}]));
     assert!(f
         .service
-        .inbox_action_request(OWNER, CUSTOM, BINDING, "other-group", "read", true)
+        .inbox_action_request(OWNER, CUSTOM, BINDING, "other-group", "read", true, None)
         .await
         .is_err());
     assert!(f.calls().is_empty());
@@ -389,7 +389,7 @@ async fn removing_scope_or_closing_inflight_prevents_the_remote_write_and_local_
         let service = Arc::clone(&f.service);
         let pending = tokio::spawn(async move {
             service
-                .inbox_action_request(OWNER, CUSTOM, BINDING, GROUP, "read", true)
+                .inbox_action_request(OWNER, CUSTOM, BINDING, GROUP, "read", true, None)
                 .await
         });
         f.wait_started().await;
@@ -414,7 +414,7 @@ async fn late_incoming_messages_stay_unread_and_only_captured_future_ids_are_ack
     let service = Arc::clone(&f.service);
     let pending = tokio::spawn(async move {
         service
-            .inbox_action_request(OWNER, PERSONA, BINDING, GROUP, "read", true)
+            .inbox_action_request(OWNER, PERSONA, BINDING, GROUP, "read", true, None)
             .await
     });
     f.wait_started().await;

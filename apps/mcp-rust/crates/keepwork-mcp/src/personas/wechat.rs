@@ -1,4 +1,5 @@
-//! A native window grant is local to one owner/persona and one daemon lifetime.
+//! Native window handles are process-local. An OCR grant needs fresh identity
+//! evidence before it can restore the same owner's inbox after a restart.
 use super::{util::now_ms, wechat_native, PersonaError};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,10 @@ const LEGACY: &str =
     "本机已有网页版微信绑定，请使用原 Keepwork 助手管理或解除后再连接 Windows 微信";
 #[path = "wechat_directory.rs"]
 mod directory;
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_inbox.rs"]
+mod inbox;
 
 const OTHER: &str = "本机微信已绑定其他分身";
 const UNKNOWN_SEND: &str = "无法确认微信发送结果，请先查看会话，避免重复发送";

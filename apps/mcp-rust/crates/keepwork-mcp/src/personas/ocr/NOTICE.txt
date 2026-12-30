@@ -1,0 +1,10 @@
+PP-OCRv4 mobile Chinese text recognition model and embedded character dictionary
+Copyright (c) PaddlePaddle Authors. Licensed under Apache License 2.0 (LICENSE.txt).
+PaddleOCR: https://github.com/PaddlePaddle/PaddleOCR
+ONNX distribution: RapidOCR, https://github.com/RapidAI/RapidOCR
+https://pypi.org/project/rapidocr-onnxruntime/1.4.4/
+
+Keepwork modified the ONNX graph for Windows ML (IR 5, opset 10, Clip
+bounds moved to attributes and unused constants removed). The trained
+weights and character dictionary are unchanged. For reproducible conversion,
+see apps/mcp-rust/scripts/prepare-wechat-ocr.py in the source distribution.

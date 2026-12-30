@@ -12,6 +12,7 @@ import type {
   DesktopCapabilities,
   DesktopStatus,
   DesktopScreenshot,
+  DesktopScreenshotDisplay,
   ScreenshotPermission,
   GitInstallResult,
   GitStatus,
@@ -95,7 +96,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     petSpeechProgressVersion: 1,
     ...(["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform ?? "") ? { remoteNarrationPauseVersion: 1 as const } : {}),
     startupSignIn: true,
-    ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, desktopScreenshotFullAccessVersion: 1 as const, desktopScreenshotToolPolicyVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiBoxReadAloudStreamVersion: 1 as const, bumiBoxSpeechGestureVersion: 1 as const, bumiBoxMicrophoneVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
+    ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, desktopScreenshotFullAccessVersion: 1 as const, desktopScreenshotToolPolicyVersion: 1 as const, desktopScreenshotPresentationVersion: 1 as const, desktopScreenshotDisplaysVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiBoxReadAloudStreamVersion: 1 as const, bumiBoxSpeechGestureVersion: 1 as const, bumiBoxMicrophoneVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
     ...(launchEnabled && window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { petCameraPresentationVersion: 1 as const } : {}),
     ...(launchEnabled ? { launchIntents: true as const, petApprovalRevealVersion: 1 as const, petApprovalReturnVersion: 1 as const } : {}),
     ...(["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { browserSurfaceVersion: 1 as const, remoteDialogueVersion: 1 as const, remotePhoneVersion: 1 as const, remotePhoneCaptionVersion: 1 as const, remotePhoneActivityVersion: 1 as const } : {}),
@@ -214,14 +215,23 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
         invokeLaunch("bumi_box_read_aloud", { request }),
     } : {}),
     ...(capabilities.desktopScreenshotVersion === 1 ? {
-      captureScreenshot: async (options?: { fullAccess: true }): Promise<DesktopScreenshot> => {
-        const shot = await invokeLaunch<DesktopScreenshot>("desktop_capture_screenshot",
-          options?.fullAccess === true ? { fullAccess: true } : {});
+      captureScreenshot: async (options?: { fullAccess?: true; displayId?: string }): Promise<DesktopScreenshot> => {
+        const shot = await invokeLaunch<DesktopScreenshot>("desktop_capture_screenshot", {
+          ...options?.fullAccess === true && { fullAccess: true },
+          ...typeof options?.displayId === "string" && { displayId: options.displayId },
+        });
         if (!launchLive) throw new Error("Screenshot document is no longer active");
         return shot;
       },
       getScreenshotPermission: (): Promise<ScreenshotPermission> => invokeLaunch("desktop_get_screenshot_permission"),
       setScreenshotPermission: (enabled: boolean): Promise<ScreenshotPermission> => invokeLaunch("desktop_set_screenshot_permission", { enabled }),
+    } : {}),
+    ...(capabilities.desktopScreenshotPresentationVersion === 1 ? {
+      presentScreenshotEditor: (id: string, active: boolean, displayId?: string): Promise<boolean> =>
+        invokeLaunch("desktop_present_screenshot_editor", { id, active, ...typeof displayId === "string" && { displayId } }),
+    } : {}),
+    ...(capabilities.desktopScreenshotDisplaysVersion === 1 ? {
+      listScreenshotDisplays: (): Promise<DesktopScreenshotDisplay[]> => invokeLaunch("desktop_list_screenshot_displays"),
     } : {}),
     ...(launchEnabled ? {
       revealPetApproval: (options?: { returnToPet?: boolean }): Promise<boolean> =>

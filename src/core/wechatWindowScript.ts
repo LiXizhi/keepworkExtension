@@ -106,6 +106,9 @@ try {
         Assert-WechatKeyboardIdle
     }
     if ($request.action -eq 'select') { $value=Select-Grant $request.persona $request.offerSessionSend $request.offerChatRead $request.offerTargetDraft }
+    elseif ($request.action -ceq 'ocr-identify') { $value=Resolve-InboxIdentity $request }
+    elseif ($request.action -ceq 'ocr-fallback') { $value=Start-InboxFallback $request.window }
+    elseif ($request.window.ocrInboxVersion -eq 1) { $value=Invoke-Inbox $request }
     elseif ($request.action -eq 'discover') {
         # A missing window must not start the picker, wake the tray or poll.
         $choices=@(foreach ($candidate in @(Get-Candidates)) {
@@ -203,14 +206,60 @@ try {
     else { throw 'unknown' }
     @{ok=$true;value=$value} | ConvertTo-Json -Depth 5 -Compress
 } catch {
+    if ($_.Exception.Message -eq 'uia-missing' -and $request.window.ocrFallback -eq $true -and
+        $request.action -in 'directory','read-chat' -and $request.background -ne $true) {
+        @{ok=$true;value=@{uiaUnavailable=$true}} | ConvertTo-Json -Compress
+        return
+    }
+    if ($request.window.ocrInboxVersion -eq 1 -or $request.action -cin 'ocr-identify','ocr-fallback' -or $request.offerOcrInbox) {
+        if (($request.action -ceq 'select' -and $request.offerOcrInbox) -or $request.action -ceq 'ocr-fallback') {
+            $hint=switch ($_.Exception.Message) {
+                'scan-user' { '核对微信账号时检测到键鼠操作或窗口切换。请点「连接微信」，授权后暂停操作，等待账号核对框。' }
+                'ocr-capture' { '无法获取微信窗口画面。请还原并放大微信主窗口，再点「连接微信」。' }
+                'ocr-window-state' { '所选微信窗口已隐藏、最小化或归属变化。请打开微信主窗口重新连接。' }
+                'ocr-size' { '微信窗口过小或缩放比例不适配。请放大聊天窗口后再点「连接微信」。' }
+                'ocr-protected' { '当前微信窗口不允许捕获画面，已暂停连接。' }
+                'ocr-covered' { '微信无法后台取图，且窗口被遮挡。请移开遮挡后再点「连接微信」。' }
+                'ocr-confirm-view' { '已收到微信号，但未能再次看清本人头像。请保持微信聊天列表可见后重新连接。' }
+                'ocr-avatar' { '未识别到左上角本人头像。请确认微信已登录并显示聊天列表，再点「连接微信」。' }
+                'ocr-layout' { '未识别到微信会话栏。请退出搜索，展开微信聊天列表，再点「连接微信」。' }
+                'ocr-popup' { '微信窗口已有弹窗。请关闭资料卡或搜索浮窗，再点「连接微信」。' }
+                'ocr-id-format' { '微信号格式不符。请重新连接并核对本人微信号，不能填写手机号或昵称。' }
+            }
+            if ($hint) {
+                @{ok=$false;code='ocr-account';error=$hint} | ConvertTo-Json -Compress
+                return
+            }
+        }
+        if ($_.Exception.Message -in 'ocr-model','missing-ocr') {
+            @{ok=$false;code='ocr-model';error='本机微信文字识别组件不可用，请检查系统与客户端安装'} | ConvertTo-Json -Compress
+            return
+        }
+        if ($request.action -ceq 'ocr-identify' -and $_.Exception.Message -in 'scan-user','typing-deferred','send-foreground','chat-foreground','window-in-tray') {
+            @{ok=$false;code='ocr-window';error='微信正在使用或窗口暂不可用，将稍后自动核验。'} | ConvertTo-Json -Compress
+            return
+        }
+        if ($_.Exception.Message -eq 'gone') {
+            @{ok=$false;code='ocr-window';error='微信窗口已关闭或更换，请重新连接'} | ConvertTo-Json -Compress
+            return
+        }
+        if ($_.Exception.Message -eq 'ocr-account') {
+            @{ok=$false;code='ocr-account';error='微信账号无法确认，请重新确认本人微信号'} | ConvertTo-Json -Compress
+            return
+        }
+    }
     if ($null -ne $request.typingEvent -and [WxTyping]::Deferred) {
         $deferred=@{typingDeferred=$true;notSent=$true}
         if ([WxTyping]::ManualReview) { $deferred.manualReview=$true }
         @{ok=$true;value=$deferred} | ConvertTo-Json -Compress
         return
     }
+    $failureLine=[int]$_.InvocationInfo.ScriptLineNumber
     $message=switch ($_.Exception.Message) {
         'no-window' { '等待微信主窗口超时，请从任务栏或系统托盘打开微信聊天列表后重新连接' }
+        'missing-ocr' { '本机微信文字识别模型不可用，请检查客户端安装。' }
+        'chat-limit' { '微信读取条数须在 1 到 100 之间。' }
+        'search-busy' { '微信搜索框中已有内容或无法核对，未改动原输入。' }
         'denied' { '已取消本机微信窗口授权' }
         'timeout' { '等待本机微信窗口授权超时，请重新点击连接' }
         'hidden' { '无法在当前桌面显示授权窗口，请在微信所在的桌面启动本机助手后重试' }
@@ -222,6 +271,10 @@ try {
         'chat-row-changed' { '微信会话位置或标识已变化，请同步全部会话后重新选择。' }
         'scan-user' { '定位会话时检测到键鼠操作。请暂停操作微信，再点「读取可见消息」。' }
         'scan-order' { '定位时微信会话顺序变化，请重新同步全部会话。' }
+        'scan-scroll' { '微信未接受滚动。请在微信打开目标会话后点「读取可见消息」。' }
+        'scan-input-blocked' { 'Windows 拒绝了对微信的操作。请以普通权限启动微信，或手动打开目标会话并点「读取可见消息」。' }
+        'chat-open' { '未能切换到目标会话。请在微信中打开该会话后点「读取可见消息」。' }
+        'chat-boundary' { '未能定位微信聊天区与输入框的边界。请将微信主窗口放大后重试。' }
         'scan-timeout' { '定位微信会话超时，请打开目标会话后重试。' }
         'chat-foreground' { 'Windows 未能自动打开已授权的微信窗口，未读取聊天正文。请确认电脑已解锁、微信仍登录，然后重试。' }
         'chat-changed' { '微信的聊天标题或消息列表已变化，本次没有返回聊天文字。请打开目标会话后重试' }
@@ -247,9 +300,15 @@ try {
         'send-transcript' { '微信未提供可核对回执的消息列表，未发送' }
         'send-review' { '微信目标或草稿发生变化，未点击发送，请检查微信输入框' }
         'send-unverified' { '已尝试发送一次，微信未能确认结果。请在该联系人聊天中核对后再决定是否重发' }
-        default { 'Windows 未能读取该微信窗口，请在本机显示微信主窗口后重试' }
+        default {
+            if ($request.window.ocrInboxVersion -eq 1) { "微信窗口读取失败（步骤 $failureLine），请保持主窗口可见后重试。" }
+            else { 'Windows 未能读取该微信窗口，请在本机显示微信主窗口后重试' }
+        }
     }
-    if ($request.action -ceq 'submit-target-text' -and $_.Exception.Message -in
+    if ($request.window.ocrInboxVersion -eq 1 -and $request.action -ceq 'send') {
+        @{ok=$true;value=@{state='not_sent';verified=$false;recipient=$request.recipient;text=$request.text;message=$message}} | ConvertTo-Json -Compress
+    }
+    elseif ($request.action -ceq 'submit-target-text' -and $_.Exception.Message -in
         'draft-target','draft-fill','draft-busy','send-draft','send-review','send-hit','send-foreground','window-in-tray') {
         @{ok=$true;value=@{state='blocked';error=$message}} | ConvertTo-Json -Compress
     } else { @{ok=$false;error=$message} | ConvertTo-Json -Compress }

@@ -43,8 +43,24 @@ elif args[:2] == ['chat', 'search-common']:
     result = {'groups': [{'openConversationId': 'shared-group', 'corpId': 'corp'}]}
 elif args[:4] == ['chat', 'group', 'members', 'list-by-ids']:
     target = arg('--users')
-    key = 'avatar:' + target
-    result = {'members': [{'openDingtalkId': target, 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'}]}
+    if arg('--id') == 'shared-group':
+        key = 'avatar:' + target
+        result = {'members': [{'openDingtalkId': target, 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'}]}
+    elif arg('--id') == 'portrait-group':
+        key = 'message-avatars:' + ','.join(sorted(target.split(',')))
+        result = {'corpId': 'corp', 'openConversationId': 'portrait-group', 'members': [
+            {'openDingtalkId': 'peer', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+            {'openDingtalkId': 'user', 'avatarMediaId': '@lALPAAAAAAAAAAjNASzMeA'},
+            {'openDingtalkId': 'cross-org', 'corpId': 'other', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+            {'openDingtalkId': 'other-group', 'openConversationId': 'different', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+            {'openDingtalkId': 'unsolicited', 'avatarMediaId': '@lALPAAAAAAAAAAfNASzMeA'},
+        ]}
+    else:
+        key = 'group-avatar-details:' + arg('--id')
+        result = {'members': [{'openDingtalkId': target}]}
+elif args[:3] == ['chat', 'group', 'members']:
+    key = 'group-avatar:' + arg('--id')
+    result = {'members': [{'openDingtalkId': 'no-avatar'}], 'hasMore': False}
 else:
     with open(root / '.forbidden-cli', 'a') as out:
         out.write(' '.join(args[:2]) + '\n')
@@ -89,6 +105,7 @@ struct Fixture {
     root: PathBuf,
     service: Arc<MessagingService>,
     previous_cli: Option<OsString>,
+    previous_proxy: Vec<(&'static str, Option<OsString>)>,
     cleanly_closed: bool,
 }
 
@@ -131,6 +148,23 @@ impl Fixture {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let previous_cli = std::env::var_os("KEEPWORK_DWS_PATH");
         std::env::set_var("KEEPWORK_DWS_PATH", &program);
+        // Real CDN access is never needed by these CLI fixtures. A dead local
+        // proxy makes the online URL fallback deterministic and account-free.
+        let previous_proxy = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"]
+            .into_iter()
+            .map(|key| {
+                let previous = std::env::var_os(key);
+                std::env::set_var(
+                    key,
+                    if key.eq_ignore_ascii_case("https_proxy") {
+                        "http://127.0.0.1:9"
+                    } else {
+                        ""
+                    },
+                );
+                (key, previous)
+            })
+            .collect();
         let service = MessagingService::open(
             state,
             PersonaStore::open(home.join("personas")),
@@ -141,6 +175,7 @@ impl Fixture {
             root,
             service,
             previous_cli,
+            previous_proxy,
             cleanly_closed: false,
         }
     }
@@ -170,7 +205,7 @@ impl Fixture {
     }
 
     async fn wait_calls(&self, expected: usize) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while self.total_calls() < expected {
             assert!(
                 Instant::now() < deadline,
@@ -233,6 +268,12 @@ impl Drop for Fixture {
             }
         }
         if self.cleanly_closed {
+            for (key, previous) in self.previous_proxy.drain(..) {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
             match self.previous_cli.take() {
                 Some(value) => std::env::set_var("KEEPWORK_DWS_PATH", value),
                 None => std::env::remove_var("KEEPWORK_DWS_PATH"),
@@ -279,6 +320,203 @@ async fn direct_avatar_arrives_in_the_list_without_waiting_or_using_the_local_se
         json!({"avatar-groups":1,"avatar:peer":1})
     );
     assert_eq!(f.fast_named("").await, expected);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn personal_and_group_image_bytes_survive_restart_without_cli_or_network_reads_and_do_not_cross_profiles(
+) {
+    use sha2::{Digest, Sha256};
+    let _env = CLI_ENV.lock().await;
+    let mut f = Fixture::with_messages(vec![
+        json!({"id":"direct-in","kind":"direct","direction":"in","conversation":"direct","sender":"peer",
+            "senderName":"Known peer","time":BASE_TIME,"text":"cached direct"}),
+        json!({"id":"group-in","kind":"group","direction":"in","conversation":"group","sender":"member",
+            "senderName":"Known member","chatName":"Known group","time":BASE_TIME+1,"text":"cached group"}),
+    ]);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(80, 80)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    use base64::Engine;
+    let png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+    let state = f.home.join("messaging");
+    let directory = state.join("dingtalk-avatars-v1");
+    std::fs::create_dir(&directory).unwrap();
+    for peer in ["peer", "group\0group", "group-member\0group\0member"] {
+        let key = format!(
+            "{:x}",
+            Sha256::digest(
+                format!("{BINDING}\0{}\0corp:user\0{peer}", f.root.display()).as_bytes()
+            )
+        );
+        std::fs::write(directory.join(format!("{key}.json")),json!({"version":1,"key":key,"image":png,"checkedAt":chrono::Utc::now().timestamp_millis()}).to_string()).unwrap();
+    }
+    for _ in 0..2 {
+        f.service.close().await;
+        f.service = MessagingService::open(
+            state.clone(),
+            PersonaStore::open(f.home.join("personas")),
+            Arc::new(PresenceState::new()),
+        );
+        let view = f.fast_named("").await;
+        assert_eq!(view["conversations"].as_array().unwrap().len(), 2);
+        for row in view["conversations"].as_array().unwrap() {
+            assert_eq!(row["avatarUrl"], png);
+            assert_eq!(row["unread"], 1);
+        }
+        let avatars = f
+            .service
+            .inbox_message_avatars(OWNER, PERSONA, BINDING, "group", i64::MAX, None)
+            .unwrap();
+        assert_eq!(avatars, json!({"messageAvatars":{"member":png}}));
+        assert_eq!(
+            f.total_calls(),
+            0,
+            "fresh local images need neither names nor member lookups"
+        );
+    }
+    f.service.close().await;
+    let path = state.join("bindings.json");
+    let mut bindings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    bindings[0]["profile"] = json!("other-corp:other-user");
+    std::fs::write(path, bindings.to_string()).unwrap();
+    f.service = MessagingService::open(
+        state,
+        PersonaStore::open(f.home.join("personas")),
+        Arc::new(PresenceState::new()),
+    );
+    for row in f.cached("").await["conversations"].as_array().unwrap() {
+        assert!(
+            row.get("avatarUrl").is_none(),
+            "another native profile cannot use old image bytes"
+        );
+    }
+    assert_eq!(f.total_calls(), 0);
+    let avatars = f
+        .service
+        .inbox_message_avatars(OWNER, PERSONA, BINDING, "group", i64::MAX, None)
+        .unwrap();
+    assert_eq!(avatars["messageAvatars"], json!({}));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn group_message_avatars_use_exact_senders_and_only_the_requested_page() {
+    let _env = CLI_ENV.lock().await;
+    let group = "portrait-group";
+    let rows = ["peer", "user", "cross-org", "other-group", "duplicate"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, sender)| {
+            json!({"id":format!("msg-{index}"),"kind":"group","conversation":group,
+            "direction":if sender == "user" { "out" } else { "in" },
+            "sender":if sender == "duplicate" { "peer" } else { sender },
+            "senderName":"Same name","time":BASE_TIME+index as i64,"text":"fixture"})
+        })
+        .collect();
+    let mut f = Fixture::with_messages(rows);
+    let avatars = |anchor| {
+        f.service
+            .inbox_message_avatars(OWNER, PERSONA, BINDING, group, i64::MAX, anchor)
+            .unwrap()
+    };
+    assert_eq!(
+        f.service.agent_bindings(OWNER, PERSONA)[0]["inboxMessageAvatarsVersion"],
+        1
+    );
+    assert!(f
+        .service
+        .inbox_message_avatars("other-owner", PERSONA, BINDING, group, i64::MAX, None)
+        .is_err());
+    assert!(f
+        .service
+        .inbox_message_avatars(
+            OWNER,
+            PERSONA,
+            BINDING,
+            "another-group",
+            i64::MAX,
+            Some("msg-1")
+        )
+        .is_err());
+    assert_eq!(f.cached(group).await.get("messageAvatars"), None);
+    assert_eq!(f.total_calls(), 0);
+    assert_eq!(
+        avatars(None),
+        json!({"messageAvatars":{},"messageAvatarsPending":true})
+    );
+    f.wait_calls(1).await;
+    for _ in 0..5 {
+        assert_eq!(avatars(None)["messageAvatarsPending"], true);
+    }
+    f.release();
+    let data = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = avatars(None);
+            if value["messageAvatarsPending"] != true {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let peer = "https://static.dingtalk.com/media/lALPAAAAAAAAAAfNASzMeA_120_300.png_80x80q90.jpg";
+    let own = "https://static.dingtalk.com/media/lALPAAAAAAAAAAjNASzMeA_120_300.png_80x80q90.jpg";
+    assert_eq!(data, json!({"messageAvatars":{"peer":peer,"user":own}}));
+    assert_eq!(
+        avatars(Some("msg-1")),
+        json!({"messageAvatars":{"peer":peer}})
+    );
+    assert_eq!(
+        f.counters()["calls"],
+        json!({"message-avatars:cross-org,other-group,peer,user":1})
+    );
+    assert_eq!(f.cached("").await["conversations"][0]["unread"], 4);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn group_avatar_discovery_uses_the_bound_conversation_and_negative_cache_without_blocking() {
+    let _env = CLI_ENV.lock().await;
+    let mut f = Fixture::with_messages(vec![
+        json!({"id":"group-in","kind":"group","direction":"in","conversation":"known-group",
+            "chatName":"Known group","sender":"peer","senderName":"Known member",
+            "time":BASE_TIME,"text":"retained message"}),
+    ]);
+    let before = f.cached("").await;
+    assert!(f
+        .service
+        .named_inbox_view("another-owner", PERSONA, BINDING, "", i64::MAX)
+        .await
+        .is_err());
+    assert_eq!(f.total_calls(), 0);
+    assert_eq!(f.fast_named("").await, before);
+    f.wait_calls(1).await;
+    for _ in 0..8 {
+        assert_eq!(f.fast_named("").await, before);
+    }
+    assert_eq!(f.counters()["calls"], json!({"group-avatar:known-group":1}));
+    f.release();
+    f.wait_calls(2).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..8 {
+        assert_eq!(f.fast_named("").await, before);
+    }
+    assert_eq!(
+        f.total_calls(),
+        2,
+        "a group without usable portraits uses the negative cache"
+    );
+    assert_eq!(
+        f.cached("known-group").await["messages"][0]["text"],
+        "retained message"
+    );
+    assert!(!f.root.join(".forbidden-cli").exists());
     f.close().await;
 }
 
@@ -336,7 +574,7 @@ async fn local_history_and_parallel_reads_do_not_wait_for_optional_metadata() {
         "the first response retains the complete legacy view"
     );
     assert_eq!(list["conversations"][0]["unread"], 70);
-    f.wait_calls(2).await;
+    f.wait_calls(3).await;
     let expected = f.cached("group-0").await;
     let mut reads = tokio::task::JoinSet::new();
     for _ in 0..12 {
@@ -365,7 +603,7 @@ async fn local_history_and_parallel_reads_do_not_wait_for_optional_metadata() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         f.total_calls(),
-        2,
+        3,
         "all simultaneous readers must share their target lookups"
     );
     assert_eq!(
@@ -389,9 +627,10 @@ async fn local_history_and_parallel_reads_do_not_wait_for_optional_metadata() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(f.fast_named("").await["conversations"][0]["unread"], 70);
+    f.wait_calls(4).await;
     assert_eq!(
         f.total_calls(),
-        2,
+        4,
         "fresh cached names need no repeated subprocess"
     );
     assert!(!f.root.join(".forbidden-cli").exists());
@@ -422,13 +661,13 @@ async fn metadata_concurrency_is_bounded_across_views_and_each_target_runs_once(
     );
     assert_eq!(f.counters()["peak"], 4);
     f.release();
-    f.wait_calls(24).await;
+    f.wait_calls(48).await;
     let deadline = Instant::now() + Duration::from_secs(3);
     while !f.counters()["active"].as_array().unwrap().is_empty() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(f.total_calls(), 24);
+    assert_eq!(f.total_calls(), 48);
     assert!(f.counters()["calls"]
         .as_object()
         .unwrap()

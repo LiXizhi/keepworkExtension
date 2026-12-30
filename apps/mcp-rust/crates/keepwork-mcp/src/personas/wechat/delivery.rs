@@ -34,6 +34,21 @@ impl PersonaWechat {
         Ok(binding)
     }
 
+    pub(super) async fn read_for_turn(
+        &self,
+        owner: &str,
+        id: &str,
+        recipient: &str,
+        _instruction: &str,
+    ) -> Result<String, PersonaError> {
+#[cfg(all(windows, not(target_vendor = "win7")))]
+        if self.lock().inbox.is_some() {
+            let count = inbox::read_count(_instruction)?;
+            return self.inbox_command(owner, id, recipient, None, count).await;
+        }
+        self.read_chat(owner, id, recipient).await
+    }
+
     pub(super) async fn read_chat(
         &self,
         owner: &str,
@@ -42,6 +57,10 @@ impl PersonaWechat {
     ) -> Result<String, PersonaError> {
         if recipient.trim().is_empty() || recipient.encode_utf16().count() > 100 {
             return Err(PersonaError::bad("请提供要读取的微信联系人名称"));
+        }
+#[cfg(all(windows, not(target_vendor = "win7")))]
+        if self.lock().inbox.is_some() {
+            return self.inbox_command(owner, id, recipient, None, Some(100)).await;
         }
         let (mut operation, window) = {
             let mut state = self.lock();
@@ -332,6 +351,13 @@ impl PersonaWechat {
             || text.encode_utf16().count() > 12000
         {
             return Err(PersonaError::bad("请提供完整的微信会话名称和有效消息正文"));
+        }
+#[cfg(all(windows, not(target_vendor = "win7")))]
+        if self.lock().inbox.is_some() {
+            if !send_grant_version {
+                return Err(PersonaError::bad("请在已授权的微信面板中发送"));
+            }
+            return self.inbox_command(owner, id, recipient, Some(text), Some(100)).await;
         }
         let (mut operation, mut window, recipient) = {
             let mut state = self.lock();

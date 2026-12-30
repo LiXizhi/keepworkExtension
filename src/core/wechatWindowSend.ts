@@ -1,6 +1,5 @@
 // Included in the same PowerShell process as Resolve-Grant and Read-Window.
-export const wechatWindowSend = String.raw`
-function Assert-WechatKeyboardIdle() {
+export const wechatWindowSend = String.raw`function Assert-WechatKeyboardIdle() {
     if ($null -ne $request.typingEvent -and [WxTyping]::Blocked()) { throw 'typing-deferred' }
 }
 

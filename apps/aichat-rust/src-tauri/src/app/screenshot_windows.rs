@@ -1,4 +1,4 @@
-//! Capture the primary display's physical pixel grid (the same grid as native input).
+//! Capture a display in the physical pixel grid used by native input.
 use super::{Shot, MAX_JPEG};
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
 use std::{mem::size_of, ptr::null_mut};
@@ -8,19 +8,31 @@ use windows_sys::Win32::{
 };
 
 pub(super) fn capture() -> Result<Shot, String> {
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    capture_region(0, 0, w, h)
+}
+
+pub(super) fn capture_display(monitor: &tauri::Monitor) -> Result<Shot, String> {
+    let origin = monitor.position();
+    let size = monitor.size();
+    let width = i32::try_from(size.width).map_err(|_| "所选显示器尺寸无效或过大。")?;
+    let height = i32::try_from(size.height).map_err(|_| "所选显示器尺寸无效或过大。")?;
+    capture_region(origin.x, origin.y, width, height)
+}
+
+fn capture_region(x: i32, y: i32, w: i32, h: i32) -> Result<Shot, String> {
     unsafe {
-        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         if w <= 0
             || h <= 0
             || w > 32767
             || h > 32767
             || i64::from(w) * i64::from(h) > 32 * 1024 * 1024
         {
-            return Err("主屏幕尺寸无效或过大。".into());
+            return Err("显示器尺寸无效或过大。".into());
         }
         let screen = GetDC(null_mut());
         if screen.is_null() {
-            return Err("无法访问 Windows 主屏幕。".into());
+            return Err("无法访问 Windows 屏幕。".into());
         }
         let memory = CreateCompatibleDC(screen);
         let mut info = BITMAPINFO::default();
@@ -40,11 +52,11 @@ pub(super) fn capture() -> Result<Shot, String> {
             if previous.is_null() || previous as isize == -1 {
                 return Err("无法选择 Windows 截图缓冲区。");
             }
-            let ok = BitBlt(memory, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT) != 0
+            let ok = BitBlt(memory, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0
                 && GdiFlush() != 0;
             SelectObject(memory, previous);
             if !ok {
-                return Err("Windows 未返回主屏幕截图。");
+                return Err("Windows 未返回显示器截图。");
             }
             let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), w as usize * h as usize * 4);
             let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
@@ -65,7 +77,7 @@ pub(super) fn capture() -> Result<Shot, String> {
             let mut jpeg = Vec::new();
             JpegEncoder::new_with_quality(&mut jpeg, quality)
                 .encode(&rgb, w as u32, h as u32, ExtendedColorType::Rgb8)
-                .map_err(|_| "Windows 主屏幕 JPEG 编码失败。")?;
+                .map_err(|_| "Windows 截图 JPEG 编码失败。")?;
             if jpeg.len() <= MAX_JPEG {
                 return Ok(Shot {
                     width: w as u32,
@@ -74,6 +86,6 @@ pub(super) fn capture() -> Result<Shot, String> {
                 });
             }
         }
-        Err("主屏幕截图超过 3 MiB。".into())
+        Err("显示器截图超过 3 MiB。".into())
     }
 }

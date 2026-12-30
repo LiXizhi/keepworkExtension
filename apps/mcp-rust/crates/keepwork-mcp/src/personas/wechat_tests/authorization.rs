@@ -57,7 +57,7 @@ async fn negotiates_native_grants_without_offering_web_login_or_leaking_window_i
                 .is_err());
         }
         assert!(f.service.send(owner, id, "x", "y", true).await.is_err());
-        f.service.remove(owner, id);
+        f.service.remove(owner, id).unwrap();
     }
     assert!(f.send(true).await.unwrap().contains("原文\n第二行"));
     f.send(false).await.unwrap();
@@ -231,7 +231,7 @@ async fn removal_and_unbind_during_first_selection_cannot_resurrect_a_deleted_bi
             "persona",
             &json!({"action":"connect-windows"}),
             || {
-                f.service.remove("owner", "persona");
+                f.service.remove("owner", "persona").unwrap();
                 true
             },
         )
@@ -248,7 +248,7 @@ async fn removal_and_unbind_during_first_selection_cannot_resurrect_a_deleted_bi
         });
         entered.await.unwrap();
         if remove {
-            f.service.remove("owner", "persona");
+            f.service.remove("owner", "persona").unwrap();
         } else {
             f.action(json!({"action":"unbind"})).await.unwrap();
         }
@@ -281,7 +281,7 @@ async fn existing_node_file_is_opaque_and_never_changed_or_used_to_restore_a_gra
     }
     assert!(f.action(json!({"action":"connect-windows"})).await.is_err());
     assert!(f.send(true).await.is_err());
-    f.service.remove("owner", "persona");
+    f.service.remove("owner", "persona").unwrap();
     assert_eq!(std::fs::read(path).unwrap(), original);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();

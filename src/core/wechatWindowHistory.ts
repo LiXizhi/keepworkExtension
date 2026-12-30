@@ -673,7 +673,18 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
         $root=Get-SendRoot $grant
         if (!(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
         $list=Find-ChatTranscript $root $grant.pid
-        if (!$list) { throw 'chat-list' }
+        if (!$list) {
+            if ($grant.unified -and $packet.rowKey -and $packet.background -ne $true) {
+                do {
+                    Start-Sleep -Milliseconds 160
+                    Assert-WxSelected $packet
+                    $root=Get-SendRoot $grant
+                    $list=Find-ChatTranscript $root $grant.pid
+                } while (!$list -and [DateTime]::UtcNow -lt $deadline)
+                if (!$list -and $grant.ocrFallback) { throw 'uia-missing' }
+            }
+            if (!$list) { throw 'chat-list' }
+        }
         $rows=@(Get-ChatBubbles $list $grant.pid)
         $messages=@(); $ids=@(); $images=@(); $length=0; $truncated=$false; $stale=$false
         # Bound the result to the last visible message rows without changing the scroll position.
@@ -742,4 +753,5 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
     } while ([DateTime]::UtcNow -lt $deadline)
     throw 'chat-changed'
 }
+
 `;

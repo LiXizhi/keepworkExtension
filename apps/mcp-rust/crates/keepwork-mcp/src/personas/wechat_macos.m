@@ -17,6 +17,13 @@ bool kw_wechat_available(void) {
 }
 static NSDictionary *fail(NSString *reason) {return @{@"error":reason};}
 static NSDictionary *blocked(void){return @{@"state":@"blocked",@"error":@"无法核对 Mac 微信会话或输入框，已停止操作。"};}
+static BOOL directSubmission(NSDictionary *packet) {
+    return [packet[@"action"] isEqual:@"submit-target-text"] && !packet[@"expectedStamp"];
+}
+// Only use this before a send can have been dispatched.
+static NSDictionary *preflightFailure(NSDictionary *packet, NSString *reason) {
+    return directSubmission(packet) ? @{@"state":@"blocked", @"error":reason} : fail(reason);
+}
 static NSString *digest(NSData *data){
     unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes,(CC_LONG)data.length,bytes);
@@ -437,6 +444,8 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
 @property(nonatomic) BOOL foregroundCapture;
 @property(nonatomic) BOOL systemCapture;
 @property(nonatomic) NSUInteger imageScale;
+@property(nonatomic,strong) NSData *interaction;
+@property(nonatomic,strong) id eventSource;
 @property(nonatomic) KWLive live;
 @property(nonatomic) const void *flag;
 @end
@@ -635,8 +644,22 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
     }
     return nil;
 }
+- (NSData *)inputState {
+    // Track physical input while our own events go directly to the verified process.
+    const CGEventType types[] = {kCGEventKeyDown, kCGEventKeyUp, kCGEventFlagsChanged,
+        kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown,
+        kCGEventMouseMoved, kCGEventLeftMouseDragged, kCGEventRightMouseDragged,
+        kCGEventOtherMouseDragged, kCGEventScrollWheel};
+    uint32_t counts[sizeof(types) / sizeof(types[0])];
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+        counts[i] = CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, types[i]);
+    return [NSData dataWithBytes:counts length:sizeof(counts)];
+}
+- (BOOL)unchangedInput {
+    return !_interaction || [_interaction isEqual:[self inputState]];
+}
 - (BOOL)front {
-    if(!_live(_flag) || !_app.active || _app.terminated || !AXIsProcessTrusted())return NO;
+    if(!_live(_flag) || !_app.active || _app.terminated || !AXIsProcessTrusted() || ![self unchangedInput])return NO;
     for(NSDictionary *e in windows()){
         if([e[(__bridge NSString *)kCGWindowOwnerPID] intValue]==_app.processIdentifier && [e[(__bridge NSString *)kCGWindowLayer] intValue]==0)
             return [e[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]==_wid && CGRectEqualToRect(bounds(e),_frame);
@@ -655,10 +678,16 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
     if(point.x<=0 || point.x>=_w || point.y<=0 || point.y>=_h)return NO;
     point.x+=_frame.origin.x;point.y+=_frame.origin.y;
     if (![self ownsScreenPoint:point]) return NO;
-    CGEventRef down=CGEventCreateMouseEvent(NULL,kCGEventLeftMouseDown,point,kCGMouseButtonLeft);
-    CGEventRef up=CGEventCreateMouseEvent(NULL,kCGEventLeftMouseUp,point,kCGMouseButtonLeft);
-    BOOL ok=down && up && [self front];
-    if(ok){CGEventPostToPid(_app.processIdentifier,down);CGEventPostToPid(_app.processIdentifier,up);}
+    CGEventSourceRef source=(__bridge CGEventSourceRef)_eventSource;
+    CGEventRef down=CGEventCreateMouseEvent(source,kCGEventLeftMouseDown,point,kCGMouseButtonLeft);
+    CGEventRef up=CGEventCreateMouseEvent(source,kCGEventLeftMouseUp,point,kCGMouseButtonLeft);
+    BOOL ok=down && up && [self ownsScreenPoint:point];
+    if(ok){
+        CGEventSetIntegerValueField(down,kCGMouseEventClickState,1);
+        CGEventSetIntegerValueField(up,kCGMouseEventClickState,1);
+        CGEventPostToPid(_app.processIdentifier,down);
+        CGEventPostToPid(_app.processIdentifier,up);
+    }
     if(down)CFRelease(down);
     if(up)CFRelease(up);
     return ok;
@@ -732,8 +761,9 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
 }
 - (BOOL)key:(CGKeyCode)key {
     if(![self front])return NO;
-    CGEventRef down=CGEventCreateKeyboardEvent(NULL,key,true),up=CGEventCreateKeyboardEvent(NULL,key,false);
-    bool ok=down && up && _live(_flag);
+    CGEventSourceRef source=(__bridge CGEventSourceRef)_eventSource;
+    CGEventRef down=CGEventCreateKeyboardEvent(source,key,true),up=CGEventCreateKeyboardEvent(source,key,false);
+    bool ok=down && up && [self front];
     if(ok){
         CGEventSetFlags(down,kCGEventFlagMaskCommand);
         CGEventSetFlags(up,kCGEventFlagMaskCommand);
@@ -811,6 +841,25 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
         [self quiet:0.15] && [self front];
 }
 
+- (NSDictionary *)confirmSubmission:(NSDictionary *)packet title:(NSString *)title
+                              field:(id)field input:(CGPoint)input API_AVAILABLE(macos(14.0)) {
+    // Give WeChat time to redraw after the single send action.
+    for (int attempt = 0; attempt < 4; attempt++) {
+        usleep(250000);
+        if (![self front] || ![self quiet:0.15] || ![self capture] || ![self layout] ||
+            ![[self heading:packet[@"recipient"]] isEqual:title] || ![self front]) break;
+        if (![self emptyEditor]) continue;
+        if (_interaction && ![self unique:packet]) break;
+        if (field) {
+            if (![[self controlAt:input button:NO unsupported:NULL] isEqual:field]) break;
+            if (![axAttribute(field, kAXValueAttribute) isEqual:@""]) continue;
+        }
+        if ([self quiet:0.15] && [self front]) return @{@"state":@"submitted"};
+        break;
+    }
+    return @{@"state":@"unknown"};
+}
+
 // A nil result allows the clipboard path only before attempting an AX edit.
 - (NSDictionary *)applyControls:(NSDictionary *)packet title:(NSString *)title stamp:(NSString *)stamp
                           empty:(BOOL)empty API_AVAILABLE(macos(14.0)) {
@@ -853,11 +902,7 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
     // The provider may time out after dispatch. Never retry with a mouse click.
     AXError result = AXUIElementPerformAction((__bridge AXUIElementRef)button, kAXPressAction);
     if (result == kAXErrorSuccess) {
-        usleep(400000);
-        if ([self front] && [self capture] && [self layout] && [self emptyEditor] &&
-            [[self heading:packet[@"recipient"]] isEqual:title] &&
-            [[self controlAt:input button:NO unsupported:NULL] isEqual:field] &&
-            [axAttribute(field, kAXValueAttribute) isEqual:@""]) return @{@"state":@"submitted"};
+        return [self confirmSubmission:packet title:title field:field input:input];
     }
     return @{@"state":@"unknown"};
 }
@@ -910,18 +955,18 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
     if (!recognized && [op isEqual:@"read"] && !CGRectIsEmpty(_frame)) {
         CGRect original=_frame;
         if (![self preparePreviewRetry])
-            return fail([[self previewFailure] stringByAppendingString:@" 未能确认原窗口位置，未重试。"]);
+            return preflightFailure(p,[[self previewFailure] stringByAppendingString:@" 未能确认原窗口位置，未重试。"]);
         self.captureFailure=nil;
         self.systemCapture=NO;
         self.foregroundCapture=YES;
         captured=[self capture];
         if (!CGRectEqualToRect(original,_frame) || ![self previewVisible])
-            return fail(@"微信窗口已移动或切换，请重新刷新会话列表。");
+            return preflightFailure(p,@"微信窗口已移动或切换，请重新刷新会话列表。");
         recognized=captured && [self layout];
     }
-    if (!recognized && [op isEqual:@"read"] && !CGRectIsEmpty(_frame)) return fail([self previewFailure]);
-    if(!captured)return fail(self.captureFailure ?: @"无法截取微信窗口，请将微信主窗口移到当前桌面并取消最小化，再点刷新。");
-    if(!recognized)return fail(@"未识别到微信会话列表，请展开左侧会话列表并放大窗口，再点刷新。");
+    if (!recognized && [op isEqual:@"read"] && !CGRectIsEmpty(_frame)) return preflightFailure(p,[self previewFailure]);
+    if(!captured)return preflightFailure(p,self.captureFailure ?: @"无法截取微信窗口，请将微信主窗口移到当前桌面并取消最小化，再点刷新。");
+    if(!recognized)return preflightFailure(p,@"未识别到微信会话列表，请展开左侧会话列表并放大窗口，再点刷新。");
     if([op isEqual:@"read"]){
         NSArray *rows=[self rows];
         return @{@"status":@"仅可预览会话",@"displayCrop":@(_foregroundCapture),@"systemCapture":@(_systemCapture),@"rows":rows,@"notice":rows.count?@"可按会话读取当前可见的文字，识别结果可能有误。":@"未识别到微信会话，请展开会话列表。"};
@@ -930,24 +975,31 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
     if(!reading && !sending && ![op isEqual:@"fill-target-draft"])return blocked();
     if(!name.length || !p[@"draftAnchor"] || (!reading && !body.length))return blocked();
     NSDictionary *row=[self unique:p];
-    if(!row)return fail(@"请刷新微信会话列表，检查联系人名称和头像");
+    if(!row)return preflightFailure(p,@"请刷新微信会话列表，检查联系人名称和头像");
     NSString *expected=p[@"expectedStamp"];
     BOOL automatic=expected || [p[@"observeOnly"] boolValue];
+    BOOL direct=directSubmission(p);
     if(!automatic && !_app.active){
         [_app activateWithOptions:0];
         for (int i = 0; i < 20 && _live(_flag) && ![self front]; i++) usleep(50000);
     }
     if((!reading || automatic) && ![self front])return blocked();
+    if(direct){
+        _eventSource=CFBridgingRelease(CGEventSourceCreate(kCGEventSourceStatePrivate));
+        if(!_eventSource)return blocked();
+        _interaction=[self inputState];
+    }
     NSString *title=[self heading:name];
-    if(!title && !automatic){
+    // Bind the direct send to the verified row even when the current title matches.
+    if(direct || (!title && !automatic)){
         if(![self front] || ![self capture] || ![self layout] || !(row=[self unique:p]) ||
-           ![self click:CGPointMake(_edge-45,[row[@"cy"] intValue])])return fail(@"无法安全切换会话，请检查辅助功能权限");
+           ![self click:CGPointMake(_edge-45,[row[@"cy"] intValue])])return preflightFailure(p,@"无法安全切换会话，请检查辅助功能权限");
         usleep(450000);
-        if(![self capture] || ![self layout] || ![self unique:p])return fail(@"微信会话已变化");
+        if(![self capture] || ![self layout] || ![self unique:p])return preflightFailure(p,@"微信会话已变化");
         title=[self heading:name];
     }
-    if(!title)return fail(@"不能确认微信聊天标题");
-    if(!_editor)return fail(@"未识别到微信输入框，请使用浅色模式并展开聊天输入区。");
+    if(!title)return preflightFailure(p,@"不能确认微信聊天标题");
+    if(!_editor)return preflightFailure(p,@"未识别到微信输入框，请使用浅色模式并展开聊天输入区。");
     if(reading){
         NSDictionary *result=[self bubbles:![title isEqual:name]];
         if(![self capture] || ![self layout] || ![[self stamp] isEqual:result[@"stamp"]] ||
@@ -958,38 +1010,45 @@ static NSUInteger captureScale(CGImageRef image, CGSize size) {
     if(!stamp || (expected && (![expected isEqual:stamp] || ![self quiet:3] || ![self emptyEditor])))return blocked();
     BOOL empty=[self emptyEditor];
     if(!empty && (!sending || [self sendPoint:YES].x==0))return blocked();
-    NSDictionary *result = [self applyControls:p title:title stamp:stamp empty:empty];
-    if (result) return result;
+    if(!direct){
+        NSDictionary *result = [self applyControls:p title:title stamp:stamp empty:empty];
+        if(result)return result;
+    }
     if (![self recheckChat:p title:title stamp:stamp] || empty != [self emptyEditor]) return blocked();
     CGPoint input=CGPointMake((_edge+_w)/2,_editor+26);
-    if(![self front] || ![self click:input])return blocked();
-    usleep(100000);
+    int edge=_edge,editor=_editor;
     NSPasteboard *pb=NSPasteboard.generalPasteboard;
     if(empty){
-        if(![self capture] || ![self layout] || ![self emptyEditor] || ![stamp isEqual:[self stamp]] ||
-            ![[self heading:name] isEqual:title] || ![self front])return blocked();
+        if(![self click:input])return blocked();
+        usleep(100000);
+        if(![self recheckChat:p title:title stamp:stamp] || _edge!=edge || _editor!=editor ||
+            ![self emptyEditor])return blocked();
         [pb clearContents];
-        if(![pb setString:body forType:NSPasteboardTypeString] || ![self key:9])return blocked(); // Cmd+V
+        if(![pb setString:body forType:NSPasteboardTypeString])return blocked();
+        NSInteger pasted=pb.changeCount;
+        if(![[pb stringForType:NSPasteboardTypeString] isEqual:body] ||
+            pb.changeCount!=pasted || ![self key:9])return blocked(); // Cmd+V
         usleep(220000);
         if(!sending)return @{@"state":@"paste-requested"};
     }
-    if(![self capture] || ![self layout] || ![stamp isEqual:[self stamp]] ||
-       ![[self heading:name] isEqual:title] || [self sendPoint:YES].x==0)return blocked();
+    if(![self recheckChat:p title:title stamp:stamp] || _edge!=edge || _editor!=editor)return blocked();
+    CGPoint send=[self sendPoint:YES];
+    if(!send.x || ![self click:input])return blocked();
+    usleep(65000);
     NSInteger seq=pb.changeCount;
     if(![self key:0] || ![self key:8])return blocked(); // Cmd+A, Cmd+C
     for(int i=0;i<25 && pb.changeCount==seq;i++)usleep(20000);
-    if(pb.changeCount==seq || ![[pb stringForType:NSPasteboardTypeString] isEqual:body] ||
+    NSInteger copied=pb.changeCount;
+    NSString *text=[pb stringForType:NSPasteboardTypeString];
+    if(copied==seq || ![[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+                       isEqual:[body stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]] ||
        [pb availableTypeFromArray:@[NSPasteboardTypeFileURL,NSPasteboardTypePNG,NSPasteboardTypeTIFF]]){
         [self click:input];
-        return blocked();
+        return direct ? preflightFailure(p,@"无法核对微信输入框中的正文，已停止操作。") : blocked();
     }
-    if(![self capture] || ![self layout] || ![self unique:p] || ![stamp isEqual:[self stamp]] ||
-       ![[self heading:name] isEqual:title] || ![self quiet:0.15])return blocked();
-    CGPoint send=[self sendPoint:YES];
-    if(!send.x || ![self click:send])return blocked();
-    usleep(400000);
-    if([self capture] && [self layout] && [self emptyEditor] && [[self heading:name] isEqual:title])return @{@"state":@"submitted"};
-    return @{@"state":@"unknown"};
+    if(![self recheckChat:p title:title stamp:stamp] || _edge!=edge || _editor!=editor ||
+        !CGPointEqualToPoint(send,[self sendPoint:YES]) || pb.changeCount!=copied || ![self click:send])return blocked();
+    return [self confirmSubmission:p title:title field:nil input:CGPointZero];
 }
 @end
 
@@ -1040,23 +1099,25 @@ static NSDictionary *perform(NSDictionary *packet,KWLive live,const void *flag){
         BOOL ax=[packet[@"action"] isEqual:@"discover"] ? [packet[@"accessibilityOnly"] boolValue] : [packet[@"window"][@"accessibilityOnly"] boolValue];
         if(!ax && !CGPreflightScreenCaptureAccess()){
             if([packet[@"action"] isEqual:@"discover"])CGRequestScreenCaptureAccess();
-            return fail(@"请在系统设置的隐私与安全性中允许屏幕录制，然后重新打开桌面端。");
+            return preflightFailure(packet,@"请在系统设置的隐私与安全性中允许屏幕录制，然后重新打开桌面端。");
         }
         if([packet[@"action"] isEqual:@"discover"]){
             NSDictionary *ask=@{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES};
             if(!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ask))return fail(@"请在系统设置的隐私与安全性中允许辅助功能，然后重新打开桌面端。");
             return @{@"windows":discover()};
         }
+        if(directSubmission(packet) && !AXIsProcessTrusted())
+            return preflightFailure(packet,@"请在系统设置的隐私与安全性中允许辅助功能，然后重新打开桌面端。");
         NSDictionary *grant=packet[@"window"];
         pid_t pid=[grant[@"pid"] intValue];
         NSRunningApplication *app=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if(!official(app) || ![started(app) isEqual:grant[@"started"]])return fail(@"Mac 微信已重新启动，请重新连接");
+        if(!official(app) || ![started(app) isEqual:grant[@"started"]])return preflightFailure(packet,@"Mac 微信已重新启动，请重新连接");
         if(ax)return axReadChat(pid,(CGWindowID)[grant[@"hwnd"] longLongValue],packet,live,flag);
         KWChatWindow *window=[KWChatWindow new];
         window.app=app;window.wid=(CGWindowID)[grant[@"hwnd"] longLongValue];window.flag=flag;window.live=live;
         return [window act:packet];
     }
-    return fail(@"微信窗口识别需要 macOS 14 或更新版本");
+    return preflightFailure(packet,@"微信窗口识别需要 macOS 14 或更新版本");
 }
 size_t kw_wechat_request(const uint8_t *bytes,size_t length,uint8_t *out,size_t cap,KWLive live,const void *flag){
     @autoreleasepool {

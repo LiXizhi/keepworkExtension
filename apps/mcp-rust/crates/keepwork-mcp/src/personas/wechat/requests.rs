@@ -28,6 +28,37 @@ impl PersonaWechat {
         Ok(())
     }
 
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    async fn activate_fallback(&self, op: &mut Operation<'_>, owner: &str, id: &str, window: &Window) -> Result<Value, PersonaError> {
+        if !window.unified || !window.ocr_fallback || !window.history || window.chat_read_version != Some(1) {
+            return Err(PersonaError::bad("未授权 OCR 兜底，请打开微信聊天页后重试。"));
+        }
+        // Only an explicit, failed native read can request fallback. Never replay a send.
+        let mut packet = json!({"action":"ocr-fallback","window":window});
+        if let Some(b) = &self.lock().inbox {
+            packet["savedInboxScope"] = json!(b.saved_scope());
+            packet["inboxOwner"] = json!(owner);
+        }
+        let mut verified = op.call(packet, CHANGED).await?;
+        let selected = Window::from_selection(verified.clone(), true, true)?;
+        if selected.hwnd != window.hwnd || selected.pid != window.pid || selected.started != window.started {
+            return Err(PersonaError::bad(CHANGED));
+        }
+        verified["sendMode"] = json!(window.send_mode);
+        verified["targetDraftVersion"] = Value::Null;
+        verified["imagePreview"] = json!(false);
+        let mut state = self.lock();
+        if !state.pending.as_ref().is_some_and(|p| p.cancel.is_some()) {
+            return Err(PersonaError::bad(CHANGED));
+        }
+        self.ensure_native(&mut state)?;
+        let inbox = self.verify_inbox(owner, id, &verified, None)?;
+        state.binding = None;
+        state.connect_challenge = None;
+        state.inbox = Some(inbox);
+        Ok(self.view_locked(&mut state, owner, id))
+    }
+
     pub(crate) async fn request(
         &self,
         owner: &str,
@@ -36,6 +67,14 @@ impl PersonaWechat {
         still_exists: impl FnOnce() -> bool + Send,
     ) -> Result<Value, PersonaError> {
         self.ensure_native(&mut self.lock())?;
+        let unified = cfg!(all(windows, not(target_vendor = "win7"))) && !self.mac
+            && !wechat_native::uia_only() && input["action"] == "connect-windows"
+            && input["windowsUnifiedConnectVersion"] == 1;
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if !unified && (self.lock().inbox.is_some()
+            || (input["action"] == "connect-windows" && input["windowsOcrInboxVersion"] == 1)) {
+            return self.inbox_request(owner, id, input, still_exists).await;
+        }
         let select = match input["action"].as_str() {
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
             Some("clear-wechat-cache") => {
@@ -566,6 +605,8 @@ impl PersonaWechat {
         };
         let ax = input["action"] == "connect-mac-accessibility";
         let direct = ax || input["action"] == "connect-windows-direct";
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let _gate = if unified { Some(self.inbox_gate.read().await) } else { None };
         let (mut op, current_window) = {
             let mut state = self.lock();
             state.check_idle()?;
@@ -575,6 +616,10 @@ impl PersonaWechat {
                 if state.binding.as_ref().is_some_and(|b| !b.snapshot.expired) {
                     return Ok(self.view_locked(&mut state, owner, id));
                 }
+            }
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if state.inbox.as_ref().is_some_and(|b| !unified || !b.belongs_to(owner, id)) {
+                return Err(PersonaError::bad(OTHER));
             }
             let window = match &state.binding {
                 Some(b) if !b.belongs_to(owner, id) => return Err(PersonaError::bad(OTHER)),
@@ -627,17 +672,20 @@ impl PersonaWechat {
             let offer_target = cfg!(all(windows, not(target_vendor = "win7"))) && input["windowsTargetDraftVersion"] == 1;
             let offer_history =
                 offer_read && input["directoryVersion"] == 1 && input["historyVersion"] == 2;
-            let result = op
-                .call(
-                    json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,
-                        "offerTargetDraft":offer_target,"offerImagePreview":offer_images,"offerHistory":offer_history}),
-                    CHANGED,
-                )
-                .await?;
+            let fallback = unified && offer_history && (cfg!(test) || wechat_native::ocr_available());
+            let mut offer = json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,
+                "offerTargetDraft":offer_target,"offerImagePreview":offer_images,"offerHistory":offer_history});
+            if unified {
+                offer["offerUnified"] = json!(true);
+                offer["offerOcrFallback"] = json!(fallback);
+            }
+            let result = op.call(offer, CHANGED).await?;
             let mut window = Window::from_selection(result, offered, offer_read)?;
             window.target_draft_version = window.target_draft_version.filter(|v| offer_target && *v == 1);
             window.image_preview &= offer_images && window.chat_read_version == Some(1);
             window.history &= offer_history && window.chat_read_version == Some(1);
+            window.unified = unified;
+            window.ocr_fallback &= fallback && window.history;
             window
         } else {
             current_window.expect("checked above")
@@ -655,6 +703,13 @@ impl PersonaWechat {
             window.display_crop = read.as_ref().ok()
                 .filter(|result| result["status"] == PREVIEW_ONLY && result["displayCrop"] == true)
                 .map(|_| true);
+        }
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if window.unified && window.ocr_fallback && window.history && window.chat_read_version == Some(1)
+            && read.as_ref().is_ok_and(|v| v["uiaUnavailable"] == true && v["expired"] != true
+                && v["status"] == "未能读取会话列表")
+        {
+            return self.activate_fallback(&mut op, owner, id, &window).await;
         }
         let snapshot: Snapshot = read
             .and_then(|v| {
@@ -716,6 +771,15 @@ impl PersonaWechat {
             binding.checked = now_ms();
             binding.directory.cache_revision = uuid::Uuid::new_v4();
             return Ok(self.view_locked(&mut state, owner, id));
+        }
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if let Some(inbox) = &state.inbox {
+            if !unified || !inbox.belongs_to(owner, id) || snapshot.expired || snapshot.status != "已连接" {
+                return Err(PersonaError::bad("微信窗口暂时不可用，已保留原连接。请打开聊天页后重新连接。"));
+            }
+            // Retire the persisted grant only after the replacement UIA probe succeeds.
+            inbox.revoke()?;
+            state.inbox = None;
         }
         state.binding = Some(Binding {
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]

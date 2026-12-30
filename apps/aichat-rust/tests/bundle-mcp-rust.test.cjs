@@ -181,7 +181,7 @@ test('runtime validation requires the supported capability contract rather than 
 });
 
 function writeRustSources(f) {
-  for (const stem of ['wechatWindowScript', 'wechatWindowSend']) {
+  for (const stem of ['wechatWindowScript', 'wechatWindowSend', 'wechatWindowNative', 'wechatWindowDirectory', 'wechatWindowHistory']) {
     f.write(path.resolve(f.rustRoot, '../../src/core', stem + '.ts'), 'shared WeChat fixture\n');
   }
   f.write(path.resolve(f.rustRoot, '../../src/mcp/dashboardCli.ts'), 'export const dashboardCliHtml = `fixture UI`;\n');
@@ -214,6 +214,11 @@ test('source fingerprints detect uncommitted Rust changes and ignore generated t
   const withWindowsSender = sourceFingerprint(f.rustRoot);
   f.write(path.join(f.rustRoot, 'crates/keepwork-mcp/src/personas/wechat_macos.m'), '// Mac WeChat adapter\n');
   assert.notEqual(sourceFingerprint(f.rustRoot), withWindowsSender, 'native Mac WeChat code is part of the runtime identity on all targets');
+    for (const asset of ['recognize.ps1', 'ch_PP-OCRv4_rec_winml.onnx', 'NOTICE.txt', 'LICENSE.txt']) {
+      const before = sourceFingerprint(f.rustRoot);
+      f.write(path.join(f.rustRoot, 'crates/keepwork-mcp/src/personas/ocr', asset), 'embedded resource');
+      assert.notEqual(sourceFingerprint(f.rustRoot), before, 'changes to ' + asset + ' require a rebuilt helper');
+    }
 });
 
 function treeBytes(directory) {

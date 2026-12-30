@@ -223,6 +223,32 @@ impl MessagingService {
         Ok(view)
     }
 
+    pub fn inbox_message_avatars(
+        self: &Arc<Self>,
+        owner: &str,
+        agent_id: &str,
+        id: &str,
+        conversation: &str,
+        before: i64,
+        before_id: Option<&str>,
+    ) -> Result<Value, MessageError> {
+        self.assert_agent_binding(owner, agent_id, id)?;
+        let Some((root, profile)) = self.dingtalk_avatar_scope(id) else {
+            return Ok(json!({}));
+        };
+        if conversation.is_empty() || before_id.is_some_and(|id| id.is_empty() || id.len() > 4096) {
+            return Err(MessageError::bad("无效的会话消息位置"));
+        }
+        let view = self.inbox_window(owner, agent_id, id, conversation, before, before_id)?;
+        Ok(Value::Object(self.dingtalk_message_avatars(
+            id,
+            &root,
+            &profile,
+            conversation,
+            &view,
+        )))
+    }
+
     pub async fn inbox_view(
         &self,
         owner: &str,
@@ -399,12 +425,16 @@ impl MessagingService {
                     "unread": unread,
                     "paused": paused.contains(key),
                 });
-                if channel == "dingtalk" && last["kind"] == "direct" {
-                    if let Some(url) = peer
-                        .and_then(|row| row["sender"].as_str())
-                        .and_then(|peer| {
-                            inner.dingtalk_avatars.get(&avatar_key(id, &root, &profile, peer))
-                        })
+                if channel == "dingtalk" {
+                    let cache_key = if last["kind"] == "direct" {
+                        peer.and_then(|row| row["sender"].as_str())
+                            .map(|peer| avatar_key(id, &root, &profile, peer))
+                    } else {
+                        Some(group_avatar_key(id, &root, &profile, key))
+                    };
+                    if let Some(url) = cache_key
+                        .as_ref()
+                        .and_then(|key| inner.dingtalk_avatars.get(key))
                         .and_then(|(url, _)| url.as_ref())
                     {
                         summary["avatarUrl"] = json!(url);

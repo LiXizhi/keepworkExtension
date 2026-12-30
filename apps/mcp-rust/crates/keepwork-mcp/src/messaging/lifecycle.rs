@@ -539,6 +539,7 @@ impl MessagingService {
             }
             if run.binding.channel == "dingtalk" {
                 view["inboxReadReceiptsVersion"] = json!(1);
+                view["inboxMessageAvatarsVersion"] = json!(1);
                 if agent_id == "default-persona" {
                     view["inboxCatchupVersion"] = json!(1);
                 }

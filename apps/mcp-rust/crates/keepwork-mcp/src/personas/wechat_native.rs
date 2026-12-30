@@ -2,6 +2,27 @@
 use super::PersonaError;
 use serde_json::Value;
 
+#[cfg(all(windows, not(target_vendor = "win7"), not(feature = "win7-compat")))]
+#[path = "ocr/mod.rs"]
+mod ocr;
+
+// Process-local control for comparing WeChat accessibility across window states.
+// Never let an HTTP caller downgrade an OCR grant to a UIA window grant.
+pub(super) fn uia_only() -> bool {
+    cfg!(windows) && std::env::var("KEEPWORK_WECHAT_UIA_ONLY").as_deref() == Ok("1")
+}
+
+pub(super) fn ocr_available() -> bool {
+    #[cfg(all(windows, not(target_vendor = "win7"), not(feature = "win7-compat")))]
+    {
+        !uia_only() && available() && ocr::available()
+    }
+    #[cfg(not(all(windows, not(target_vendor = "win7"), not(feature = "win7-compat"))))]
+    {
+        false
+    }
+}
+
 pub(super) fn available() -> bool {
     #[cfg(windows)]
     {
@@ -16,15 +37,22 @@ pub(super) fn available() -> bool {
     }
 }
 
+fn uses_ocr(input: &Value) -> bool {
+    input["window"]["ocrInboxVersion"] == 1
+        || input["offerOcrInbox"] == true
+        || matches!(input["action"].as_str(), Some("ocr-identify" | "ocr-search" | "ocr-fallback"))
+}
+
 pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
+    if uses_ocr(&input) && !ocr_available() {
+        return Err(PersonaError::unsupported("当前系统不支持内置微信文字识别"));
+    }
     #[cfg(windows)]
     if available() {
         return windows::request(input).await;
     }
     #[cfg(target_os="macos")]
     if available() { return mac::request(input).await; }
-    #[cfg(not(any(windows,target_os="macos")))]
-    let _ = input;
     Err(PersonaError::unsupported(
         "本机未提供可用的 Windows PowerShell 5.1 和微信窗口组件",
     ))
@@ -63,6 +91,7 @@ $answer=$dialog.Popup('是否解除此电脑上原分身的微信连接？原分
         "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);",
         "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);",
         "$packet=[Console]::In.ReadToEnd()|ConvertFrom-Json;",
+        "if ($packet.ocr) { . ([ScriptBlock]::Create($packet.ocr.script)) $packet.ocr.path };",
         "& ([ScriptBlock]::Create($packet.script)) $packet.request"
     );
     const PROBE: &str = r#"
@@ -170,7 +199,28 @@ try {
         Ok(bytes)
     }
 
+    fn uia_read_allowed(input: &Value) -> bool {
+        !uses_ocr(input) && matches!(input["action"].as_str(),
+            Some("select" | "read" | "directory" | "read-chat" | "observe-window"))
+    }
+
     pub(super) async fn request(mut input: Value) -> Result<Value, PersonaError> {
+        input["uiaOnly"] = json!(uia_only());
+        if input["uiaOnly"] == true {
+            if !uia_read_allowed(&input) {
+                return Err(PersonaError::unsupported("微信 UIA 只读诊断中，未执行此操作"));
+            }
+            if input["action"] == "select" {
+                for key in ["offerSessionSend", "offerTargetDraft", "offerImagePreview"] {
+                    input[key] = json!(false);
+                }
+            }
+        }
+        if uses_ocr(&input) {
+            // Never fall through to the UIA snapshot / notification shortcuts
+            // when the grant requires visual identity and recipient checks.
+            return request_script(&input).await;
+        }
         // The shared script opens a uniquely matched session row by exact name.
         if input["action"] == "open-private-chat" {
             input["action"] = json!("open-group-chat");
@@ -296,15 +346,21 @@ try {
 
     async fn request_script(input: &Value) -> Result<Value, PersonaError> {
         let action = input["action"].as_str().unwrap_or("");
+        let bundled = uses_ocr(input);
         let seconds = match action {
             "confirm-local-unbind" => 100,
+            "select" | "ocr-fallback" if bundled => 240,
+            "ocr-identify" | "read" if bundled => 45,
+            "ocr-search" => 60,
             "select" => 125,
             "discover" => 10,
             "fill-draft" => 75,
             "fill-target-draft" | "submit-target-text" | "read-visual-chat" => 30,
             "read" | "verify-row" => 18,
+            "directory" if input["window"]["unified"] == true => 165,
             "directory" => 125,
-            "read-chat" if input["rowKey"].is_string() => 125,
+            "read-chat" if bundled && input["includeHistory"] == true && input["background"] != true => 200,
+            "read-chat" if bundled || input["rowKey"].is_string() => 125,
             "read-chat" => 25,
             "observe-window" | "wake-window" | "open-group-chat" | "restore-group-chat"
             | "park-wechat-window" => 25,
@@ -321,11 +377,23 @@ try {
             WINDOW_FAILED
         };
         let script = if action == "confirm-local-unbind" { CONFIRM_UNBIND } else { SCRIPT };
-        let packet = serde_json::to_vec(&json!({"script":script,"request":input}))
+        let ocr = if bundled {
+            // Only the helper chooses the script and model; never deserialize
+            // either from a request field supplied by the client.
+            #[cfg(not(any(target_vendor = "win7", feature = "win7-compat")))]
+            {
+                super::ocr::packet().await?
+            }
+            #[cfg(any(target_vendor = "win7", feature = "win7-compat"))]
+            return Err(PersonaError::unsupported("当前系统不支持内置微信文字识别"));
+        } else {
+            Value::Null
+        };
+        let packet = serde_json::to_vec(&json!({"script":script,"request":input,"ocr":ocr}))
             .map_err(|_| PersonaError::bad(failure))?;
         let limit = if action == "directory" {
             8 * 1024 * 1024
-        } else if action == "read-chat" && input["includeHistory"] == true {
+        } else if action == "read-chat" && (bundled || input["includeHistory"] == true) {
             2 * 1024 * 1024
         } else {
             MAX_OUTPUT
@@ -341,7 +409,7 @@ try {
             })?
             .map_err(|error| {
                 let detail = error.to_string();
-                if detail.is_empty() || detail == "WeChat window helper exited" {
+                if bundled || detail.is_empty() || detail == "WeChat window helper exited" {
                     PersonaError::bad(failure)
                 } else {
                     PersonaError::bad(detail)
@@ -350,9 +418,16 @@ try {
         let mut response: Value =
             serde_json::from_slice(&bytes).map_err(|_| PersonaError::bad(failure))?;
         if response["ok"] != true {
-            return Err(PersonaError::bad(
-                response["error"].as_str().unwrap_or(failure),
-            ));
+            let mut error = PersonaError::bad(response["error"].as_str().unwrap_or(failure));
+            if bundled {
+                error.code = match response["code"].as_str() {
+                    Some("ocr-account") => Some("ocr-account"),
+                    Some("ocr-window") => Some("ocr-window"),
+                    Some("ocr-model") => Some("ocr-model"),
+                    _ => None,
+                };
+            }
+            return Err(error);
         }
         // The binding owner validates the grant, read snapshot or exact send receipt.
         response
@@ -365,6 +440,78 @@ try {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn uia_diagnostic_never_downgrades_an_ocr_grant_or_dispatches_a_write() {
+            for action in ["select", "read", "directory", "read-chat"] {
+                assert!(uia_read_allowed(&json!({"action":action})));
+                assert!(!uia_read_allowed(&json!({"action":action,"window":{"ocrInboxVersion":1}})));
+            }
+            for action in ["send", "fill-draft", "submit-target-text", "read-visual-chat", "ocr-identify", "other"] {
+                assert!(!uia_read_allowed(&json!({"action":action})));
+            }
+            assert!(!uia_read_allowed(&json!({"action":"select","offerOcrInbox":true})));
+        }
+
+        #[test]
+        fn routes_ocr_by_grant_or_explicit_action_only() {
+            for input in [
+                json!({"action":"ocr-identify"}),
+                json!({"action":"ocr-search"}),
+                json!({"action":"select","offerOcrInbox":true}),
+                json!({"action":"send","window":{"ocrInboxVersion":1}}),
+                json!({"action":"observe-chat","window":{"ocrInboxVersion":1}}),
+            ] {
+                assert!(uses_ocr(&input));
+            }
+            assert!(!uses_ocr(&json!({"action":"read-chat","window":{"chatReadVersion":1}})));
+            assert!(!uses_ocr(&json!({"action":"select","offerOcrInbox":false})));
+        }
+
+        #[cfg(not(any(target_vendor = "win7", feature = "win7-compat")))]
+        #[tokio::test]
+        #[ignore = "requires Windows ML, PowerShell 5.1 and Microsoft YaHei, no WeChat"]
+        async fn bundled_ocr_recognizes_synthetic_chat() {
+            let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let path = ocr::resources(&base).unwrap();
+            assert!(path.with_file_name("LICENSE.txt").is_file());
+            assert!(path.with_file_name("NOTICE.txt").is_file());
+            let script = r#"
+param($request)
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Drawing
+$bitmap=[Drawing.Bitmap]::new(760,230)
+$g=[Drawing.Graphics]::FromImage($bitmap)
+$font=[Drawing.Font]::new("Microsoft YaHei",28,0,2)
+$green=[Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(7,193,96))
+try {
+    $g.TextRenderingHint='AntiAliasGridFit'
+    $g.Clear([Drawing.Color]::White)
+    $g.DrawString('小明',$font,[Drawing.Brushes]::Black,16,12)
+    $g.DrawString('10:36',$font,[Drawing.Brushes]::Gray,530,12)
+    $g.DrawString('明天上午9点开会',$font,[Drawing.Brushes]::Black,16,60)
+    $g.FillRectangle([Drawing.Brushes]::Black,0,111,760,50)
+    $g.DrawString('科技研发群',$font,[Drawing.Brushes]::White,16,114)
+    $g.FillRectangle($green,0,161,760,69)
+    $g.DrawString('微信消息',$font,[Drawing.Brushes]::White,16,176)
+} finally { $g.Dispose(); $font.Dispose(); $green.Dispose() }
+try {
+    $lines=@(Read-BundledVisualWords $bitmap $true)
+    $words=@(Read-BundledVisualWords $bitmap $false)
+    @{lines=$lines; firstX=$words[0].BoundingRect.X; clockX=$words[2].BoundingRect.X;
+      lastY=$words[-1].BoundingRect.Y; certainty=$words[-1].Confidence} | ConvertTo-Json -Compress
+} finally { $bitmap.Dispose() }
+"#;
+            let packet = json!({"script":script,"request":{},"ocr":{"script":ocr::SCRIPT,"path":path}});
+            let result = exchange(serde_json::to_vec(&packet).unwrap(), MAX_OUTPUT).await;
+            std::fs::remove_dir_all(&base).unwrap();
+            let response: Value = serde_json::from_slice(&result.unwrap()).unwrap();
+            assert_eq!(response["lines"], json!(["小明 10:36", "明天上午9点开会", "科技研发群", "微信消息"]));
+            assert!(response["firstX"].as_f64().unwrap() < 30.0);
+            assert!(response["clockX"].as_f64().unwrap() > 520.0);
+            assert!(response["lastY"].as_f64().unwrap() > 170.0);
+            assert!(response["certainty"].as_f64().unwrap() > 0.8);
+        }
 
         #[tokio::test]
         async fn local_unbind_dialog_only_accepts_the_native_yes_result() {

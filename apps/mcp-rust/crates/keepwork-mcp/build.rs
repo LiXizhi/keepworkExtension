@@ -37,7 +37,10 @@ fn source_files(directory: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.expect("source entry").path();
         if path.is_dir() {
             source_files(&path, files);
-        } else if matches!(path.extension().and_then(|s| s.to_str()), Some("rs" | "m")) {
+        } else if matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("rs" | "m" | "ps1" | "onnx" | "txt")
+        ) {
             files.push(path);
         }
     }

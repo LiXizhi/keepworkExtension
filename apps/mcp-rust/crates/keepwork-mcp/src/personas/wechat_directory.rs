@@ -352,6 +352,24 @@ impl PersonaWechat {
         let result = op
             .call(packet, if send { UNKNOWN_SEND } else { CHANGED })
             .await;
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if (sync || action == "directory-read") && input["windowsUnifiedConnectVersion"] == 1
+            && result.as_ref().is_ok_and(|v| v["uiaUnavailable"] == true && v["expired"] != true)
+        {
+            let window = {
+                let state = self.lock();
+                let b = Self::authorized_window(&state, owner, id)?;
+                if input["directoryId"] != b.directory.id || !state.pending.as_ref().is_some_and(|p| p.cancel.is_some()) {
+                    return Err(PersonaError::bad(CHANGED));
+                }
+                b.window.clone()
+            };
+            // UIA and OCR row keys are different. Never carry a recipient across modes.
+            let mut view = self.activate_fallback(&mut op, owner, id, &window).await?;
+            view["windowsReadMethodChanged"] = json!(true);
+            view["windowsNotice"] = json!("微信控件无法恢复，已切换到本机 OCR。请在新列表中重新选择会话。");
+            return Ok(view);
+        }
         let mut state = self.lock();
         let b = state
             .binding

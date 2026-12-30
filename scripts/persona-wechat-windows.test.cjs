@@ -263,6 +263,10 @@ test('Windows directory scans overlapping screens without opening chats and rest
                 [WxWindow]::interrupted=$true
                 throw 'scan-user'
             }
+            if ($script:pos -eq 8 -and $direction -lt 0 -and $script:missRestore) {
+                $script:missRestore=$false
+                return Get-WxPage $grant
+            }
             if(!$script:blocked){$script:pos=[Math]::Max(0,[Math]::Min(8,($script:pos+$script:step*$direction)))}
             Get-WxPage $grant
         }
@@ -278,6 +282,10 @@ test('Windows directory scans overlapping screens without opening chats and rest
         $script:pos=4
         $result=Read-WxDirectory @{} $null
         if(!$result.complete -or !$result.restored -or $script:pos -ne 4 -or $result.rows.Count -ne 12){throw "Unexpected scan: $($result|ConvertTo-Json -Compress -Depth 3)"}
+        $script:missRestore=$true
+        $retried=Read-WxDirectory @{unified=$true} $null
+        if(!$retried.complete -or !$retried.restored -or $retried.rows.Count -ne 12 -or !$retried.notice){ throw 'Missing bounded rescan' }
+        $script:pos=4
         $script:blocked=$true
         if((Read-WxDirectory @{} $null).complete){throw 'Blocked window was reported as complete'}
         $script:blocked=$false

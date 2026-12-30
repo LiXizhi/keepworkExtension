@@ -123,6 +123,8 @@ impl Fixture {
         let target = mock.clone();
         let service = Arc::new(PersonaWechat {
             mac:false,
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            inbox_gate: Default::default(),
             #[cfg(windows)]
             unbind_prompt: Default::default(),
             #[cfg(any(target_os="macos", all(windows, not(target_vendor = "win7"))))]

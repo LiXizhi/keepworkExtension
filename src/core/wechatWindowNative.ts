@@ -1,6 +1,5 @@
 // Static Windows helper resource; concatenated in wechatWindowScript without editing its contents.
-export const wechatWindowNative = String.raw`
-param($request)
+export const wechatWindowNative = String.raw`param($request)
 $ErrorActionPreference = 'Stop'
 # Add-Type compiles a temporary assembly. A low-integrity helper cannot write
 # the normal Temp directory, so keep that compilation under LocalLow.
@@ -311,10 +310,303 @@ public static class WxWindow {
     return Fingerprint(b,new Rectangle(79,101+65*i,22,22));
   }
   [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
+  public static string InboxCaptureError;
+  public static bool InboxNeedsForeground;
+  static bool VisibleInboxClient(IntPtr h,int pid,Rect r,Point origin,bool profile) {
+    if(WindowProcess(GetForegroundWindow())!=pid || WindowProcess(h)!=pid ||
+        !IsWindowVisible(h) || IsIconic(h))return false;
+    Point p=new Point();
+    if(!ClientToScreen(h,ref p) || p.X!=origin.X || p.Y!=origin.Y)return false;
+    // Keepwork's click-through desktop pet can have a transparent full-screen
+    // surface. Its bounding box alone cannot establish occlusion. Check the
+    // actual hit targets. All pixels are still read from GetDC(h), never the
+    // screen, so even an intervening overlay cannot supply another app's text.
+    // The Qt profile has a transparent shadow. Its outer pixels hit the
+    // main window. Check the card interior, never capture the desktop.
+    int inset=profile ? (int)Math.Ceiling(32*GetDpiForWindow(h)/96.0) : 12;
+    if(profile && (r.Right<inset*3 || r.Bottom<inset*3))return false;
+    int end=profile ? inset : 8;
+    int step=profile ? 24 : 32;
+    for(int y=inset;y<r.Bottom-end;y+=step)for(int x=inset;x<r.Right-end;x+=step) {
+      var hit=WindowFromPhysicalPoint(new Point{ X=p.X+x, Y=p.Y+y });
+      if(hit==IntPtr.Zero || GetAncestor(hit,2)!=h || WindowProcess(hit)!=pid)return false;
+    }
+    return true;
+  }
+  public static bool InboxHasContent(Bitmap b) {
+    var first=b.GetPixel(0,0);
+    for(int y=4;y<b.Height;y+=13)for(int x=4;x<b.Width;x+=13)
+      if(!Similar(first,b.GetPixel(x,y)))return true;
+    return false;
+  }
+  // OCR inbox reads only the selected, signed client's own surface. Coordinates
+  // retained between calls are always logical client pixels at 96 DPI.
+  public static Bitmap InboxBitmap(IntPtr h,int pid,bool popup=false,bool profile=false) {
+    InboxNeedsForeground=false;
+    InboxCaptureError="ocr-window-state";
+    if(!IsWindowVisible(h) || IsIconic(h) || WindowProcess(h)!=pid || (!popup && !OwnsMainHandle(h,pid)))return null;
+    var previous=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
+    try {
+      uint affinity;
+      if(GetWindowDisplayAffinity(h,out affinity) && affinity!=0){InboxCaptureError="ocr-protected";return null;}
+      Rect r; double scale=GetDpiForWindow(h)/96.0;
+      InboxCaptureError="ocr-size";
+      if(scale<1 || scale>3 || !GetClientRect(h,out r) || r.Right<(popup?125:600)*scale ||
+          r.Bottom<(popup?60:350)*scale || (long)r.Right*r.Bottom>20000000)return null;
+      Point origin=new Point();
+      if(!ClientToScreen(h,ref origin))return null;
+      InboxCaptureError="ocr-capture";
+      // Qt can ignore PW_RENDERFULLCONTENT, or return success without painting.
+      // Try client-only repaint, then the visible client's own DC. Never use
+      // desktop capture or a DC belonging to a different process.
+      foreach(uint flags in new uint[]{3,1,0})
+      using(var raw=new Bitmap(r.Right,r.Bottom,PixelFormat.Format32bppRgb)) {
+        if(flags==0 && !VisibleInboxClient(h,pid,r,origin,popup && profile)) {
+          Thread.Sleep(180);
+          if(!VisibleInboxClient(h,pid,r,origin,popup && profile)){InboxCaptureError="ocr-covered";return null;}
+        }
+        using(var graphics=Graphics.FromImage(raw)) {
+          var dc=graphics.GetHdc();
+          try {
+            if(flags!=0) {
+              if(!PrintWindow(h,dc,flags))continue;
+            } else {
+              var src=GetDC(h);
+              if(src==IntPtr.Zero)return null;
+              try { if(!BitBlt(dc,0,0,r.Right,r.Bottom,src,0,0,0x00cc0020))return null; }
+              finally { ReleaseDC(h,src); }
+            }
+          } finally { graphics.ReleaseHdc(dc); }
+        }
+        Rect after;
+        if(!IsWindowVisible(h) || IsIconic(h) || WindowProcess(h)!=pid || !GetClientRect(h,out after) ||
+            after.Right!=r.Right || after.Bottom!=r.Bottom || GetDpiForWindow(h)/96.0!=scale ||
+            (!popup && !OwnsMainHandle(h,pid)) || (flags==0 && !VisibleInboxClient(h,pid,r,origin,popup && profile)))return null;
+        if(!InboxHasContent(raw))continue;
+        InboxNeedsForeground=flags==0;
+        InboxCaptureError=null;
+        return new Bitmap(raw,(int)(r.Right/scale),(int)(r.Bottom/scale));
+      }
+      return null;
+    } finally { if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous); }
+  }
+  public static bool InboxWheel(IntPtr h,int pid,int x,int y,int units) {
+    if(!OwnsMainHandle(h,pid) || !IsWindowVisible(h) || IsIconic(h) || WxTyping.Blocked())return false;
+    var previous=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
+    try {
+      double scale=GetDpiForWindow(h)/96.0;
+      var p=new Point{X=(int)(x*scale),Y=(int)(y*scale)};
+      return ClientToScreen(h,ref p) && WheelList(h,p.X,p.Y,units);
+    } finally { if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous); }
+  }
+  // WeChat 4.2 can acknowledge WM_MOUSEWHEEL without scrolling. For a visible
+  // client which already requires focus, issue one bounded wheel event, never a click.
+  // Recheck the client point before dispatch and yield to a moving pointer.
+  public static bool InboxInputRejected;
+  public static bool VisibleInboxWheel(IntPtr h,int pid,int x,int y,int units,uint serial) {
+    InboxInputRejected=false;
+    Point p,previous,current,check;
+    if((units!=-120 && units!=120) || !DraftPoint(h,pid,x,y,out p) ||
+       !GetPhysicalCursorPos(out previous) || !Uninterrupted(h,pid,serial) ||
+       WxTyping.Blocked() || !SetPhysicalCursorPos(p.X,p.Y))return false;
+    try {
+      if(!GetPhysicalCursorPos(out current) || current.X!=p.X || current.Y!=p.Y ||
+         !DraftPoint(h,pid,x,y,out check) || check.X!=p.X || check.Y!=p.Y ||
+         !Uninterrupted(h,pid,serial) || WxTyping.Blocked())return false;
+      var wheel=new Input{data=new InputData{mouse=new MouseInput{flags=0x0800u,data=unchecked((uint)-units)}}};
+      InboxInputRejected=SendInput(1,new[]{wheel},Marshal.SizeOf(typeof(Input)))!=1;
+      return !InboxInputRejected;
+    } finally {
+      if(GetPhysicalCursorPos(out current) && current.X==p.X && current.Y==p.Y)
+        SetPhysicalCursorPos(previous.X,previous.Y);
+    }
+  }
+  // Never send a keystroke to a chat to drive search. Insert only printable
+  // characters into the verified search field. No Enter and no clipboard.
+  public static bool SearchText(IntPtr h,int pid,string query,uint tick) {
+    if(!Uninterrupted(h,pid,tick) || query.Length==0 || query.Length>200)return false;
+    var keys=new List<Input>();
+    foreach(char c in query) {
+      if(char.IsControl(c))return false;
+      foreach(uint flags in new uint[]{4,6})
+        keys.Add(new Input{type=1,data=new InputData{key=new KeyInput{scan=c,flags=flags}}});
+    }
+    return Uninterrupted(h,pid,tick) && SendInput((uint)keys.Count,keys.ToArray(),Marshal.SizeOf(typeof(Input)))==keys.Count;
+  }
+  public static bool CloseInboxPopup(IntPtr h,int pid,uint tick) {
+    if(!SearchHasForeground(h,pid) || InputTick()!=tick || WxTyping.Blocked() || !DraftPalette.Quiet())return false;
+    return SendInput(2,new[]{Key(27,false),Key(27,true)},Marshal.SizeOf(typeof(Input)))==2;
+  }
+  public static IntPtr InboxPopup(IntPtr main,int pid,bool search) {
+    if(!OwnsMainHandle(main,pid))return IntPtr.Zero;
+    IntPtr match=IntPtr.Zero;
+    Rect origin;
+    if(!GetWindowRect(main,out origin))return match;
+    double dpi=GetDpiForWindow(main)/96.0;
+    EnumWindows(delegate(IntPtr h,IntPtr data) {
+      if(h==main || WindowProcess(h)!=pid || !IsWindowVisible(h) || IsIconic(h))return true;
+      Rect r;
+      if(!GetWindowRect(h,out r) || r.Left<origin.Left-40*dpi || r.Left>origin.Left+140*dpi ||
+          r.Top<origin.Top-60*dpi || r.Top>origin.Top+160*dpi || r.Right-r.Left>640*dpi ||
+          r.Right-r.Left<150*dpi || r.Bottom-r.Top<90*dpi)return true;
+      bool ownCard=!search && Math.Abs((r.Left-origin.Left)/dpi-33)<10 && Math.Abs((r.Top-origin.Top)/dpi-19)<18 &&
+        Math.Abs((r.Right-r.Left)/dpi-328)<12 && Math.Abs((r.Bottom-r.Top)/dpi-320)<26;
+      if(!ownCard && GetAncestor(h,3)!=main && !System.Text.RegularExpressions.Regex.IsMatch(ClassName(h),
+          @"^(Qt\d+QWindow(Tool|Popup)|mmui::(Profile|Contact|User|Search))"))return true;
+      if(search && !IsSearchWindow(h,main,pid))return true;
+      if(match!=IntPtr.Zero){match=IntPtr.Zero;return false;}
+      match=h;return true;
+    },IntPtr.Zero);
+    return match;
+  }
+  public static bool OpenInboxSearchResult(IntPtr h,int pid,IntPtr popup,int x,int y,uint serial) {
+    if(h==popup)return FocusDraft(h,pid,serial,x,y);
+    if(!SearchHasForeground(h,pid) || InboxPopup(h,pid,true)!=popup || InputTick()!=serial)return false;
+    var previous=SetThreadDpiAwarenessContext(new IntPtr(-4));
+    try {
+      double scale=GetDpiForWindow(popup)/96.0;
+      var p=new Point{X=(int)(x*scale),Y=(int)(y*scale)};
+      return ClientToScreen(popup,ref p) && GetAncestor(WindowFromPhysicalPoint(p),2)==popup &&
+        serial==InputTick() && ClickVerifiedClient(h,pid,p.X,p.Y,true)==1;
+    } finally {if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous);}
+  }
+  // The Windows 4.2 sidebar has moved the avatar down by about 15 logical
+  // pixels. Locate its vertical extent before sampling or clicking. Never
+  // search down into the chat / contacts buttons or guess a missing avatar.
+  public static int OwnAvatarY(Bitmap b) {
+    if(b==null || b.Width<600 || b.Height<350)return 0;
+    int first=-1,last=-1;
+    for(int y=23;y<=84;y++) {
+      int ink=0;
+      var bg=b.GetPixel(7,y);
+      for(int x=20;x<=42;x+=2)if(!Similar(bg,b.GetPixel(x,y)))ink++;
+      if(ink<5)continue;
+      if(first<0)first=y;
+      last=y;
+    }
+    int center=(first+last+1)/2;
+    if(last-first<26 || last-first>41 || center<41 || center>65)return 0;
+    int interior=0;
+    for(int y=center-10;y<center+10;y+=2)for(int x=22;x<42;x+=2)
+      if(!Similar(b.GetPixel(7,y),b.GetPixel(x,y)))interior++;
+    return interior>=45 ? center : 0;
+  }
+  public static string OwnAvatar(Bitmap b) {
+    int y=OwnAvatarY(b);
+    return y==0 ? null : Fingerprint(b,new Rectangle(22,y-10,20,20));
+  }
+  public static int InboxEdge(Bitmap b) {
+    if(b==null || b.Width<600 || b.Height<350)return 0;
+    var panel=b.GetPixel(66,74);
+    if(Similar(panel,b.GetPixel(55,74)) || !Similar(panel,b.GetPixel(66,40)) ||
+       Similar(panel,b.GetPixel(135,48)) || !Similar(panel,b.GetPixel(135,72)))return 0;
+    int edge=70;
+    while(edge<b.Width && Similar(panel,b.GetPixel(edge,74)))edge++;
+    // With no open conversation the right pane can share the list color.
+    // In that case require a continuous vertical separator at the same x.
+    return edge>=230 && b.Width-edge>=310 &&
+      (!Similar(panel,b.GetPixel(edge+3,38)) ||
+        (!Similar(panel,b.GetPixel(edge,40)) && !Similar(panel,b.GetPixel(edge,60)))) &&
+      Similar(panel,b.GetPixel(edge-6,55)) && !Similar(panel,b.GetPixel(edge-65,48)) ? edge : 0;
+  }
+  public sealed class InboxRow {
+    public int X,Y;
+    public string Anchor;
+    public bool Selected,Unread,Pinned;
+  }
+  // Anchor each row on the avatar run instead of rounding scroll offsets to
+  // multiples of 65. Partial rows reappear in full on the overlapping page.
+  public static List<InboxRow> InboxRows(Bitmap b,int left,int top,int edge,bool search=false) {
+    var result=new List<InboxRow>();
+    if(b==null || left<0 || edge-left<125 || edge>b.Width)return result;
+    int first=0,gap=0,cx=left+28;
+    var header=b.GetPixel(left+3,Math.Max(0,top-6));
+    for(int y=top;y<b.Height;y++) {
+      int ink=0;
+      var bg=b.GetPixel(left+3,y);
+      for(int x=cx-12;x<cx+12;x+=2)if(!Similar(bg,b.GetPixel(x,y)))ink++;
+      if(ink>=5){if(first==0)first=y;gap=0;continue;}
+      if(first==0 || ++gap<3)continue;
+      int height=y-gap+1-first,cy=first+height/2;
+      first=gap=0;
+      if(height<(search?23:27) || height>51 || cy<top+(search?16:25) || cy+22>=b.Height)continue;
+      bg=b.GetPixel(left+3,cy);
+      bool selected=Highlight(bg) && Highlight(b.GetPixel(edge-10,cy));
+      int red=0;
+      for(int x=cx+11;x<cx+33;x++)for(int yy=cy-27;yy<cy-7;yy++){
+        if(yy<top || (x<cx+19 && yy>cy-19))continue;
+        var c=b.GetPixel(x,yy);
+        if(c.R>190 && c.R-c.G>100 && c.R-c.B>80)red++;
+      }
+      result.Add(new InboxRow{X=cx,Y=cy,Anchor=Fingerprint(b,new Rectangle(cx-11,cy-11,22,22)),
+        Selected=selected,Unread=red>24,Pinned=!selected && bg.R+4<header.R && Similar(bg,b.GetPixel(edge-10,cy))});
+    }
+    return result;
+  }
+  public static Bitmap InboxCrop(Bitmap image,int x,int y,int width,int height,int zoom=2) {
+    if(image==null || x<0 || y<0 || width<1 || height<1 || x+width>image.Width || y+height>image.Height)return null;
+    using(var part=image.Clone(new Rectangle(x,y,width,height),PixelFormat.Format32bppRgb))
+      return new Bitmap(part,width*zoom,height*zoom);
+  }
+  public static string InboxStamp(Bitmap image,int x,int y,int width,int height) {
+    return Fingerprint(image,new Rectangle(x,y,width,height));
+  }
+  public static string InboxKey(string name,string avatar) {
+    using(var digest=System.Security.Cryptography.SHA256.Create())
+      return "ocr-"+BitConverter.ToString(digest.ComputeHash(Encoding.UTF8.GetBytes(name+"\0"+avatar))).Replace("-","");
+  }
+  public static DraftFrame InspectInbox(Bitmap b,string anchor,bool title,bool history,bool readOnly=false,bool capture=false) {
+    if(b==null)return null;
+    int edge=InboxEdge(b);
+    if(edge==0)return null;
+    var frame=new DraftFrame{ChatLeft=edge};
+    foreach(var row in InboxRows(b,62,80,edge)) {
+      if(!row.Selected || row.Anchor!=anchor)continue;
+      if(frame.Selected)return null;
+      frame.Selected=true;frame.RowY=row.Y;
+    }
+    if(!frame.Selected)return null;
+    frame.AccountAvatar=OwnAvatar(b);
+    FillDraft(b,frame,title,history,readOnly);
+    if(capture && readOnly && frame.ChatStamp!=null)frame.Strip=new InboxStrip(b,frame);
+    return frame;
+  }
+  // Preserve only a losslessly round-trippable plain-text clipboard. Do not
+  // touch later copies, rich clipboard data, or a different app's selection.
+  public sealed class InboxClipboard {
+    string original;
+    uint sequence;
+    public static InboxClipboard Capture() {
+      try {
+        var current=GetClipboardSequenceNumber();
+        var data=System.Windows.Forms.Clipboard.GetDataObject();
+        if(data==null || !data.GetDataPresent("UnicodeText",false))return null;
+        foreach(var format in data.GetFormats(false))
+          if(format!="UnicodeText" && format!="Text" && format!="OEMText" && format!="Locale" && format!="System.String")return null;
+        var text=data.GetData("UnicodeText",false) as string;
+        if(String.IsNullOrEmpty(text) || text.Length>1048576 || GetClipboardSequenceNumber()!=current)return null;
+        return new InboxClipboard{original=text,sequence=current};
+      } catch {return null;}
+    }
+    public void Restore(int pid,string sent,uint tick) {
+      try {
+        uint now=GetClipboardSequenceNumber();
+        if(now==sequence || tick!=InputTick())return;
+        int owner=WindowProcess(GetClipboardOwner());
+        if(owner!=pid && owner!=System.Diagnostics.Process.GetCurrentProcess().Id)return;
+        var text=System.Windows.Forms.Clipboard.GetText(System.Windows.Forms.TextDataFormat.UnicodeText);
+        if(!String.Equals(text.Replace("\r\n","\n"),sent.Replace("\r\n","\n"),StringComparison.Ordinal) ||
+            tick!=InputTick() || now!=GetClipboardSequenceNumber())return;
+        System.Windows.Forms.Clipboard.SetText(original,System.Windows.Forms.TextDataFormat.UnicodeText);
+      } catch { } finally {original=null;}
+    }
+  }
   public static uint LastInteraction() { return InputTick(); }
   public sealed class DraftFrame {
+    public InboxStrip Strip;
     public bool Selected,Empty,SendReady;
     public int RowY,EditorX,EditorY,SendX,SendY;
+    public string AccountAvatar;
     public int ChatLeft,EditorTop;
     public string ChatStamp;
     public bool AtTail;
@@ -387,27 +679,167 @@ public static class WxWindow {
     using(var part=b.Clone(text,PixelFormat.Format32bppRgb))
       return new Bitmap(part,text.Width*3,text.Height*3);
   }
+  // Only the verified transcript rectangle, never the sidebar or the editor.
+  // Row signatures establish a vertical displacement even when a tall bubble
+  // is clipped in both viewports. Uniform rows are not matching evidence.
+  public sealed class InboxStrip {
+    public readonly int Width,Height;
+    public readonly int[] Pixels;
+    readonly uint[] lines;
+    public InboxStrip(Bitmap b,DraftFrame f) {
+      Width=b.Width-f.ChatLeft;
+      Height=f.EditorTop-82;
+      Pixels=new int[Width*Height];
+      lines=new uint[Height];
+      var data=b.LockBits(new Rectangle(f.ChatLeft,82,Width,Height),ImageLockMode.ReadOnly,PixelFormat.Format32bppRgb);
+      try {
+        for(int y=0;y<Height;y++) {
+          int start=y*Width;
+          Marshal.Copy(IntPtr.Add(data.Scan0,y*data.Stride),Pixels,start,Width);
+          int ink=0, bg=(Pixels[start+8]>>8)&255;
+          uint hash=2166136261u;
+          for(int x=14;x<Width-16;x+=3) {
+            int c=Pixels[start+x]&0xffffff;
+            if(Math.Abs(((c>>8)&255)-bg)>30)ink++;
+            hash=unchecked((hash^(uint)c)*16777619u);
+          }
+          if(ink>=3)lines[y]=hash;
+        }
+      } finally { b.UnlockBits(data); }
+    }
+    public int OffsetTo(InboxStrip older) {
+      if(older==null || older.Width!=Width || older.Height!=Height)return -1;
+      int found=-1,first=-1,best=0,second=0;
+      for(int shift=0;shift<=Height-Math.Max(64,Height/4);shift++) {
+        int valid=0,match=0;
+        for(int y=6;y<Height-shift-7;y++) {
+          uint a=lines[y],b=older.lines[y+shift];
+          if(a==0 && b==0)continue;
+          valid++;
+          if(a!=0 && a==b)match++;
+        }
+        if(match<16 || match*4<valid*3)continue;
+        // Edges of a flat-colored avatar can also match one pixel to
+        // either side. Require a distinct peak, reject separated peaks.
+        if(first<0)first=shift;
+        if(shift-first>6)return -1;
+        int score=match*1000/valid;
+        if(score>best){second=best;best=score;found=shift;}
+        else if(score>second)second=score;
+      }
+      return best-second>=30 ? found : -1;
+    }
+  }
+  // Keep one viewport plus only the new rows of each overlap. Decode once
+  // after restoring WeChat. No copies are persisted, even on interruption.
+  public sealed class InboxTranscript {
+    InboxStrip last;
+    readonly List<int[]> strips=new List<int[]>();
+    public int Height;
+    public InboxTranscript(InboxStrip latest) {
+      last=latest;
+      Height=latest.Height;
+      strips.Add(latest.Pixels);
+    }
+    public int Add(InboxStrip older) {
+      int dy=last.OffsetTo(older);
+      if(dy<=0)return dy;
+      if((long)(Height+dy)*last.Width>24000000 || Height+dy>30000)return -1;
+      var rows=new int[dy*last.Width];
+      Array.Copy(older.Pixels,rows,rows.Length);
+      // Splice inside the verified overlap, away from the viewport edge.
+      int inset=Math.Min(16,dy)*last.Width;
+      var prior=strips[strips.Count-1];
+      Array.Copy(older.Pixels,rows.Length,prior,0,Math.Min(inset,prior.Length));
+      strips.Add(rows);
+      Height+=dy;
+      last=older;
+      return dy;
+    }
+    public DraftFrame Segment(bool countOnly) {
+      var frame=new DraftFrame{ChatLeft=0,EditorTop=Height+82,AccountAvatar="verified"};
+      using(var b=new Bitmap(last.Width,Height+82,PixelFormat.Format32bppRgb)) {
+        var data=b.LockBits(new Rectangle(0,82,last.Width,Height),ImageLockMode.WriteOnly,PixelFormat.Format32bppRgb);
+        try {
+          if(data.Stride!=last.Width*4)throw new InvalidOperationException();
+          int offset=0;
+          for(int i=strips.Count-1;i>=0;i--) {
+            Marshal.Copy(strips[i],0,IntPtr.Add(data.Scan0,offset),strips[i].Length);
+            offset+=strips[i].Length*4;
+          }
+        } finally { b.UnlockBits(data); }
+        ChatRegions(b,frame,true,countOnly);
+      }
+      return frame;
+    }
+  }
   public sealed class ChatBubble {
     public string Direction,Id;
-    public Bitmap Image;
-    public int Top,Bottom;
+    public Bitmap Image,SenderImage;
+    public int Top,Bottom,Left;
+    public bool Failed;
   }
-  static bool Paper(Color c,bool outgoing) {
-    return outgoing ? c.G>=235 && c.R>=128 && c.R<=185 && c.B>=120 && c.B<=185 :
-      c.R>=254 && c.G>=254 && c.B>=254;
+  // A group sender sits above the white bubble. Media with a visible avatar
+  // but no text bubble is represented by a placeholder, never OCR of a photo.
+  static void InboxMessageDetails(Bitmap b,DraftFrame frame,bool countOnly) {
+    int edge=frame.ChatLeft,w=b.Width,end=frame.EditorTop;
+    foreach(bool outgoing in new[]{false,true}) {
+      int x=outgoing?w-58:edge+22;
+      int first=0,gap=0;
+      for(int y=82;y<end;y++) {
+        int ink=0;
+        var bg=b.GetPixel(edge+7,y);
+        for(int j=x;j<x+28;j+=2)if(!Similar(bg,b.GetPixel(j,y)))ink++;
+        if(ink>5){if(first==0)first=y;gap=0;continue;}
+        if(first==0 || ++gap<3)continue;
+        int at=first,height=y-gap+1-first;
+        first=gap=0;
+        if(at<=82 || height<26 || height>46 || at+40>=end)continue;
+        var avatar=Fingerprint(b,new Rectangle(x+3,at+5,20,20));
+        var item=frame.Bubbles.Find(delegate(ChatBubble c) {
+          return c.Direction==(outgoing?"out":"in") && c.Top>=at-6 && c.Top<=at+26;
+        });
+        if(item!=null) {
+          item.Id=avatar+"/"+item.Id;
+          if(!countOnly && !outgoing && item.Top-at>=13)
+            item.SenderImage=InboxCrop(b,edge+67,at-1,Math.Min(260,w-edge-155),item.Top-at,2);
+          if(outgoing) {
+            int red=0;
+            for(int j=Math.Max(edge+55,item.Left-34);j<item.Left-2;j++)
+              for(int yy=item.Top;yy<item.Bottom;yy++){
+                var color=b.GetPixel(j,yy);
+                if(color.R>185 && color.R-color.G>95 && color.R-color.B>80)red++;
+              }
+            item.Failed=red>=20;
+          }
+          continue;
+        }
+        int left=outgoing?w-124:edge+70,marks=0;
+        for(int i=left;i<left+44;i+=2)for(int j=at+10;j<at+38;j+=2)
+          if(!Similar(bg,b.GetPixel(i,j)))marks++;
+        if(marks>32) frame.Bubbles.Add(new ChatBubble{Top=at,Bottom=at+height,
+          Id=avatar+"/"+Fingerprint(b,new Rectangle(left,at+10,44,28)),Direction=outgoing?"out":"in"});
+      }
+    }
+  }
+  static bool Paper(Color c,bool outgoing,bool gray=false) {
+    if(outgoing)return c.G>=235 && c.R>=128 && c.R<=185 && c.B>=120 && c.B<=185;
+    if(gray)return c.R>=228 && c.R<=243 && Math.Abs(c.G-c.R)<=4 && Math.Abs(c.B-c.R)<=5;
+    return c.R>=254 && c.G>=254 && c.B>=254;
   }
   // Identify full, avatar-aligned text bubbles, not arbitrary text from the
   // window. Require the bottom bubble to sit just above the editor for replies.
-  public static void ChatRegions(Bitmap b,DraftFrame frame) {
+  public static void ChatRegions(Bitmap b,DraftFrame frame,bool readOnly=false,bool countOnly=false) {
     int edge=frame.ChatLeft,w=b.Width,end=frame.EditorTop;
     frame.Bubbles=new List<ChatBubble>();
     if(end<160)return;
     foreach(bool outgoing in new[]{false,true}) {
-      int x=outgoing?w-80:edge+72, step=outgoing?-1:1;
+      int x=outgoing?w-(readOnly?83:80):edge+72, step=outgoing?-1:1;
+      bool gray=!outgoing && frame.AccountAvatar!=null && b.GetPixel(edge+7,90).R>=248;
       for(int y=82;y<end-26;y++) {
-        if(!Paper(b.GetPixel(x,y),outgoing))continue;
+        if(!Paper(b.GetPixel(x,y),outgoing,gray))continue;
         int top=y;
-        while(y<end && Paper(b.GetPixel(x,y),outgoing))y++;
+        while(y<end && Paper(b.GetPixel(x,y),outgoing,gray))y++;
         int height=y-top;
         if(top==82 || height<30 || height>280 || y>=end-3)continue;
         int avatar=outgoing?w-58:edge+22, contrast=0;
@@ -416,19 +848,30 @@ public static class WxWindow {
             if(!Similar(b.GetPixel(xx,yy),b.GetPixel(edge+7,top+10)))contrast++;
         if(contrast<12)continue;
         int width=0;
-        while(width<w-edge-145 && Paper(b.GetPixel(x+step*width,top+6),outgoing))width++;
+        while(width<w-edge-145 && Paper(b.GetPixel(x+step*width,top+6),outgoing,gray))width++;
         if(width<19 || width>=w-edge-145)continue;
         int left=outgoing?x-width+1:x;
         var area=new Rectangle(left,top+4,width,height-8);
-        var item=new ChatBubble{Top=top,Bottom=y,Direction=outgoing?"out":"in",Id=Fingerprint(b,area)};
+        if(countOnly) {
+          frame.Bubbles.Add(new ChatBubble{Top=top,Bottom=y,Left=left,Direction=outgoing?"out":"in"});
+          continue;
+        }
+        var item=new ChatBubble{Top=top,Bottom=y,Left=left,Direction=outgoing?"out":"in",Id=Fingerprint(b,area)};
         using(var part=b.Clone(area,PixelFormat.Format32bppRgb)){
           // Colorful cards, stickers and images are not reliable text evidence.
-          int colors=0;
+          int colors=0,background=0,ink=0,samples=0;
           for(int i=0;i<width;i+=2)for(int j=0;j<area.Height;j+=2){
             var c=part.GetPixel(i,j);
-            if(!Paper(c,outgoing) && (c.R>c.G+28 || c.B>c.G+28))colors++;
+            samples++;
+            if(Paper(c,outgoing,gray))background++;
+            else if(c.R>c.G+28 || c.B>c.G+28)colors++;
+            else if(c.R<125 && c.G<125 && c.B<125)ink++;
           }
-          if(colors<8){
+          // One inline emoji is enough to exceed the old eight-pixel cutoff.
+          // Require neutral lettering on predominantly uniform bubble paper.
+          // Never use this looser classification to confirm a send receipt.
+          bool mixedText=readOnly && background*2>samples && colors*4<samples && ink>=8;
+          if(colors<8 || mixedText){
             double zoom=Math.Min(3,2400.0/width);
             item.Image=new Bitmap(part,(int)(width*zoom),(int)(area.Height*zoom));
           }
@@ -436,6 +879,7 @@ public static class WxWindow {
         frame.Bubbles.Add(item);
       }
     }
+    if(frame.AccountAvatar!=null)InboxMessageDetails(b,frame,countOnly);
     frame.Bubbles.Sort((a,c)=>a.Top.CompareTo(c.Top));
     if(frame.Bubbles.Count>0){
       int gap=end-frame.Bubbles[frame.Bubbles.Count-1].Bottom;
@@ -462,19 +906,45 @@ public static class WxWindow {
     }
     if(frame.RowY==0)return null;
     if(!frame.Selected)return frame;
+    return FillDraft(b,frame,title,history);
+  }
+  // Reading only needs a verified boundary, independent of send-button state.
+  // Require the full top rule of the rounded editor and the bottom toolbar.
+  static int TranscriptBoundary(Bitmap b,int edge) {
+    int w=b.Width,h=b.Height,icons=0;
+    var bg=b.GetPixel(edge+16,h-66);
+    if(bg.R<225 || !Similar(bg,b.GetPixel(w-20,h-66)))return 0;
+    for(int y=h-49;y<h-20;y++)for(int x=edge+18;x<edge+150;x++)
+      if(b.GetPixel(x,y).G<bg.G-40)icons++;
+    if(icons<65)return 0;
+    for(int y=h-110;y>Math.Max(160,h-420);y--) {
+      var rule=b.GetPixel(edge+25,y);
+      if(rule.G<195 || rule.G>bg.G-5 || Math.Abs(rule.R-rule.G)>7)continue;
+      int x=edge+25;
+      for(;x<w-25;x+=7)if(!Similar(rule,b.GetPixel(x,y)) || !Similar(bg,b.GetPixel(x,y+4)))break;
+      if(x>=w-25)return y;
+    }
+    return 0;
+  }
+  static DraftFrame FillDraft(Bitmap b,DraftFrame frame,bool title,bool history,bool readOnly=false) {
+    int w=b.Width,h=b.Height,edge=frame.ChatLeft;
     var area=new Rectangle(edge+10,38,Math.Min(600,w-edge-150),31);
     frame.Heading=Fingerprint(b,area);
     frame.Empty=EmptyEditor(b,edge,frame);
+    if(readOnly && frame.EditorTop==0)frame.EditorTop=TranscriptBoundary(b,edge);
     if(frame.EditorTop>160){
       frame.ChatStamp=Fingerprint(b,new Rectangle(edge+8,82,w-edge-24,frame.EditorTop-82));
-      if(history)ChatRegions(b,frame);
+      if(history)ChatRegions(b,frame,readOnly);
     }
     frame.EditorX=(edge+w)/2;frame.EditorY=h-78;
     if(title)frame.Title=DraftTitle(b,area);
     return frame;
   }
-  public static DraftFrame DraftLayout(IntPtr h,int pid,string anchor,bool title,bool history=false) {
+  public static DraftFrame DraftLayout(IntPtr h,int pid,string anchor,bool title,bool history=false,bool readOnly=false,bool capture=false) {
     if(!OwnsMainHandle(h,pid) || !IsWindowVisible(h) || IsIconic(h))return null;
+    if(anchor!=null && anchor.StartsWith("ocr:",StringComparison.Ordinal)) {
+      using(var captured=InboxBitmap(h,pid))return InspectInbox(captured,anchor.Substring(4),title,history,readOnly,capture);
+    }
     var previous=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
     try {
       Rect r; double scale=GetDpiForWindow(h)/96.0;
@@ -505,18 +975,28 @@ public static class WxWindow {
     Point p;
     return DraftPoint(h,pid,x,y,out p) && Uninterrupted(h,pid,serial) && ClickVerifiedClient(h,pid,p.X,p.Y)==1;
   }
+  // Qt may decline synchronous mouse messages even when its client is
+  // visible. Use one foreground click for navigation, scoped to this HWND.
+  // This does not dispatch a send or retry a previous click.
+  public static bool FocusInbox(IntPtr h,int pid,uint serial,int x,int y) {
+    InboxInputRejected=false;
+    Point p;
+    return DraftPoint(h,pid,x,y,out p) && Uninterrupted(h,pid,serial) &&
+      ClickPhysical(h,pid,p.X,p.Y,false,h)==1;
+  }
   public static bool PasteDraft(IntPtr h,int pid,uint serial,string text,string anchor,DraftFrame expected) {
     if(!Uninterrupted(h,pid,serial))return false;
     var check=DraftLayout(h,pid,anchor,false);
     Point p;
     if(check==null || !check.Selected || !check.Empty || check.Heading!=expected.Heading || check.ChatStamp!=expected.ChatStamp ||
+        check.AccountAvatar!=expected.AccountAvatar ||
         check.EditorX!=expected.EditorX || check.EditorY!=expected.EditorY ||
         !DraftPoint(h,pid,check.EditorX,check.EditorY,out p) || !Uninterrupted(h,pid,serial))return false;
     return DraftPalette.Paste(text,delegate {return Uninterrupted(h,pid,serial) && HitMatches(h,pid,p,WindowFromPhysicalPoint(p),false);})=="paste-requested";
   }
   [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
   static bool SameEditor(DraftFrame a,DraftFrame b) {
-    return b!=null && b.Selected && b.SendReady && a.Heading==b.Heading && a.ChatStamp==b.ChatStamp &&
+    return b!=null && b.Selected && b.SendReady && a.Heading==b.Heading && a.ChatStamp==b.ChatStamp && a.AccountAvatar==b.AccountAvatar &&
       a.EditorX==b.EditorX && a.EditorY==b.EditorY && a.SendX==b.SendX && a.SendY==b.SendY;
   }
   // Ctrl+A/C only in a verified, foreground editor. An unchanged clipboard
@@ -975,6 +1455,7 @@ public static class WxWindow {
       int size=Marshal.SizeOf(typeof(Input));
       if (WxTyping.Blocked()) return -1;
       uint sent=SendInput(2,events,size);
+      if(menu==main && !right && sent==0)InboxInputRejected=true;
       if (sent == 1) SendInput(1,new[] { events[1] },size);
       return sent == 2 ? 1 : sent == 0 ? -1 : 0;
     } finally {

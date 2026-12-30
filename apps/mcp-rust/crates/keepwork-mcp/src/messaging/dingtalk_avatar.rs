@@ -4,14 +4,23 @@ use super::dingtalk::{
 use super::{dingtalk_quote::valid_id, feishu::unwrap_envelope, Value};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
-pub(super) async fn lookup(root: &str, profile: &str, peer: &str, name: &str) -> Option<String> {
-    if !valid_id(peer) || peer.starts_with('-') || name.contains(',') {
+pub(super) async fn lookup(
+    root: &str,
+    profile: &str,
+    peer: &str,
+    name: &str,
+    current: impl Fn() -> bool + Send + Sync,
+) -> Option<String> {
+    if !current() || !valid_id(peer) || peer.starts_with('-') || name.contains(',') {
         return None;
     }
     if !dingtalk_identity_matches(&dingtalk_status(root, profile).await.ok()?, profile) {
         return None;
     }
     let corp = profile.split_once(':')?.0;
+    if !current() {
+        return None;
+    }
     let common = dingtalk_call_checked(
         root,
         &[
@@ -33,6 +42,9 @@ pub(super) async fn lookup(root: &str, profile: &str, peer: &str, name: &str) ->
     // member response can supply the avatar, even when nicknames collide.
     let groups = unwrap_envelope(&common)["groups"].as_array()?;
     for group in groups.iter().take(5) {
+        if !current() {
+            return None;
+        }
         if !belongs_to_organization(group, corp) {
             continue;
         }
@@ -62,7 +74,16 @@ pub(super) async fn lookup(root: &str, profile: &str, peer: &str, name: &str) ->
         .await;
         if let Ok(result) = result {
             if let Some(url) = member_avatar(&result, peer, corp) {
-                return Some(url);
+                if current()
+                    && dingtalk_identity_matches(
+                        &dingtalk_status(root, profile).await.ok()?,
+                        profile,
+                    )
+                    && current()
+                {
+                    return Some(url);
+                }
+                return None;
             }
         }
     }
@@ -77,7 +98,7 @@ fn member_avatar(result: &Value, peer: &str, corp: &str) -> Option<String> {
     cdn_url(member["avatarMediaId"].as_str()?)
 }
 
-fn cdn_url(media_id: &str) -> Option<String> {
+pub(super) fn cdn_url(media_id: &str) -> Option<String> {
     let id = media_id.strip_prefix('@').filter(|id| id.len() <= 256)?;
     let bytes = URL_SAFE_NO_PAD.decode(id).ok()?;
     // DingTalk image media IDs pack the format, object ID, height and width.

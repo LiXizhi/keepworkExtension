@@ -129,7 +129,7 @@ impl SemanticTurn {
                     Err("请在微信面板授权读取指定会话的可见消息。".into())
                 }
                 Action::Read => service
-                    .read_chat(&spec.owner, &spec.id, recipient)
+                    .read_for_turn(&spec.owner, &spec.id, recipient, &spec.text)
                     .await
                     .map_err(|e| e.message),
                 Action::Send => service
@@ -386,7 +386,7 @@ impl Turn {
         };
         let operation = async {
             match self.action {
-                Action::Read => service.read_chat(&spec.owner, &spec.id, &recipient).await,
+                Action::Read => service.read_for_turn(&spec.owner, &spec.id, &recipient, &spec.text).await,
                 // Only independently parsed, exact owner input can exercise a session send grant.
                 Action::Send => {
                     service

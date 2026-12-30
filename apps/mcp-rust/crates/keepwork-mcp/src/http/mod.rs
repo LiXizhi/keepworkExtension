@@ -36,6 +36,7 @@ pub struct AppState {
     pub personas: Arc<crate::personas::PersonaStore>,
     pub messaging: Arc<crate::messaging::MessagingService>,
     pub agents: Arc<crate::agents::AgentManager>,
+    pub ssh_files: crate::ssh_files::Manager,
     pub(crate) circles: crate::personas::Circles,
 }
 
@@ -87,6 +88,12 @@ impl AppState {
         );
         personas.attach_messaging(Arc::clone(&messaging));
         let circles = crate::personas::Circles::new(messaging.home.join("circles"));
+        let ssh_files = crate::ssh_files::Manager::open(
+            persona_dir
+                .parent()
+                .unwrap_or(&persona_dir)
+                .join("ssh-files-v1"),
+        );
         let started_at = now_iso();
         let shell = Arc::new(ShellRunner::default());
         personas.attach_tools(Arc::new(crate::personas::LocalToolEnv {
@@ -111,6 +118,7 @@ impl AppState {
             messaging,
             personas,
             agents,
+            ssh_files,
             circles,
         }
     }
@@ -123,6 +131,12 @@ impl AppState {
             serde_json::json!(self.root.to_string_lossy()),
         );
         caps.insert("fsApi".into(), serde_json::json!(crate::fs::FS_API));
+        if crate::ssh_files::available() {
+            caps.insert(
+                "sshFilesApi".into(),
+                serde_json::json!(crate::ssh_files::API),
+            );
+        }
         caps.insert(
             "folderBrowserApi".into(),
             serde_json::json!(crate::folders::FOLDER_BROWSER_API),
@@ -871,6 +885,22 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
                 req,
             )
             .await
+        }
+        (_, "/ssh-files") => {
+            let origin = headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if origin.is_empty() || !origin_allowed(origin) {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    &serde_json::json!({"error":"Explicit allowed Origin required"}),
+                );
+            }
+            if let Some(denied) = authorize(&state, &headers, &query) {
+                return denied;
+            }
+            crate::ssh_files::route(&state.ssh_files, req).await
         }
         (_, path) if path == "/agents/personas" || path.starts_with("/agents/personas/") => {
             let origin = headers
