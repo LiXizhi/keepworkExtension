@@ -16,7 +16,7 @@ mod local;
 #[cfg(any(unix, windows))]
 mod path_rules;
 mod server;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod terminal_roots;
 
 pub use client::{available, Manager};
@@ -24,6 +24,8 @@ pub use http::route;
 pub use server::serve_stdio;
 
 pub const API: &str = "readonly-v1";
+#[cfg(any(unix, windows))]
+pub(crate) const TERMINAL_ROOTS_API: &str = "readonly-v1";
 pub const COMMAND: &str = "keepwork-files-v1";
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 pub const CHUNK: usize = 4096;

@@ -1,7 +1,8 @@
-//! Native Known Folder lookup for Win7/8. PowerShell 2 on stock Win7 has no
-//! ConvertTo-Json. Use the shell's configured locations without creating them.
+//! Native Windows Known Folder lookup, including Windows 7/8. Use the shell's
+//! configured locations without creating them or starting a subprocess.
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
+use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 #[repr(C)]
 struct Guid {
@@ -136,4 +137,11 @@ pub(super) fn user_folders() -> Vec<(String, String, String)> {
             query(id).map(|path| (name.to_string(), name.to_ascii_lowercase(), path))
         })
         .collect()
+}
+
+pub(super) fn drives() -> impl Iterator<Item = String> {
+    let mask = unsafe { GetLogicalDrives() };
+    (b'C'..=b'Z')
+        .filter(move |letter| mask & (1 << (letter - b'A')) != 0)
+        .map(|letter| format!("{}:\\", letter as char))
 }

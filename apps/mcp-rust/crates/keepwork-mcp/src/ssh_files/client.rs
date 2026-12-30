@@ -285,7 +285,7 @@ pub struct Manager {
     pub(super) home: PathBuf,
     #[cfg(any(unix, windows))]
     local: super::local::Shares,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     terminal_roots: super::terminal_roots::Grants,
     #[cfg(any(unix, windows))]
     local_reads: Arc<tokio::sync::Semaphore>,
@@ -301,7 +301,7 @@ impl Manager {
         Self {
             #[cfg(any(unix, windows))]
             local: super::local::Shares::open(&home),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             terminal_roots: Default::default(),
             #[cfg(any(unix, windows))]
             local_reads: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -364,7 +364,7 @@ impl Manager {
         {
             return Err("unsupported-operation".into());
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if matches!(
             action,
             "terminal-roots-create" | "terminal-roots-read" | "terminal-roots-revoke"
@@ -378,13 +378,10 @@ impl Manager {
         match action {
             "export-list" => {
                 #[cfg(unix)]
-                let mut result = {
-                    let mut exports = super::exports::execute(&self.home, owner, &body)?;
-                    exports["terminalRootsApi"] = json!("readonly-v1");
-                    exports
-                };
+                let mut result = super::exports::execute(&self.home, owner, &body)?;
                 #[cfg(windows)]
                 let mut result = json!({"exports": [], "sshExportSupported": false});
+                result["terminalRootsApi"] = json!(super::TERMINAL_ROOTS_API);
                 self.local.describe(owner, &mut result);
                 return Ok(result);
             }

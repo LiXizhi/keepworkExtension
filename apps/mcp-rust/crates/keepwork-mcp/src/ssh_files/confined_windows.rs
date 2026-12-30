@@ -12,6 +12,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FileFullDirectoryInformation, NtCreateFile, NtQueryDirectoryFile, FILE_DIRECTORY_FILE,
@@ -31,6 +32,7 @@ pub struct Root {
     file: File,
     path: PathBuf,
     identity: (u64, u64),
+    root_listing: Mutex<()>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -245,6 +247,7 @@ impl Root {
             file,
             path,
             identity,
+            root_listing: Mutex::new(()),
         })
     }
 
@@ -288,6 +291,12 @@ impl Root {
     }
 
     pub fn list(&self, path: &str) -> Result<(Vec<Value>, bool), String> {
+        // Duplicating the pinned root handle shares its enumeration cursor.
+        let _root_listing = if path.is_empty() {
+            Some(self.root_listing.lock().map_err(|_| error())?)
+        } else {
+            None
+        };
         let file = self.resolve(path, true)?;
         let expected = identity(&info(&file)?);
         let mut entries = Vec::new();
@@ -358,21 +367,26 @@ impl Root {
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_limited(path, MAX_FILE)
+    }
+
+    pub(super) fn read_limited(&self, path: &str, limit: usize) -> Result<Vec<u8>, String> {
         let file = self.resolve(path, false)?;
         let before = info(&file)?;
         let size = |info: &BY_HANDLE_FILE_INFORMATION| {
             (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow)
         };
-        if size(&before) > MAX_FILE as u64 {
+        if size(&before) > limit as u64 {
             return Err("ssh-file-too-large".into());
         }
         let mut bytes = Vec::new();
         (&file)
-            .take(MAX_FILE as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| error())?;
         let after = info(&file)?;
-        if bytes.len() as u64 != size(&before)
+        if bytes.len() > limit
+            || bytes.len() as u64 != size(&before)
             || size(&before) != size(&after)
             || before.ftLastWriteTime.dwHighDateTime != after.ftLastWriteTime.dwHighDateTime
             || before.ftLastWriteTime.dwLowDateTime != after.ftLastWriteTime.dwLowDateTime

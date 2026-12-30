@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(target_vendor = "win7")]
-mod windows_legacy;
+#[cfg(windows)]
+mod windows;
 
 pub const FOLDER_BROWSER_API: &str = "folders-v1";
 
@@ -46,63 +46,21 @@ fn mac_folder(key: &str) -> Option<String> {
     }
 }
 
-#[cfg(target_vendor = "win7")]
-fn windows_user_folders() -> Vec<(String, String, String)> {
-    windows_legacy::user_folders()
-}
-
-#[cfg(not(target_vendor = "win7"))]
-fn windows_user_folders() -> Vec<(String, String, String)> {
-    // Fixed script; user data is never interpolated into PowerShell source.
-    const SCRIPT: &str = "$k=Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders'; $f=@{}; foreach($p in $k.PSObject.Properties){if($p.Value -is [string]){$f[$p.Name]=[Environment]::ExpandEnvironmentVariables($p.Value)}}; $f | ConvertTo-Json -Compress";
-    let output = match Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output()
-    {
-        Ok(output) => output,
-        Err(_) => return Vec::new(),
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (name, key) in [
-        ("Desktop", "Desktop"),
-        ("Documents", "Personal"),
-        ("Downloads", "{374DE290-123F-4565-9164-39C4925E467B}"),
-        ("Pictures", "My Pictures"),
-        ("Music", "My Music"),
-        ("Videos", "My Video"),
-    ] {
-        if let Some(path) = value.get(key).and_then(Value::as_str) {
-            out.push((
-                name.to_string(),
-                name.to_ascii_lowercase(),
-                path.to_string(),
-            ));
-        }
-    }
-    out
-}
-
 pub fn folder_locations() -> Value {
     let home = home();
     let mut locations = vec![json!({ "id": "home", "name": "Home", "path": home })];
     let mut volumes: Vec<Value> = Vec::new();
 
     match platform() {
+        #[cfg(windows)]
         "win32" => {
-            for (name, id, path) in windows_user_folders() {
-                if is_directory(Path::new(&path)) {
-                    locations.push(json!({ "id": id, "name": name, "path": path }));
-                }
-            }
-            for letter in b'C'..=b'Z' {
-                let drive = format!("{}:\\", letter as char);
-                if is_directory(Path::new(&drive)) {
-                    volumes.push(json!({ "name": drive, "path": drive }));
-                }
-            }
+            locations.extend(
+                windows::user_folders()
+                    .into_iter()
+                    .map(|(name, id, path)| json!({ "id": id, "name": name, "path": path })),
+            );
+            // Enumerate drive letters without opening removable or mapped drives.
+            volumes.extend(windows::drives().map(|path| json!({ "name": path, "path": path })));
         }
         "darwin" => {
             for (name, key) in [

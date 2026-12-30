@@ -51,6 +51,22 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(windows)]
+fn dos_path(path: &std::path::Path) -> &str {
+    let path = path.to_str().unwrap();
+    path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
+#[cfg(windows)]
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    // A junction on the same volume needs no symlink privilege or Developer Mode.
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", dos_path(link), dos_path(target)])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[cfg(unix)]
 struct Server {
     child: std::process::Child,
@@ -659,19 +675,7 @@ mod local_shares {
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("private.txt"), "outside share").unwrap();
         std::fs::write(shared.join("资料.txt"), "public text").unwrap();
-        let junction = shared.join("junction");
-        // A junction on the same volume needs no symlink privilege or Developer Mode.
-        let junction_args = |path: PathBuf| {
-            let path = path.to_str().unwrap();
-            path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
-        };
-        let output = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(junction_args(junction))
-            .arg(junction_args(outside))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        junction(&shared.join("junction"), &outside);
 
         let app = f.app();
         let mut invalid = create(&f);
@@ -710,11 +714,12 @@ mod local_shares {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod terminal_roots {
     use super::local_shares::{request, rpc};
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use uuid::Uuid;
 
@@ -743,8 +748,21 @@ mod terminal_roots {
 
     #[tokio::test]
     async fn private_to_owner_session_never_exported_or_relayed() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
         let f = Fixture::new();
         let app = f.app();
+        let health = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), 200);
+        let health: Value =
+            serde_json::from_slice(&to_bytes(health.into_body(), 32768).await.unwrap()).unwrap();
+        assert_eq!(health["terminalRootsApi"], "readonly-v1");
         let mut body = create(&f);
         fs::create_dir(f.home.join("second")).unwrap();
         fs::write(f.home.join("second/notes.txt"), "second root").unwrap();
@@ -810,7 +828,12 @@ mod terminal_roots {
         let f = Fixture::new();
         let app = f.app();
         let shared = f.home.join("shared");
+        #[cfg(unix)]
         symlink(&shared, f.home.join("alias")).unwrap();
+        #[cfg(windows)]
+        junction(&f.home.join("alias"), &shared);
+        let settings = f.home.join("ssh-files-v1");
+        fs::create_dir_all(&settings).unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         for (field, value) in [
             ("member", json!("_guest")),
@@ -828,6 +851,9 @@ mod terminal_roots {
             ("roots", json!(["/"])),
             ("roots", json!(["/etc"])),
             ("roots", json!([f.home])),
+            ("roots", json!([settings])),
+            #[cfg(windows)]
+            ("roots", json!([dos_path(&settings)])),
             ("roots", json!([f.home.join("alias/sub")])),
             ("roots", json!([shared, f.home.join("private.txt")])),
         ] {
@@ -888,6 +914,7 @@ mod terminal_roots {
         let f = Fixture::new();
         let app = f.app();
         let shared = f.home.join("shared");
+        #[cfg(unix)]
         symlink(f.home.join("private.txt"), shared.join("link")).unwrap();
         fs::hard_link(f.home.join("private.txt"), shared.join("hard")).unwrap();
         fs::write(shared.join(".env"), "private").unwrap();
@@ -902,6 +929,7 @@ mod terminal_roots {
             "",
             "../private.txt",
             "/private.txt",
+            #[cfg(unix)]
             "link",
             "hard",
             ".env",
@@ -927,5 +955,60 @@ mod terminal_roots {
         let result = request(&app, op("list", "sub"), 200).await;
         assert_eq!(result["items"].as_array().unwrap().len(), 128);
         assert_eq!(result["limited"], true);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn accepts_dos_roots_and_unicode_names_but_keeps_junctions_outside_the_grant() {
+        let f = Fixture::new();
+        let app = f.app();
+        let shared = f.home.join("shared");
+        let outside = f.home.join("outside");
+        let file = "资料.txt";
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("private.txt"), "outside share").unwrap();
+        fs::write(shared.join(file), "shared text").unwrap();
+        junction(&shared.join("junction"), &outside);
+
+        let mut body = create(&f);
+        body["roots"] = json!([dos_path(&shared)]);
+        let grant = request(&app, body.clone(), 200).await;
+        let op = |method, path| read(&body, &grant, 0, method, path);
+        assert_eq!(
+            request(&app, op("list", ""), 200).await["items"],
+            json!([{"name":"sub","directory":true},{"name":file,"directory":false}])
+        );
+        assert_eq!(
+            request(&app, op("cat", file), 200).await,
+            json!({"text":"shared text"})
+        );
+        request(&app, op("list", "junction"), 400).await;
+        for path in [
+            "junction/private.txt",
+            r"sub\notes.txt",
+            "sub/notes.txt:stream",
+        ] {
+            request(&app, op("cat", path), 400).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn concurrent_root_listings_each_scan_the_whole_directory() {
+        let f = Fixture::new();
+        let app = f.app();
+        let shared = f.home.join("shared");
+        for index in 0..64 {
+            fs::write(shared.join(format!("notes-{index:02}.txt")), "").unwrap();
+        }
+        let body = create(&f);
+        let grant = request(&app, body.clone(), 200).await;
+        let list = || request(&app, read(&body, &grant, 0, "list", ""), 200);
+        let expected = list().await;
+        assert_eq!(expected["items"].as_array().unwrap().len(), 65);
+        let (first, second, third) = tokio::join!(list(), list(), list());
+        for result in [first, second, third] {
+            assert_eq!(result, expected);
+        }
     }
 }

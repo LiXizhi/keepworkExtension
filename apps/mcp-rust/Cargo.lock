@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "keepwork-mcp"
-version = "0.2.323"
+version = "0.2.325"
 dependencies = [
  "axum",
  "base64 0.22.1",
