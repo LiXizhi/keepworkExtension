@@ -907,6 +907,27 @@ pub(super) fn pet_available(core: &AppCore) -> bool {
     core.signed_in.load(Ordering::Relaxed) && core.pet.snapshot()["pet"]["artReady"] == true
 }
 
+pub(super) fn sync_pet_visibility_from_page(app: &AppHandle, core: &Arc<AppCore>) {
+    // WebView2 cannot finish creating a second controller inside a synchronous
+    // web-message callback. Dispatch from a worker so Tauri queues the UI work
+    // instead of running it inline. Recheck visibility when the task runs.
+    #[cfg(windows)]
+    if pet_available(core) && app.get_webview_window("pet").is_none() {
+        let dispatcher = app.clone();
+        let handle = app.clone();
+        let core = Arc::clone(core);
+        tauri::async_runtime::spawn(async move {
+            let _ = dispatcher.run_on_main_thread(move || {
+                if !core.quitting.load(Ordering::Relaxed) {
+                    sync_pet_visibility(&handle, &core);
+                }
+            });
+        });
+        return;
+    }
+    sync_pet_visibility(app, core);
+}
+
 pub(super) fn sync_pet_visibility(app: &AppHandle, core: &Arc<AppCore>) {
     #[cfg(windows)]
     if app.get_webview_window("pet").is_none() {
@@ -1018,6 +1039,10 @@ fn create_pet_window(
     core: &Arc<AppCore>,
     #[cfg(all(feature = "dev-bins", windows))] smoke_data_directory: Option<std::path::PathBuf>,
 ) -> Option<WebviewWindow> {
+    // The Windows controller creation pump can deliver another visibility
+    // request before "pet" is registered. Never re-enter Wry's context lock.
+    #[cfg(windows)]
+    let _building = begin_pet_window_build()?;
     let area = initial_pet_work_area(app, &core.pet);
     core.pet.set_work_area(area);
 
@@ -1123,6 +1148,21 @@ fn create_pet_window(
     None
 }
 
+#[cfg(windows)]
+fn begin_pet_window_build() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static BUILDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    BUILDING.try_lock().ok()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn pet_window_build_skips_reentry_and_releases_for_retry() {
+    let first = begin_pet_window_build().unwrap();
+    assert!(begin_pet_window_build().is_none());
+    drop(first);
+    assert!(begin_pet_window_build().is_some());
+}
+
 #[tauri::command]
 pub(super) fn desktop_publish_pet_state(
     app: AppHandle,
@@ -1153,7 +1193,7 @@ pub(super) fn desktop_publish_pet_state(
     let editing = incoming["classroomEditing"] == true;
     let snapshot = state_mgr.pet.update_raw_state(incoming);
     if snapshot["pet"]["artReady"] != previous_teacher["pet"]["artReady"] {
-        sync_pet_visibility(&app, &state_mgr);
+        sync_pet_visibility_from_page(&app, &state_mgr);
     }
     #[cfg(any(target_os = "macos", windows))]
     {
