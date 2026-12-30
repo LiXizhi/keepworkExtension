@@ -103,7 +103,7 @@ async fn unified_uses_one_selector_and_retries_native_on_ocr_reconnect() {
     assert!(view["windowsOcrInboxGranted"].is_null());
     assert!(Inbox::load(&f.path).is_none());
     let packets = f.packets.lock().unwrap();
-    let end = &packets[packets.len()-2..];
+    let end = &packets[packets.len() - 2..];
     assert_eq!(end[0]["offerUnified"], true);
     assert_eq!(end[0]["offerOcrFallback"], true);
     assert_eq!(end[0]["action"], "select");
@@ -124,7 +124,7 @@ async fn unified_misses_list_after_recovery_preserves_unchecked_send_and_window(
     assert_eq!(view["windowsSendMode"], "confirm");
     assert_eq!(view["windowsOcrInboxGranted"], true);
     let packets = f.packets.lock().unwrap();
-    assert_eq!(packets.len(),4);
+    assert_eq!(packets.len(), 4);
     assert_eq!(packets[3]["action"], "ocr-fallback");
     assert_eq!(packets[3]["window"]["hwnd"], "123");
 }
@@ -138,20 +138,38 @@ async fn unified_directory_recovers_without_replaying_the_old_recipient() {
     let view = call(&svc, unified()).await;
     f.reply(json!({"uiaUnavailable":true}));
     f.reply(auth("wx_test"));
-    let switched = call(&svc, json!({"action":"directory-sync","confirmed":true,
-        "windowsUnifiedConnectVersion":1,"directoryId":view["directoryId"]})).await;
-    assert_eq!(switched["windowsReadMethodChanged"],true);
-    assert_eq!(switched["windowsReadMethod"],"ocr");
-    assert_ne!(view["directoryId"],switched["directoryId"]);
-    assert_eq!(f.packets.lock().unwrap().len(),4);
-    assert!(svc.request("owner","persona",&json!({"action":"directory-read",
-        "directoryId":view["directoryId"],"recipient":"测试群","rowKey":"old"}),||true).await.is_err());
-    assert_eq!(f.packets.lock().unwrap().len(),4);
+    let switched = call(
+        &svc,
+        json!({"action":"directory-sync","confirmed":true,
+        "windowsUnifiedConnectVersion":1,"directoryId":view["directoryId"]}),
+    )
+    .await;
+    assert_eq!(switched["windowsReadMethodChanged"], true);
+    assert_eq!(switched["windowsReadMethod"], "ocr");
+    assert_ne!(view["directoryId"], switched["directoryId"]);
+    assert_eq!(f.packets.lock().unwrap().len(), 4);
+    assert!(svc
+        .request(
+            "owner",
+            "persona",
+            &json!({"action":"directory-read",
+        "directoryId":view["directoryId"],"recipient":"测试群","rowKey":"old"}),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(f.packets.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
 async fn unified_never_escalates_missing_consent_expiry_or_a_different_window() {
-    for key in ["ocrFallback","history","chatReadVersion","expired","unclassified"] {
+    for key in [
+        "ocrFallback",
+        "history",
+        "chatReadVersion",
+        "expired",
+        "unclassified",
+    ] {
         let f = Fixture::new();
         let svc = f.service();
         let mut grant = picked();
@@ -159,15 +177,17 @@ async fn unified_never_escalates_missing_consent_expiry_or_a_different_window() 
         match key {
             "expired" => result["expired"] = json!(true),
             "unclassified" => result["uiaUnavailable"] = json!(false),
-            _ => { grant.as_object_mut().unwrap().remove(key); }
+            _ => {
+                grant.as_object_mut().unwrap().remove(key);
+            }
         }
         f.reply(grant);
         f.reply(result);
         let mut request = unified();
         request["ocrFallback"] = json!(true);
-        let view = call(&svc,request).await;
+        let view = call(&svc, request).await;
         assert!(view["windowsOcrInboxGranted"].is_null());
-        assert_eq!(f.packets.lock().unwrap().len(),2);
+        assert_eq!(f.packets.lock().unwrap().len(), 2);
     }
     let f = Fixture::new();
     let svc = f.service();
@@ -176,7 +196,10 @@ async fn unified_never_escalates_missing_consent_expiry_or_a_different_window() 
     let mut different = auth("wx_test");
     different["pid"] = json!(99);
     f.reply(different);
-    assert!(svc.request("owner","persona",&unified(),||true).await.is_err());
+    assert!(svc
+        .request("owner", "persona", &unified(), || true)
+        .await
+        .is_err());
     assert!(Inbox::load(&f.path).is_none());
 }
 
@@ -207,7 +230,10 @@ async fn reconnect_compares_only_the_local_grant_and_reports_verified_screen_cou
     let packets = f.packets.lock().unwrap();
     let select = packets.last().unwrap();
     assert_eq!(select["inboxOwner"], "owner");
-    assert_eq!(select["savedInboxScope"], hash(&["owner", "persona", "wx_test"]));
+    assert_eq!(
+        select["savedInboxScope"],
+        hash(&["owner", "persona", "wx_test"])
+    );
     assert!(view.get("savedInboxScope").is_none());
 }
 
@@ -524,11 +550,16 @@ async fn manual_read_precedes_a_background_follow_up_after_poll() {
     let (svc, fields) = f.connect().await;
     let gate = svc.inbox_gate.write().await;
     let mut manual = Box::pin(call(&svc, fields.clone()));
-    assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut manual)
-        .await
-        .is_err());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut manual)
+            .await
+            .is_err()
+    );
     drop(gate);
-    let background = svc.dispatch_inbox("owner", "persona", &fields, true, || true).await.unwrap();
+    let background = svc
+        .dispatch_inbox("owner", "persona", &fields, true, || true)
+        .await
+        .unwrap();
     assert_eq!(background["deferred"], true);
     f.reply(bubbles(&["手动读取"]));
     assert_eq!(manual.await["messages"][0]["text"], "手动读取");
@@ -550,7 +581,10 @@ async fn rejected_wheel_does_not_replace_cache_or_resurrect_cleared_messages() {
     assert_eq!(call(&svc, cached).await["messages"][0]["text"], "已核实");
     call(&svc, clear(&svc)).await;
     f.reply(visible);
-    assert!(svc.request("owner", "persona", &fields, || true).await.is_err());
+    assert!(svc
+        .request("owner", "persona", &fields, || true)
+        .await
+        .is_err());
 }
 
 #[test]
@@ -592,8 +626,14 @@ async fn partial_directory_retries_full_sweep_and_only_then_switches_to_incremen
     let f = Fixture::new();
     let (svc, fields) = f.connect().await;
     f.reply(json!({"rows":[row("key","测试群",0)],"complete":false,"notice":"已打断"}));
-    call(&svc, json!({"action":"directory-sync","directoryId":fields["directoryId"]})).await;
-    let rows: Vec<_> = (0..23).map(|i| row(&format!("k{i}"), &format!("测试{i}"), 0)).collect();
+    call(
+        &svc,
+        json!({"action":"directory-sync","directoryId":fields["directoryId"]}),
+    )
+    .await;
+    let rows: Vec<_> = (0..23)
+        .map(|i| row(&format!("k{i}"), &format!("测试{i}"), 0))
+        .collect();
     for n in 1..=10 {
         match n {
             5 => f.reply(json!({"rows":rows,"complete":true})),
@@ -624,4 +664,333 @@ async fn minimized_probe_preserves_previous_list_and_does_not_claim_a_sync() {
     assert_eq!(after["ocrLastSync"], before["ocrLastSync"]);
     assert_eq!(after["directoryRows"], before["directoryRows"]);
     assert_eq!(after["ocrSyncNotice"], "等待窗口");
+}
+
+// Exercise the same consent and API path as the updated Windows inbox. Only
+// the synthetic native response may supply the verified local-history account.
+async fn authorize_local(f: &Fixture, svc: &PersonaWechat) -> Value {
+    let mut grant = auth("wx_test");
+    grant["localHistoryAccount"] = json!("wx_test");
+    f.reply(grant);
+    let view = call(
+        svc,
+        json!({"action":"connect-windows","windowsOcrInboxVersion":1,
+        "sendGrantVersion":1,"windowsLocalHistoryVersion":1}),
+    )
+    .await;
+    let calls = f.packets.lock().unwrap();
+    let picker = calls.last().unwrap();
+    assert_eq!(picker["offerLocalHistory"], true);
+    assert_eq!(picker["inboxOwner"], "owner");
+    assert!(view["localHistory"]["id"].is_string());
+    view
+}
+
+fn local_page(view: &Value, action: &str) -> Value {
+    json!({"action":action,"windowsLocalHistoryVersion":1,"windowsOcrInboxVersion":1,
+        "localHistoryId":view["localHistory"]["id"],"directoryId":view["directoryId"],
+        "recipient":"测试群","rowKey":"key","limit":100})
+}
+
+async fn connect_local(f: &Fixture) -> (PersonaWechat, Value) {
+    let svc = f.service();
+    let view = authorize_local(f, &svc).await;
+    f.reply(
+        json!({"rows":[row("key","测试群",0),row("second","测试好友",0)],
+        "complete":true,"restored":true}),
+    );
+    let view = call(
+        &svc,
+        json!({"action":"directory-sync","confirmed":true,
+        "windowsLocalHistoryVersion":1,"localHistoryId":view["localHistory"]["id"],
+        "directoryId":view["directoryId"]}),
+    )
+    .await;
+    assert_eq!(view["localHistory"]["rows"].as_array().unwrap().len(), 2);
+    (svc, view)
+}
+
+#[tokio::test]
+async fn ocr_local_search_keeps_existing_directory_and_makes_new_matches_readable() {
+    let f = Fixture::new();
+    let (svc, view) = connect_local(&f).await;
+    let mut query = local_page(&view, "directory-search");
+    query["query"] = json!("测试新好友");
+    f.reply(json!({"rows":[row("new","测试新好友",0)]}));
+    let result = call(&svc, query).await;
+    assert_eq!(
+        result["localHistory"]["savedAt"],
+        view["localHistory"]["savedAt"]
+    );
+    assert_eq!(result["directoryRows"][0], view["directoryRows"][0]);
+    assert_eq!(result["directoryRows"][2]["name"], "测试新好友");
+    let mut page = local_page(&view, "read-local-history");
+    page["recipient"] = json!("测试新好友");
+    page["rowKey"] = json!("new");
+    assert_eq!(call(&svc, page).await["localState"], "missing");
+    authorize_local(&f, &svc).await;
+    assert!(f.packets.lock().unwrap().last().unwrap()["savedInboxScope"].is_string());
+}
+
+#[tokio::test]
+async fn ocr_local_snapshot_survives_background_updates_and_requires_a_visible_refresh() {
+    let f = Fixture::new();
+    let (svc, view) = connect_local(&f).await;
+    let read = local_page(&view, "directory-read");
+    f.reply(bubbles(&["上次记录"]));
+    let saved = call(&svc, read.clone()).await;
+    let mut arrival = row("key", "测试群", 1);
+    arrival["preview"] = json!("新提醒");
+    f.reply(json!({"rows":[row("second","测试好友",0),arrival]}));
+    f.reply(bubbles(&["上次记录", "新提醒"]));
+    assert!(svc.poll_inbox("owner", "persona").await);
+    let state = svc.view("owner", "persona");
+    let first = &state["localHistory"]["rows"][0];
+    assert_eq!(first["key"], "key");
+    assert_eq!(first["preview"], view["localHistory"]["rows"][0]["preview"]);
+    assert_eq!(first["unread"], 1);
+    assert_eq!(first["mentioned"], true);
+    let cached = call(&svc, local_page(&view, "read-local-history")).await;
+    assert_eq!(cached["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(cached["messages"][0]["text"], "上次记录");
+    let mut ack = local_page(&view, "directory-mark-read");
+    for seq in [&saved["lastSeq"], &first["lastSeq"]] {
+        ack["lastSeq"] = seq.clone();
+        assert!(svc
+            .request("owner", "persona", &ack, || true)
+            .await
+            .is_err());
+        assert_eq!(svc.view("owner", "persona")["wechatUnread"], 1);
+    }
+    f.reply(bubbles(&["上次记录", "新提醒"]));
+    let current = call(&svc, read).await;
+    assert_eq!(current["messages"][1]["text"], "新提醒");
+    ack["lastSeq"] = current["lastSeq"].clone();
+    assert_eq!(call(&svc, ack).await["mentioned"], false);
+    assert_eq!(svc.view("owner", "persona")["wechatUnread"], 0);
+    drop(svc);
+
+    let svc = f.service();
+    let offline = svc.view("owner", "persona");
+    assert_eq!(offline["ocrAccountPending"], true);
+    assert!(svc.view("other", "persona")["localHistory"].is_null());
+    assert!(svc.view("owner", "other")["localHistory"].is_null());
+    let page = call(&svc, local_page(&offline, "read-local-history")).await;
+    assert_eq!(page["messages"][1]["text"], "新提醒");
+    call(&svc, json!({"action":"revoke-windows-send"})).await;
+    assert!(svc.view("owner", "persona")["localHistory"]["id"].is_string());
+    call(&svc, json!({"action":"unbind"})).await;
+    assert!(f.service().view("owner", "persona")["localHistory"].is_null());
+}
+
+#[tokio::test]
+async fn ocr_local_incomplete_refresh_keeps_the_last_complete_pages_and_list() {
+    let f = Fixture::new();
+    let (svc, view) = connect_local(&f).await;
+    let read = local_page(&view, "directory-read");
+    let mut partial = bubbles(&["第一条"]);
+    partial["history"]["reason"] = json!("timeout");
+    f.reply(partial);
+    assert_eq!(call(&svc, read.clone()).await["localState"], "partial");
+    f.reply(bubbles(&["第一条", "第二条"]));
+    let saved = call(&svc, read.clone()).await;
+    assert_eq!(saved["localState"], "saved");
+    let mut interrupted = bubbles(&["第二条", "第三条"]);
+    interrupted["history"]["reason"] = json!("interrupted");
+    f.reply(interrupted);
+    let retained = call(&svc, read).await;
+    assert_eq!(retained["localRetained"], true);
+    assert_eq!(retained["localSavedAt"], saved["localSavedAt"]);
+    assert_eq!(retained["messages"][1]["text"], "第二条");
+    f.reply(json!({"rows":[row("second","测试好友",0)],"complete":false,"restored":false}));
+    let result = call(
+        &svc,
+        json!({"action":"directory-sync","confirmed":true,
+        "windowsLocalHistoryVersion":1,"localHistoryId":view["localHistory"]["id"],
+        "directoryId":view["directoryId"]}),
+    )
+    .await;
+    assert_eq!(result["localRetained"], true);
+    assert_eq!(
+        result["localHistory"]["savedAt"],
+        view["localHistory"]["savedAt"]
+    );
+    assert_eq!(result["localHistory"]["rows"][0]["key"], "key");
+    drop(svc);
+    let svc = f.service();
+    let offline = svc.view("owner", "persona");
+    let page = call(&svc, local_page(&offline, "read-local-history")).await;
+    assert_eq!(page["messages"][1]["text"], "第二条");
+}
+
+#[tokio::test]
+async fn ocr_local_full_count_does_not_override_an_interrupted_scan() {
+    let f = Fixture::new();
+    let svc = f.service();
+    let grant = authorize_local(&f, &svc).await;
+    let mut rows = vec![row("key", "测试群", 0)];
+    rows.extend((1..65).map(|i| row(&format!("key-{i}"), &format!("会话{i}"), 0)));
+    let sync = json!({"action":"directory-sync","confirmed":true,
+        "windowsLocalHistoryVersion":1,"localHistoryId":grant["localHistory"]["id"],
+        "directoryId":grant["directoryId"]});
+    f.reply(json!({"rows":rows,"complete":true,"restored":true}));
+    let view = call(&svc, sync.clone()).await;
+    let read = local_page(&view, "directory-read");
+    let texts: Vec<_> = (0..101).map(|i| format!("测试消息{i}")).collect();
+    let texts: Vec<_> = texts.iter().map(String::as_str).collect();
+    let mut first = bubbles(&texts[..100]);
+    first["history"]["reason"] = json!("limit");
+    f.reply(first);
+    let saved = call(&svc, read.clone()).await;
+    assert_eq!(saved["localState"], "saved");
+    let mut interrupted = bubbles(&texts[1..]);
+    interrupted["history"]["reason"] = json!("limit");
+    interrupted["history"]["unverifiedReason"] = json!("interrupted");
+    f.reply(interrupted);
+    let retained = call(&svc, read).await;
+    assert_eq!(retained["localRetained"], true);
+    assert_eq!(retained["localSavedAt"], saved["localSavedAt"]);
+    assert_eq!(retained["messages"][99]["text"], "测试消息99");
+    f.reply(json!({"rows":&rows[..20],"complete":false,"restored":false}));
+    let list = call(&svc, sync).await;
+    assert_eq!(list["localRetained"], true);
+    assert_eq!(
+        list["localHistory"]["savedAt"],
+        view["localHistory"]["savedAt"]
+    );
+    drop(svc);
+    let svc = f.service();
+    let offline = svc.view("owner", "persona");
+    assert_eq!(
+        offline["localHistory"]["rows"].as_array().unwrap().len(),
+        65
+    );
+    let page = call(&svc, local_page(&offline, "read-local-history")).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(page["messages"][0]["text"], "测试消息0");
+    assert_eq!(page["messages"][99]["text"], "测试消息99");
+}
+
+#[tokio::test]
+async fn ocr_local_clear_checks_displayed_order_and_clears_both_copies() {
+    let f = Fixture::new();
+    let (svc, view) = connect_local(&f).await;
+    f.reply(bubbles(&["第一条", "第二条"]));
+    let read = local_page(&view, "directory-read");
+    let saved = call(&svc, read.clone()).await;
+    f.reply(json!({"rows":[row("second","测试好友",0),row("key","测试群",0)]}));
+    svc.poll_inbox("owner", "persona").await;
+    let mut one = clear(&svc);
+    one["windowsLocalHistoryVersion"] = json!(1);
+    one["localHistoryId"] = view["localHistory"]["id"].clone();
+    one["scope"] = json!("message");
+    one["messageSeq"] = saved["messages"][0]["seq"].clone();
+    one["localSavedAt"] = saved["localSavedAt"].clone();
+    one["messageIndex"] = json!(1);
+    assert!(svc
+        .request("owner", "persona", &one, || true)
+        .await
+        .is_err());
+    one["messageIndex"] = json!(0);
+    assert_eq!(call(&svc, one).await["cleared"], true);
+    let mut collected = read;
+    collected["cachedOnly"] = json!(true);
+    let local = local_page(&view, "read-local-history");
+    for request in [&local, &collected] {
+        let page = call(&svc, request.clone()).await;
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["text"], "第二条");
+    }
+    assert_eq!(call(&svc, clear(&svc)).await["cleared"], true);
+    assert_eq!(call(&svc, collected).await["messages"], json!([]));
+    let shown = call(&svc, local).await;
+    assert_eq!(shown["messages"], json!([]));
+    assert_eq!(shown["localState"], "cleared");
+    drop(svc);
+    let svc = f.service();
+    assert_eq!(
+        svc.view("owner", "persona")["localHistory"]["rows"][0]["preview"],
+        ""
+    );
+}
+
+#[tokio::test]
+async fn ocr_local_migration_requires_native_grant_and_does_not_repeat_on_reconnect() {
+    let f = Fixture::new();
+    let (svc, fields) = f.connect().await;
+    f.reply(bubbles(&["升级前记录"]));
+    call(&svc, fields).await;
+    let mut wrong = auth("wx_test");
+    wrong["localHistoryAccount"] = json!("wx_other");
+    f.reply(wrong);
+    let unapproved = call(
+        &svc,
+        json!({"action":"connect-windows","windowsOcrInboxVersion":1,
+        "windowsLocalHistoryVersion":1,"localHistoryAccount":"wx_test"}),
+    )
+    .await;
+    assert!(unapproved["localHistory"].is_null());
+    let view = authorize_local(&f, &svc).await;
+    let imported = call(&svc, local_page(&view, "read-local-history")).await;
+    assert_eq!(imported["messages"][0]["text"], "升级前记录");
+    assert_eq!(imported["localSavedAt"], 0);
+    f.reply(json!({"rows":[row("key","测试群",1)]}));
+    f.reply(bubbles(&["升级前记录", "后台消息"]));
+    svc.poll_inbox("owner", "persona").await;
+    let reconnected = authorize_local(&f, &svc).await;
+    let saved = call(&svc, local_page(&reconnected, "read-local-history")).await;
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 1);
+    drop(svc);
+    let svc = f.service();
+    f.reply(json!({"window":auth("wx_other")}));
+    svc.poll_inbox("owner", "persona").await;
+    assert!(svc.view("owner", "persona")["localHistory"].is_null());
+    drop(svc);
+    assert!(f.service().view("owner", "persona")["localHistory"].is_null());
+}
+
+#[tokio::test]
+async fn ocr_local_empty_read_is_distinct_from_missing_even_after_migration() {
+    let f = Fixture::new();
+    let (svc, fields) = f.connect().await;
+    f.reply(bubbles(&[]));
+    call(&svc, fields).await;
+    let view = authorize_local(&f, &svc).await;
+    let rows = &view["localHistory"]["rows"];
+    assert_eq!(rows[0]["localState"], "empty");
+    assert_eq!(rows[1]["localState"], "missing");
+    let mut request = local_page(&view, "read-local-history");
+    assert_eq!(call(&svc, request.clone()).await["localState"], "empty");
+    request["recipient"] = json!("测试好友");
+    request["rowKey"] = json!("second");
+    assert_eq!(call(&svc, request).await["localState"], "missing");
+}
+
+#[tokio::test]
+async fn ocr_local_clear_does_not_delete_a_newer_message_at_the_same_offset() {
+    let f = Fixture::new();
+    let (svc, view) = connect_local(&f).await;
+    f.reply(bubbles(&["上次记录"]));
+    let saved = call(&svc, local_page(&view, "directory-read")).await;
+    f.reply(json!({"rows":[row("key","测试群",1)]}));
+    let mut next = bubbles(&["新消息"; 100]);
+    next["history"]["reason"] = json!("limit");
+    f.reply(next);
+    svc.poll_inbox("owner", "persona").await;
+    let mut one = clear(&svc);
+    one["windowsLocalHistoryVersion"] = json!(1);
+    one["localHistoryId"] = view["localHistory"]["id"].clone();
+    one["scope"] = json!("message");
+    one["messageSeq"] = saved["messages"][0]["seq"].clone();
+    one["messageIndex"] = json!(0);
+    one["localSavedAt"] = saved["localSavedAt"].clone();
+    assert_eq!(call(&svc, one).await["cleared"], true);
+    let mut collected = local_page(&view, "directory-read");
+    collected["cachedOnly"] = json!(true);
+    let page = call(&svc, collected).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(page["messages"][0]["text"], "新消息");
+    let shown = call(&svc, local_page(&view, "read-local-history")).await;
+    assert_eq!(shown["localState"], "cleared");
+    assert_eq!(svc.view("owner", "persona")["wechatUnread"], 1);
 }

@@ -8,6 +8,7 @@ using System.Drawing;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 public class SyntheticHistoryClient : Form {
+    public Bitmap Photo;
     [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr hwnd);
     protected override bool ShowWithoutActivation { get { return true; } }
     public SyntheticHistoryClient() {
@@ -20,6 +21,11 @@ public class SyntheticHistoryClient : Form {
     }
     public int Px(int n) {return (n*GetDpiForWindow(Handle)+48)/96;}
     protected override void OnPaint(PaintEventArgs e) {
+        if(Photo!=null) {
+            e.Graphics.FillRectangle(Brushes.Black,0,0,ClientSize.Width,Px(41));
+            e.Graphics.DrawImageUnscaled(Photo,1,Px(41));
+            return;
+        }
         using(var texture=new Bitmap(100,100)) {
             for(int i=0;i<100;i++) for(int j=0;j<100;j++)
                 texture.SetPixel(i,j,Color.FromArgb(80+i,50+j,12));
@@ -28,6 +34,7 @@ public class SyntheticHistoryClient : Form {
                 if(i==0 || i==2) e.Graphics.DrawImage(texture,Px(10)+Px(20),y,Px(32),Px(32));
                 if(i==1 || i==2) e.Graphics.DrawImage(texture,Px(510)-Px(52),y,Px(32),Px(32));
             }
+            e.Graphics.DrawImage(texture,Px(85),Px(375),Px(180),Px(105));
         }
     }
 }
@@ -44,6 +51,47 @@ try {
     $r=[WxWindow]::HistoryBubbleDirections($test.Handle,$rects)
     $result=($r -join ',')
     if ($result -cne 'incoming,outgoing,,') { throw ('Wrong directions '+$result) }
+    $photos=[string[]]::new(4)
+    $sides=[WxWindow]::HistoryBubbleSlots($test.Handle,$rects,$photos)
+    if (($sides -join ',') -cne $result -or $photos[2] -or $photos[3]) { throw 'ambiguous avatar' }
+    foreach ($photo in $photos[0..1]) {
+        if (!$photo.StartsWith('data:image/png;base64,iVBORw0KGgo') -or $photo.Length -gt 10000) { throw 'avatar missing' }
+    }
+    $icons=[WxWindow]::SessionAvatarSlots($test.Handle,$rects)
+    if (!$icons[0] -or $icons[1] -or !$icons[2] -or $icons[3]) { throw 'wrong directory avatar column' }
+    $preview=[WxWindow]::HistoryImagePreview($test.Handle,($p.X+$test.Px(10)),($p.Y+$test.Px(360)),($p.X+$test.Px(510)),($p.Y+$test.Px(490)),'incoming')
+    if (!$preview -or !$preview.StartsWith('data:image/jpeg;base64,/9j/')) { throw 'covered image absent' }
+    # Generate a nonuniform picture and its own independently encoded thumbnail.
+    $canvas=[Drawing.Bitmap]::new(800,460)
+    try {
+        $g=[Drawing.Graphics]::FromImage($canvas)
+        $g.Clear([Drawing.Color]::White)
+        $g.FillEllipse([Drawing.Brushes]::RoyalBlue,100,30,230,280)
+        $g.FillRectangle([Drawing.Brushes]::DarkRed,455,60,240,375)
+        $g.Dispose()
+        $small=[WxWindow]::CropPreview($canvas,[Drawing.Rectangle]::new(0,0,800,460))
+        $copy=[WxWindow]::MatchViewerCopy($canvas,[string[]]@($preview,$small))
+        if (!$copy -or $copy[0] -ne '1' -or !$copy[1].StartsWith('data:image/png;base64,')) { throw 'missing large copy' }
+        if ([WxWindow]::MatchViewerCopy($canvas,[string[]]@($small,$small))) { throw 'ambiguous viewer' }
+        if ([WxWindow]::MatchViewerCopy($canvas,[string[]]@($preview))) { throw 'unrelated viewer' }
+        $viewer=[SyntheticHistoryClient]::new()
+        try {
+            $viewer.Text='图片和视频'
+            $viewer.Photo=$canvas
+            $viewer.ClientSize=[Drawing.Size]::new(802,(461+$viewer.Px(41)))
+            $viewer.Show()
+            $viewer.Refresh()
+            [Windows.Forms.Application]::DoEvents()
+            $focus=[WxWindow]::GetForegroundWindow()
+            $rendered=[WxWindow]::OpenViewerCopy($test.Handle,$PID,[string[]]@($small))
+            if (!$rendered -or $rendered[0] -ne '0' -or !$rendered[1].StartsWith('data:image/png;base64,')) { throw 'missing rendered copy' }
+            if ($focus -ne [WxWindow]::GetForegroundWindow()) { throw 'unexpected focus change' }
+            $viewer.Text='unrelated'
+            if ([WxWindow]::OpenViewerCopy($test.Handle,$PID,[string[]]@($small))) { throw 'unrelated window captured' }
+        } finally { $viewer.Dispose() }
+        $canvas.RotateFlip([Drawing.RotateFlipType]::Rotate180FlipNone)
+        if ([WxWindow]::MatchViewerCopy($canvas,[string[]]@($small))) { throw 'same size but different picture' }
+    } finally { $canvas.Dispose() }
     $test.Hide()
     if ([WxWindow]::HistoryBubbleDirections($test.Handle,$rects)) {throw 'read hidden target'}
     'synthetic client pass'

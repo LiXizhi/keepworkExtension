@@ -321,13 +321,26 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
         class WxWindow {
             static [int] $position=143
             static [int] $generation
+            static [bool] $singleOnly
+            static [bool] $blocked
+            static [bool] $takeover
+            static [int] $largeIgnored
+            static [int] $singleSteps
+            static [int] $avatarCalls
+            static [string[]] SessionAvatarSlots([IntPtr]$h,[int[]]$slots){
+                [WxWindow]::avatarCalls++
+                throw 'optional avatar capture failed'
+            }
             static [bool] IsWindowVisible([IntPtr]$h){return $true}
             static [bool] IsIconic([IntPtr]$h){return $false}
-            static [IntPtr] GetForegroundWindow(){return [IntPtr]7}
+            static [IntPtr] GetForegroundWindow(){if([WxWindow]::singleOnly){return [IntPtr]9};return [IntPtr]7}
             static [uint32] InputTick(){return 0}
-            static [bool] UserChanged([uint32]$tick,[IntPtr]$h){return $false}
+            static [bool] UserChanged([uint32]$tick,[IntPtr]$h){return [WxWindow]::takeover -and [WxWindow]::largeIgnored -gt 0}
             static [bool] WheelList([IntPtr]$h,[int]$x,[int]$y,[int]$units){
                 if($h -ne [IntPtr]7){throw 'wrong window'}
+                if([WxWindow]::singleOnly -and [Math]::Abs($units) -gt 120){[WxWindow]::largeIgnored++;return $true}
+                if([Math]::Abs($units) -eq 120){[WxWindow]::singleSteps++}
+                if([WxWindow]::blocked){return $true}
                 if([WxWindow]::position -eq 3475 -and $units -lt 0){[WxWindow]::generation=1}
                 [WxWindow]::position=[Math]::Max(0,[Math]::Min(3475,[int]([WxWindow]::position+$units/2)))
                 return $true
@@ -384,6 +397,31 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
             }
             try {Assert-WxTarget $packet $true; throw "unsafe rebind: $case"}catch{if($_.Exception.Message -notin 'chat-target','chat-row-changed'){throw}}
         }
+        # Qt acknowledges a large background wheel event, but leaves the viewport unchanged.
+        [WxWindow]::position=143
+        [WxWindow]::singleOnly=$true
+        [WxWindow]::singleSteps=0
+        $request=@{action='directory'}
+        $retry=Read-WxDirectory $grant $null
+        if(!$retry.complete -or !$retry.restored -or $retry.rows.Count -ne 62 -or [WxWindow]::position -ne 143 -or
+           [WxWindow]::largeIgnored -ne 1 -or [WxWindow]::singleSteps -lt 10){throw "stalled wheel: $($retry.notice)"}
+        [WxWindow]::position=0
+        [WxWindow]::blocked=$true
+        [WxWindow]::singleSteps=0
+        $stuck=Read-WxDirectory $grant $null
+        if($stuck.complete -or [WxWindow]::singleSteps -ne 2){throw 'unresponsive list must stop after one probe per direction'}
+        [WxWindow]::singleSteps=0
+        [WxWindow]::largeIgnored=0
+        [WxWindow]::takeover=$true
+        $stopped=Read-WxDirectory $grant $null
+        if($stopped.complete -or [WxWindow]::singleSteps -ne 0 -or [WxWindow]::largeIgnored -ne 1){throw 'retried after takeover'}
+        [WxWindow]::takeover=$false
+        [WxWindow]::blocked=$false
+        [WxWindow]::singleOnly=$false
+        $request.includeDirectoryAvatars=$true
+        $withPhotos=Read-WxDirectory @{pid=12;chatReadVersion=1;imagePreview=$true} $null
+        if(!$withPhotos.complete -or !$withPhotos.restored -or $withPhotos.rows.Count -ne 62 -or
+           [WxWindow]::avatarCalls -ne 1){throw 'optional avatar capture blocked UIA scrolling'}
         'ok'
     `;
     const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
@@ -1326,23 +1364,29 @@ test('history direction samples an obscured client and leaves ambiguous avatars 
     const end=source.indexOf('[void][WxWindow]::SetProcessDPIAware()');
     assert.ok(start>=0 && end>start);
     const fixture=fs.readFileSync(path.join(__dirname,'fixtures/wechat-avatar-slots.ps1'),'utf8');
+    // WindowFromPhysicalPoint can still hit an offscreen WinForms window.
+    // Force the covered path without capturing anything from the user's desktop.
+    const covered=source.slice(start,end).replace(/static bool SlotVisible\([^)]*\) \{[\s\S]*?\n  \}/,
+        'static bool SlotVisible(IntPtr main,int x,int y,int width,int height) { return false; }');
+    assert.notEqual(covered,source.slice(start,end));
     const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
     const run=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-STA','-Command',
         '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
-        {input:fixture.replace('# NATIVE_AVATAR_FUNCTIONS',()=>source.slice(start,end)),windowsHide:true,encoding:'utf8',timeout:20000});
+        {input:fixture.replace('# NATIVE_AVATAR_FUNCTIONS',()=>covered),windowsHide:true,encoding:'utf8',timeout:20000});
     assert.equal(run.trim(),'synthetic client pass');
 });
 
 test('WeChat preview crop excludes group labels, rejects clipped or unaligned rows and bounds HiDPI thumbnails',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript}=require('../src/core/wechatWindowScript.ts');
-    const crop=wechatWindowScript.match(/^  public static string CropPreview\(.*?^  \}/ms)?.[0];
+    const crop=wechatWindowScript.match(/^  public static Rectangle PreviewBounds\(.*?^  public static string CropPreview\(.*?^  \}/ms)?.[0];
     assert.ok(crop);
     const script=`
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing.dll -TypeDefinition @'
 using System;
+using System.Drawing;
 public static class PreviewFixture {
 ${crop}
 }
@@ -1361,7 +1405,11 @@ foreach($mode in 'incoming','outgoing','clipped','wrong-side','empty','hidpi') {
             $g.FillRectangle([Drawing.Brushes]::RoyalBlue,$x,30,200,125)
         }
     } finally { $g.Dispose() }
-    try { $url=[PreviewFixture]::CropPreview($bitmap,$out,(96*$scale)) } finally { $bitmap.Dispose() }
+    try {
+        $bounds=[PreviewFixture]::PreviewBounds($bitmap,$out,(96*$scale))
+        $url=if(!$bounds.IsEmpty){[PreviewFixture]::CropPreview($bitmap,$bounds)}
+        if ($url -and ($bounds.Y -ne 30*$scale -or $bounds.X -ne $x*$scale)) { throw 'wrong click bounds' }
+    } finally { $bitmap.Dispose() }
     if(!$url) { "$mode none"; continue }
     $stream=[IO.MemoryStream]::new([Convert]::FromBase64String($url.Split(',')[1]))
     $image=[Drawing.Bitmap]::FromStream($stream)
@@ -1373,6 +1421,25 @@ foreach($mode in 'incoming','outgoing','clipped','wrong-side','empty','hidpi') {
         {encoding:'utf8',timeout:15000,windowsHide:true});
     assert.deepEqual(result.trim().split(/\r?\n/),['incoming 200x125','outgoing 200x125','clipped none',
         'wrong-side none','empty none','hidpi 320x200']);
+});
+
+test('chat media deduplicates verified avatars and opens only an unchanged unique image in the selected conversation',
+    {skip:process.platform !== 'win32'}, () => {
+    const {wechatWindowScript}=require('../src/core/wechatWindowScript.ts');
+    const names=['Get-WechatNoticeKey','Get-WxHistoryPage','Add-WxChatAvatars','Find-WxChatImage','Seek-WxChatImage','Open-WxChatImage',
+        'Find-WxTargetRow','Assert-WxTarget','Read-ChatWindow'];
+    const functions=names.map(name=>{
+        const start=wechatWindowScript.indexOf('function '+name+'(');
+        const end=wechatWindowScript.indexOf('\n}',start);
+        assert.ok(start>=0 && end>start,name);
+        return wechatWindowScript.slice(start,end+2);
+    }).join('\n').replaceAll('[Windows.Automation.Automation]::Compare','[object]::ReferenceEquals');
+    const fixture=fs.readFileSync(path.join(__dirname,'fixtures/wechat-chat-media.ps1'),'utf8');
+    const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const result=require('node:child_process').execFileSync(shell,['-NoProfile','-NonInteractive','-STA','-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'],
+        {input:fixture.replace('# NATIVE_MEDIA_FUNCTIONS',()=>functions),windowsHide:true,encoding:'utf8',timeout:15000});
+    assert.equal(result.trim(),'media pass');
 });
 
 test('native chat read requires separate consent and returns stable visible text and image markers from a single matching chat',
@@ -1688,6 +1755,15 @@ function Get-Candidates {
 }
 function Restore-TrayCandidate { $script:wakeAttempts++; return $scenario -eq 'woken' }
 function Resolve-Grant($grant) { return $grant.pid -eq 1 -and $grant.hwnd -eq '0' }
+function Wait-InboxConsentIdle {}
+function Get-InboxIdentity($grant,$interactive,[bool]$localHistory) {
+    if (!$interactive) { throw 'unexpected background account check' }
+    $script:probed=$true
+    $script:strict=$localHistory
+    $grant.ocrAccount='wxid_fixture'; $grant.ocrInboxVersion=1; $grant.ocrAvatar='fixture'
+    $grant.chatReadVersion=1; $grant.history=$true
+    return $grant
+}
 function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     $script:taskbar=$form.ShowInTaskbar
     $script:defaultButton=[string]$form.AcceptButton.DialogResult
@@ -1708,6 +1784,12 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
         $script:preselected=($fixtureAllow.Enabled -and $fixtureCombo.SelectedIndex -eq 0 -and !$scanTimer.Enabled)
         if ($fixtureCombo.Items.Count -gt 1) { $fixtureCombo.SelectedIndex=1; $script:canApprove=$fixtureAllow.Enabled }
     }
+    if ($request.offerUnified -and $request.offerTargetDraft) {
+        $options=@($form.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] })
+        $expected='AllowSessionSend','AllowChatRead','AllowHistory','AllowImagePreview','AllowTargetDraft','AllowOcrFallback','AllowLocalHistory'
+        $script:allDefault=$options.Count -eq 7 -and @($options.Text | Sort-Object -Unique).Count -eq 7 -and
+            !@(Compare-Object $expected $options.Name).Count -and !@($options | Where-Object { !$_.Checked -or !$_.Enabled }).Count
+    }
     if ($scenario -in 'timeout','missing') {
         $onTick.Invoke($timer,@([EventArgs]::Empty))
     }
@@ -1720,11 +1802,22 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
         $script:hasImages=$null -ne $images
         $history=$form.Controls['AllowHistory']
         $script:hasHistory=$null -ne $history
+        if ($images -and (!$images.Checked -or !$chat.Checked)) { throw 'both read options should start checked' }
+        $localBox=$form.Controls['AllowLocalHistory']
+        if ($scenario -like 'grant-local-*') {
+            if (!$localBox -or !$localBox.Checked -or !$localBox.Enabled) { throw 'local history must start checked' }
+            if ($scenario -eq 'grant-local-unchecked') { $localBox.Checked=$false }
+            if ($scenario -eq 'grant-local-chat-off') { $chat.Checked=$false }
+            if ($scenario -eq 'grant-local-history-off') { $history.Checked=$false }
+            if ($scenario -like '*-off') {
+                $fallbackBox=$form.Controls['AllowOcrFallback']
+                if ($localBox.Enabled -or $localBox.Checked -or $fallbackBox.Enabled -or $fallbackBox.Checked) { throw 'dependent access still enabled' }
+                if ($images.Checked -ne $chat.Checked -or $images.Enabled -ne $chat.Checked) { throw 'invalid image access' }
+            }
+            if ($scenario -eq 'grant-local-only') { $form.Controls['AllowOcrFallback'].Checked=$false }
+        } elseif ($localBox) { throw 'unexpected local history control' }
         if ($history -and $scenario -eq 'grant-chat') { $history.Checked=$false }
-        if ($images) {
-            if (!$images.Checked -or !$chat.Checked) { throw 'both read options should start checked' }
-            if ($scenario -eq 'grant-chat') { $images.Checked=$false }
-        }
+        if ($images -and $scenario -eq 'grant-chat') { $images.Checked=$false }
         if ($chat -and $scenario -eq 'grant-default') { $chat.Checked=$false }
         if ($images -and !$chat.Checked -and $images.Enabled) { throw 'preview must follow chat read consent' }
         if ($history -and !$chat.Checked -and $history.Enabled) { throw 'history must follow chat read consent' }
@@ -1741,7 +1834,8 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
     return [Windows.Forms.DialogResult]::Cancel
 }
 ${hiddenPicker}
-$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat','grant-target') {
+$cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat','grant-target',
+    'grant-local-unchecked','grant-local-only','grant-local-history-off','grant-local-chat-off','grant-local-ocr','grant-local-fallback','grant-local-reconnect') {
     $request=@{action='select';persona='fixture'}
     if ($scenario -in 'grant-default','grant-session') { $request.offerSessionSend=$true }
     if ($scenario -eq 'grant-target') { $request.offerSessionSend=$true;$request.offerTargetDraft=$true }
@@ -1749,6 +1843,18 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
     if ($scenario -in 'grant-default','grant-session','grant-invalid','grant-chat') { $request.offerImagePreview=$true }
     if ($scenario -in 'grant-default','grant-session','grant-invalid','grant-chat') { $request.offerHistory=$true }
     if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session'; $request.offerChatRead='true'; $request.chatReadVersion=1 }
+    if ($scenario -like 'grant-local-*' -or $scenario -in 'cancel','timeout') {
+        $request.offerChatRead=$true; $request.offerHistory=$true; $request.offerLocalHistory=$true
+        if ($scenario -eq 'grant-local-reconnect') { $request.savedInboxScope='fixture' }
+        if ($scenario -eq 'grant-local-ocr') { $request.offerOcrInbox=$true }
+        else { $request.offerUnified=$true; $request.offerOcrFallback=$true; $request.offerImagePreview=$true }
+        if ($scenario -in 'cancel','timeout','grant-local-fallback','grant-local-reconnect') {
+            $request.offerSessionSend=$true; $request.offerTargetDraft=$true; $request.offerChatMedia=$true
+        }
+    }
+    if ($scenario -eq 'grant-invalid') { $request.offerLocalHistory=$true }
+    if ($scenario -eq 'grant-session') { $request.offerLocalHistory='true' }
+    $script:probed=$false; $script:strict=$false; $script:allDefault=$false
     $script:scans=0; $script:activations=0; $script:wakeAttempts=0
     $script:canApprove=$false
     [WxWindow]::foregroundRequests=0
@@ -1762,7 +1868,9 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
       needsSelection=$script:needsSelection; canApprove=$script:canApprove; hasOption=$script:hasOption;
       initiallyChecked=$script:initiallyChecked; sendMode=$packet.value.sendMode; hasChat=$script:hasChat; initialChat=$script:initialChat;
       chatVersion=$packet.value.chatReadVersion; targetVersion=$packet.value.targetDraftVersion; hasImages=$script:hasImages; images=$packet.value.imagePreview;
-      hasHistory=$script:hasHistory; history=$packet.value.history}
+      hasHistory=$script:hasHistory; history=$packet.value.history; probed=$script:probed; strict=$script:strict; allDefault=$script:allDefault
+      localAccess=($packet.value.localHistoryAccount -ceq 'wxid_fixture'); fallback=$packet.value.ocrFallback
+      ocr=($packet.value.ocrInboxVersion -eq 1); hasProfile=!!($packet.value.ocrAccount -or $packet.value.ocrAvatar)}
 }
 ConvertTo-Json -InputObject @($cases) -Compress
 `;
@@ -1818,6 +1926,28 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.deepEqual(selections.map(row => row.images), [null,null,true,null,null]);
     assert.deepEqual(selections.map(row => row.hasHistory), [false,true,true,false,true]);
     assert.deepEqual(selections.map(row => row.history), [null,null,true,null,null]);
+    const local = result.slice(12);
+    for (const key of ['localAccess','probed','strict']) {
+        assert.deepEqual(local.map(row => row[key]), [false,true,false,false,true,true,true], key);
+        assert.ok(result.slice(0,12).every(row => !row[key]), 'legacy picker must not request offline access');
+    }
+    assert.deepEqual(local.map(row => row.fallback), [true,null,null,null,null,true,true]);
+    for (const key of ['ocr','hasProfile']) {
+        assert.deepEqual(local.map(row => row[key]), [false,false,false,false,true,false,false], key);
+    }
+    assert.ok(local.slice(0,5).every(row => !row.sendMode && !row.targetVersion));
+    for (const row of [...result.slice(0,2), ...local.slice(-2)]) {
+        assert.equal(row.allDefault, true, 'seven distinct permissions should start selected for ' + row.name);
+        if (row.ok) {
+            assert.equal(row.sendMode, 'session');
+            assert.equal(row.targetVersion, 1);
+            assert.equal(row.images, true);
+            assert.equal(row.chatVersion, 1);
+            assert.equal(row.history, true);
+        } else {
+            assert.ok(!row.probed && !row.localAccess && !row.sendMode && !row.targetVersion);
+        }
+    }
     for (const [index, response] of result.entries()) {
         assert.equal(response.ok, index >= 6, response.error);
         assert.equal(response.wakeAttempts, ['late','missing','woken'].includes(response.name) ? 1 : 0, response.name);

@@ -40,6 +40,7 @@ pub(super) fn available() -> bool {
 fn uses_ocr(input: &Value) -> bool {
     input["window"]["ocrInboxVersion"] == 1
         || input["offerOcrInbox"] == true
+        || (input["action"] == "select" && input["offerLocalHistory"] == true)
         || matches!(input["action"].as_str(), Some("ocr-identify" | "ocr-search" | "ocr-fallback"))
 }
 
@@ -206,6 +207,13 @@ try {
 
     pub(super) async fn request(mut input: Value) -> Result<Value, PersonaError> {
         input["uiaOnly"] = json!(uia_only());
+        // Only fallback needs the verified ID to match a previously selected
+        // account. Ordinary UIA operations must not transport profile data.
+        if input["action"] != "ocr-fallback" {
+            if let Some(window) = input.get_mut("window").and_then(Value::as_object_mut) {
+                window.remove("localHistoryAccount");
+            }
+        }
         if input["uiaOnly"] == true {
             if !uia_read_allowed(&input) {
                 return Err(PersonaError::unsupported("微信 UIA 只读诊断中，未执行此操作"));
@@ -356,7 +364,8 @@ try {
             "discover" => 10,
             "fill-draft" => 75,
             "fill-target-draft" | "submit-target-text" | "read-visual-chat" => 30,
-            "read" | "verify-row" => 18,
+            "open-image" if input["seekImage"] == true => 105,
+            "read" | "verify-row" | "open-image" => 18,
             "directory" if input["window"]["unified"] == true => 165,
             "directory" => 125,
             "read-chat" if bundled && input["includeHistory"] == true && input["background"] != true => 200,
@@ -393,6 +402,8 @@ try {
             .map_err(|_| PersonaError::bad(failure))?;
         let limit = if action == "directory" {
             8 * 1024 * 1024
+        } else if action == "read-chat" && input["includeImageCache"] == true {
+            4 * 1024 * 1024
         } else if action == "read-chat" && (bundled || input["includeHistory"] == true) {
             2 * 1024 * 1024
         } else {
@@ -451,6 +462,7 @@ try {
                 assert!(!uia_read_allowed(&json!({"action":action})));
             }
             assert!(!uia_read_allowed(&json!({"action":"select","offerOcrInbox":true})));
+            assert!(!uia_read_allowed(&json!({"action":"select","offerLocalHistory":true})));
         }
 
         #[test]
@@ -459,6 +471,7 @@ try {
                 json!({"action":"ocr-identify"}),
                 json!({"action":"ocr-search"}),
                 json!({"action":"select","offerOcrInbox":true}),
+                json!({"action":"select","offerLocalHistory":true}),
                 json!({"action":"send","window":{"ocrInboxVersion":1}}),
                 json!({"action":"observe-chat","window":{"ocrInboxVersion":1}}),
             ] {
@@ -466,6 +479,8 @@ try {
             }
             assert!(!uses_ocr(&json!({"action":"read-chat","window":{"chatReadVersion":1}})));
             assert!(!uses_ocr(&json!({"action":"select","offerOcrInbox":false})));
+            assert!(!uses_ocr(&json!({"action":"select","offerLocalHistory":false})));
+            assert!(!uses_ocr(&json!({"action":"read","window":{"localHistoryAccount":"fixture"}})));
         }
 
         #[cfg(not(any(target_vendor = "win7", feature = "win7-compat")))]

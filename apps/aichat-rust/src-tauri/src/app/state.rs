@@ -49,9 +49,17 @@ pub enum PetBackRoute {
 #[derive(Default)]
 pub struct PetVisibility {
     temporarily_hidden: AtomicBool,
+    creating_window: Mutex<()>,
 }
 
 impl PetVisibility {
+    /// WebView2 pumps messages during construction. A nested request must
+    /// never wait for the outer builder or enter Tauri's WebContext lock.
+    pub(super) fn try_create_window<T>(&self, build: impl FnOnce() -> Option<T>) -> Option<T> {
+        let _creating = self.creating_window.try_lock().ok()?;
+        build()
+    }
+
     pub fn temporarily_hidden(&self) -> bool {
         self.temporarily_hidden.load(Ordering::Relaxed)
     }
@@ -174,6 +182,18 @@ impl AppCore {
 #[cfg(test)]
 mod pet_visibility_tests {
     use super::*;
+
+    #[test]
+    fn pet_creation_skips_reentrant_builds_and_can_retry_after_failure() {
+        let visibility = PetVisibility::default();
+        let first = visibility.try_create_window(|| {
+            let nested = visibility.try_create_window(|| panic!("nested WebView2 builder"));
+            assert_eq!(nested, None::<()>);
+            None::<u32>
+        });
+        assert_eq!(first, None);
+        assert_eq!(visibility.try_create_window(|| Some(1)), Some(1));
+    }
 
     #[test]
     fn each_back_acts_on_the_current_pet_state() {

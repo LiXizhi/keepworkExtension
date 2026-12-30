@@ -40,6 +40,7 @@ impl Mock {
             })),
             "read" | "directory" => self.snapshot.clone(),
             "verify-row" => json!({"verified":true,"recipient":packet["recipient"]}),
+            "open-image" => json!({"requested":true,"recipient":packet["recipient"]}),
             "observe-private-state" => self.private_state.clone().unwrap_or_else(|| {
                 let name = &packet["contacts"][0];
                 let snap = self.receipt.clone().unwrap_or_else(|| json!({"verified":true,"recipient":name,"transcriptId":[1],"bubbleIds":[[1,2,3]],"directions":["incoming"],"questions":["旧问题"]}));

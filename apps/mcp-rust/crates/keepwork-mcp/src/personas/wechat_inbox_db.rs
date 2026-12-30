@@ -1,5 +1,5 @@
-//! Local, account-scoped OCR history. Only the active grant is loaded at
-//! startup. Loading any directory requires a fresh, verified native window.
+//! OCR collection and read-only presentation share a database, not a grant.
+//! Loading the collection still requires a fresh, verified native window.
 use super::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
@@ -16,10 +16,24 @@ fn encode<T: Serialize>(v: &T) -> Result<String, PersonaError> {
     serde_json::to_string(v).map_err(disk)
 }
 
-pub(super) struct Store(Connection);
+pub(in super::super) struct Store(Connection);
 
 impl Store {
-    pub(super) fn open(dir: &Path) -> Result<Self, PersonaError> {
+    pub(in super::super) fn connection(&self) -> &Connection {
+        &self.0
+    }
+
+    pub(in super::super) fn transaction<T>(
+        &self,
+        update: impl FnOnce(&Connection) -> Result<T, PersonaError>,
+    ) -> Result<T, PersonaError> {
+        let tx = self.0.unchecked_transaction().map_err(disk)?;
+        let value = update(&tx)?;
+        tx.commit().map_err(disk)?;
+        Ok(value)
+    }
+
+    pub(in super::super) fn open(dir: &Path) -> Result<Self, PersonaError> {
         std::fs::create_dir_all(dir).map_err(disk)?;
         let db = Connection::open(dir.join(FILE)).map_err(disk)?;
         db.execute_batch("PRAGMA secure_delete = ON;
@@ -28,6 +42,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS history (scope TEXT NOT NULL, chat TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(scope,chat));
             CREATE TABLE IF NOT EXISTS receipt (scope TEXT NOT NULL, request TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(scope,request));")
             .map_err(disk)?;
+        local::init(&db)?;
         Ok(Self(db))
     }
 
@@ -68,8 +83,15 @@ impl Store {
     }
 
     pub(super) fn history(&self, scope: &str, key: &str) -> Result<History, PersonaError> {
-        Ok(self
-            .0
+        Ok(self.saved_history(scope, key)?.unwrap_or_default())
+    }
+
+    pub(super) fn saved_history(
+        &self,
+        scope: &str,
+        key: &str,
+    ) -> Result<Option<History>, PersonaError> {
+        self.0
             .query_row(
                 "SELECT data FROM history WHERE scope=?1 AND chat=?2",
                 [scope, key],
@@ -79,32 +101,33 @@ impl Store {
             .map_err(disk)?
             .as_deref()
             .map(decode)
-            .transpose()?
-            .unwrap_or_default())
+            .transpose()
     }
 
     // Publish the new sidebar, reminder state and bubbles together. A crash
     // must not leave cleared text accessible via the old preview or vice versa.
-    pub(super) fn save(
+    pub(super) fn save<T>(
         &self,
         scope: &str,
         roster: &Roster,
         updates: &[(String, History)],
-    ) -> Result<(), PersonaError> {
-        let tx = self.0.unchecked_transaction().map_err(disk)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO directory VALUES(?1,?2)",
-            params![scope, encode(roster)?],
-        )
-        .map_err(disk)?;
-        for (key, history) in updates {
+        publish: impl FnOnce(&Connection, &str) -> Result<T, PersonaError>,
+    ) -> Result<T, PersonaError> {
+        self.transaction(|tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO history VALUES(?1,?2,?3)",
-                params![scope, key, encode(history)?],
+                "INSERT OR REPLACE INTO directory VALUES(?1,?2)",
+                params![scope, encode(roster)?],
             )
             .map_err(disk)?;
-        }
-        tx.commit().map_err(disk)
+            for (key, history) in updates {
+                tx.execute(
+                    "INSERT OR REPLACE INTO history VALUES(?1,?2,?3)",
+                    params![scope, key, encode(history)?],
+                )
+                .map_err(disk)?;
+            }
+            publish(tx, scope)
+        })
     }
 
     // Reserve before crossing the process boundary. Even a timeout, a dropped

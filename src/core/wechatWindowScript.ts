@@ -135,6 +135,7 @@ try {
     }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window ($request.directory -eq $true) }
     elseif ($request.action -eq 'directory') { $value=Invoke-WindowChat $request }
+    elseif ($request.action -ceq 'open-image') { $value=Open-WxChatImage $request }
     elseif ($request.action -eq 'verify-row') {
         Assert-WxTarget $request $false
         Assert-WxSelected $request
@@ -211,9 +212,10 @@ try {
         @{ok=$true;value=@{uiaUnavailable=$true}} | ConvertTo-Json -Compress
         return
     }
-    if ($request.window.ocrInboxVersion -eq 1 -or $request.action -cin 'ocr-identify','ocr-fallback' -or $request.offerOcrInbox) {
-        if (($request.action -ceq 'select' -and $request.offerOcrInbox) -or $request.action -ceq 'ocr-fallback') {
+    if ($request.window.ocrInboxVersion -eq 1 -or $request.action -cin 'ocr-identify','ocr-fallback' -or $request.offerOcrInbox -or $request.offerLocalHistory) {
+        if (($request.action -ceq 'select' -and ($request.offerOcrInbox -or $request.offerLocalHistory)) -or $request.action -ceq 'ocr-fallback') {
             $hint=switch ($_.Exception.Message) {
+                'local-history-account' { '无法核实离线记录对应的微信号。请打开本人微信聊天列表后重新连接，或取消勾选「允许离线查看」。' }
                 'scan-user' { '核对微信账号时检测到键鼠操作或窗口切换。请点「连接微信」，授权后暂停操作，等待账号核对框。' }
                 'ocr-capture' { '无法获取微信窗口画面。请还原并放大微信主窗口，再点「连接微信」。' }
                 'ocr-window-state' { '所选微信窗口已隐藏、最小化或归属变化。请打开微信主窗口重新连接。' }
@@ -267,6 +269,7 @@ try {
         'chat-permission' { '请重新连接 Windows 微信并勾选「允许读取指定会话的可见消息」' }
         'chat-name' { '请输入微信会话的完整名称，或至少两个字符的唯一名称后缀' }
         'chat-ambiguous' { '当前可见的多个微信会话符合此名称，请核对完整名称后重试' }
+        'chat-image' { '当前微信窗口中无法唯一确认这张图片，请刷新消息后重试' }
         'chat-target' { '无法精确确认指定会话，请在已授权的微信主窗口打开该会话并使用完整名称重试' }
         'chat-row-changed' { '微信会话位置或标识已变化，请同步全部会话后重新选择。' }
         'scan-user' { '定位会话时检测到键鼠操作。请暂停操作微信，再点「读取可见消息」。' }

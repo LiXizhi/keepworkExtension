@@ -884,6 +884,8 @@ pub fn run() {
             commands::desktop_report_startup_signin,
             super::launch::desktop_get_launch_intent,
             super::launch::desktop_wechat_connect_click,
+            #[cfg(windows)]
+            super::wechat_picture_folder::desktop_wechat_picture_folder,
             super::launch::desktop_acknowledge_launch_intent,
             pet_host::desktop_publish_pet_state,
             super::teacher::desktop_teacher_session,

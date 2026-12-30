@@ -5,6 +5,40 @@ use tauri::{Manager, WebviewWindow};
 #[cfg(any(target_os = "macos", windows))]
 use tauri::{AppHandle, Emitter};
 
+/// Sign-in, pet art and document readiness can arrive in synchronous WebView2
+/// callbacks. Post from a worker so Tauri cannot run the builder inline.
+#[cfg(windows)]
+pub(super) fn queue_visibility_sync(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            super::sync_pet_visibility_on_ui(&app, &app.state::<Arc<AppCore>>());
+        });
+    });
+}
+
+/// WebView2 may process sign-out or visibility changes before build returns.
+/// Keep the newly created window hidden if that invalidated the request.
+pub(super) fn create_for_presentation(
+    core: &AppCore,
+    presentation: &super::PetPresentation,
+    build: impl FnOnce() -> Option<WebviewWindow>,
+) -> Option<WebviewWindow> {
+    let was_hidden = core.pet_visibility.temporarily_hidden();
+    let window = core.pet_visibility.try_create_window(build)?;
+    if core.quitting.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if !matches!(presentation, super::PetPresentation::Hidden) {
+        let hidden_during_build = !was_hidden && core.pet_visibility.temporarily_hidden();
+        if hidden_during_build || !super::pet_available(core) || !core.settings().pet_visible {
+            return None;
+        }
+    }
+    Some(window)
+}
+
 pub(in crate::app) fn pet_is_active(pet: &WebviewWindow) -> tauri::Result<bool> {
     #[cfg(target_os = "macos")]
     {

@@ -1287,9 +1287,34 @@ public static class WxWindow {
 
   // The history reader can run behind another application. Ask the authorized
   // client to paint the paired avatar slots together for a verified viewport.
-  // Never sample the desktop through an occluder or return pixel data.
+  // Direction-only reads never export pixels. The optional photo array is
+  // allocated only for an explicitly authorized directory media read.
   public static string[] HistoryBubbleDirections(IntPtr main,int[] rows) {
+    return HistoryBubbleSlots(main,rows,null);
+  }
+  public static string[] HistoryBubbleSlots(IntPtr main,int[] rows,string[] photos) {
+    return CaptureAvatarSlots(main,rows,photos,false);
+  }
+  public static string[] SessionAvatarSlots(IntPtr main,int[] rows) {
+    if(rows==null || rows.Length>512 || rows.Length%4!=0)return null;
+    var photos=new string[rows.Length/4];
+    return CaptureAvatarSlots(main,rows,photos,true)==null?null:photos;
+  }
+  static bool PrintClientMask(IntPtr main,Bitmap bitmap,Region mask,uint flags) {
+    using (var graphics=Graphics.FromImage(bitmap)) {
+      graphics.Clear(Color.Magenta);
+      IntPtr region=mask.GetHrgn(graphics);
+      try {
+        IntPtr dc=graphics.GetHdc();
+        try {
+          return SelectClipRgn(dc,region)>1 && PrintWindow(main,dc,flags);
+        } finally { graphics.ReleaseHdc(dc); }
+      } finally { DeleteObject(region); }
+    }
+  }
+  static string[] CaptureAvatarSlots(IntPtr main,int[] rows,string[] photos,bool directory) {
     if (rows==null || rows.Length==0 || rows.Length%4!=0 || rows.Length>512) return null;
+    if (photos!=null && photos.Length!=rows.Length/4) return null;
     try {
       uint affinity;
       Rect bounds;
@@ -1307,8 +1332,18 @@ public static class WxWindow {
         int width=0,height=0;
         for (int i=0;i<rows.Length;i+=4) {
           int left=rows[i]+origin.X,top=rows[i+1]+origin.Y,right=rows[i+2]+origin.X;
-          if (left<0 || top<0 || right>bounds.Right || rows[i+3]+origin.Y>bounds.Bottom ||
-              right-left<scale(180) || rows[i+3]-rows[i+1]<scale(38)) continue;
+            if (left<0 || top<0 || right>bounds.Right || rows[i+3]+origin.Y>bounds.Bottom ||
+                right-left<scale(180) || rows[i+3]-rows[i+1]<scale(38)) continue;
+            if (directory) {
+              // Only the icon column of a full, standard-height Qt session row.
+              int heightPx=rows[i+3]-rows[i+1],size=scale(34);
+              if(heightPx<scale(58) || heightPx>scale(76))continue;
+              var face=new Rectangle(left+scale(13),top+(heightPx-size)/2,size,size);
+              slots[i/2]=face;
+              mask.Union(face);
+              width=Math.Max(width,face.Right); height=Math.Max(height,face.Bottom);
+              continue;
+            }
           var a=new System.Drawing.Rectangle(left+scale(20),top+scale(6),w,h);
           var b=new System.Drawing.Rectangle(right-scale(52),a.Y,w,h);
           slots[i/2]=a; slots[i/2+1]=b;
@@ -1320,17 +1355,7 @@ public static class WxWindow {
         // blank surface. Retry that viewport with plain PW_CLIENTONLY.
         foreach (uint flags in new uint[]{3,1})
         using (var bitmap=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format24bppRgb)) {
-          using (var graphics=System.Drawing.Graphics.FromImage(bitmap)) {
-            graphics.Clear(System.Drawing.Color.Magenta);
-            IntPtr region=mask.GetHrgn(graphics);
-            try {
-              IntPtr dc=graphics.GetHdc();
-              try {
-                if (SelectClipRgn(dc,region)<=1) return null;
-                if (!PrintWindow(main,dc,flags)) continue;
-              } finally { graphics.ReleaseHdc(dc); }
-            } finally { DeleteObject(region); }
-          }
+          if (!PrintClientMask(main,bitmap,mask,flags)) continue;
           Point check=new Point(); Rect size;
           if (!ScreenToClient(main,ref check) || check.X!=origin.X || check.Y!=origin.Y ||
               !GetClientRect(main,out size) || size.Right!=bounds.Right || size.Bottom!=bounds.Bottom ||
@@ -1341,7 +1366,16 @@ public static class WxWindow {
             if (slots[i*2].IsEmpty) continue;
             int a=RenderedSlotColors(bitmap,slots[i*2]), b=RenderedSlotColors(bitmap,slots[i*2+1]);
             if (a>4 || b>4) textured=true;
-            sides[i]=AvatarSide(a,b);
+            sides[i]=directory ? (a>4?"incoming":null) : AvatarSide(a,b);
+            if (photos!=null && sides[i]!=null) {
+              var slot=slots[i*2+(sides[i]=="outgoing"?1:0)];
+              using (var face=bitmap.Clone(slot,PixelFormat.Format24bppRgb))
+              using (var small=new Bitmap(face,Math.Min(40,slot.Width),Math.Min(40,slot.Height)))
+              using (var bytes=new System.IO.MemoryStream()) {
+                small.Save(bytes,ImageFormat.Png);
+                photos[i]="data:image/png;base64,"+Convert.ToBase64String(bytes.ToArray());
+              }
+            }
           }
           if (textured) return sides;
         }
@@ -1370,7 +1404,21 @@ public static class WxWindow {
   // Read only the inside of one verified Qt image row from the WeChat client DC.
   // Avoid the avatar columns, the clipboard, the full desktop and the image viewer.
   public static string ImagePreview(IntPtr main,int left,int top,int right,int bottom,string side) {
+    Rectangle target;
+    return ImagePreview(main,left,top,right,bottom,side,out target);
+  }
+  public static string ImagePreview(IntPtr main,int left,int top,int right,int bottom,string side,out Rectangle target) {
+    return ReadImageTile(main,left,top,right,bottom,side,false,out target);
+  }
+  public static string HistoryImagePreview(IntPtr main,int left,int top,int right,int bottom,string side) {
+    Rectangle target;
+    return ReadImageTile(main,left,top,right,bottom,side,true,out target);
+  }
+  static string ReadImageTile(IntPtr main,int left,int top,int right,int bottom,string side,bool history,out Rectangle target) {
+    target=Rectangle.Empty;
     try {
+      uint affinity;
+      if (GetWindowDisplayAffinity(main,out affinity) && affinity!=0) return null;
       int dpi=(int)GetDpiForWindow(main);
       if (dpi<96 || dpi>240 || (side!="incoming" && side!="outgoing")) return null;
       Func<int,int> scale=n=>(n*dpi+48)/96;
@@ -1380,7 +1428,23 @@ public static class WxWindow {
       int x=outgoing?right-inset-w:left+inset;
       Point p=new Point { X=x,Y=top }; Rect bounds;
       if (!ScreenToClient(main,ref p) || !GetClientRect(main,out bounds) || p.X<0 || p.Y<0 ||
-          p.X+w>bounds.Right || p.Y+h>bounds.Bottom || !SlotVisible(main,x,top,w,h)) return null;
+          p.X+w>bounds.Right || p.Y+h>bounds.Bottom) return null;
+      if (!SlotVisible(main,x,top,w,h) || (history && BubbleDirection(main,left,top,right,bottom)=="covered")) {
+        if (!history || !IsWindowVisible(main) || IsIconic(main) || (long)bounds.Right*bounds.Bottom>24000000) return null;
+        var tile=new Rectangle(p.X,p.Y,w,h);
+        using(var mask=new Region(tile))
+        foreach(uint flags in new uint[]{3,1})
+        using(var bitmap=new Bitmap(tile.Right,tile.Bottom,PixelFormat.Format24bppRgb)) {
+          if (!PrintClientMask(main,bitmap,mask,flags)) continue;
+          Point stable=new Point { X=x,Y=top };
+          if (!ScreenToClient(main,ref stable) || stable.X!=p.X || stable.Y!=p.Y || IsIconic(main)) return null;
+          using(var row=bitmap.Clone(tile,PixelFormat.Format24bppRgb)) {
+            var crop=PreviewBounds(row,outgoing,dpi);
+            if(!crop.IsEmpty)return CropPreview(row,crop);
+          }
+        }
+        return null;
+      }
       using (var row=new System.Drawing.Bitmap(w,h,System.Drawing.Imaging.PixelFormat.Format24bppRgb)) {
         using (var graphics=System.Drawing.Graphics.FromImage(row)) {
           IntPtr dc=graphics.GetHdc(), src=GetDC(main);
@@ -1394,13 +1458,16 @@ public static class WxWindow {
         Point check=new Point { X=x,Y=top };
         if (!ScreenToClient(main,ref check) || check.X!=p.X || check.Y!=p.Y ||
             !SlotVisible(main,x,top,w,h) || BubbleDirection(main,left,top,right,bottom)!=side) return null;
-        return CropPreview(row,outgoing,dpi);
+        var crop=PreviewBounds(row,outgoing,dpi);
+        if (crop.IsEmpty) return null;
+        target=new Rectangle(x+crop.X,top+crop.Y,crop.Width,crop.Height);
+        return CropPreview(row,crop);
       }
     } catch (Exception) { return null; }
   }
   // The image is the bottom block, aligned to the sender's side. Stop at
   // the background gap above it so a group member's name stays out of the JPEG.
-  public static string CropPreview(System.Drawing.Bitmap row,bool outgoing,int dpi) {
+  public static Rectangle PreviewBounds(System.Drawing.Bitmap row,bool outgoing,int dpi) {
     int w=row.Width,h=row.Height, min=16*dpi/96;
     int bg=row.GetPixel(w/2,h-2).ToArgb();
     int left=w,right=-1,top=h,bottom=-1;
@@ -1419,18 +1486,122 @@ public static class WxWindow {
     }
     int width=right-left+1,height=bottom-top+1;
     if (width<min || height<min || left<1 || right>=w-1 || top<1 || bottom>=h-1 ||
-        (outgoing?w-1-right:left)>min*2) return null;
+        (outgoing?w-1-right:left)>min*2) return Rectangle.Empty;
+    return new Rectangle(left,top,width,height);
+  }
+  public static string CropPreview(System.Drawing.Bitmap row,Rectangle crop) {
+    int width=crop.Width,height=crop.Height;
     double ratio=Math.Min(1.0,320.0/Math.Max(width,height));
     using (var thumb=new System.Drawing.Bitmap((int)(width*ratio),(int)(height*ratio))) {
       using (var graphics=System.Drawing.Graphics.FromImage(thumb)) {
         graphics.DrawImage(row,new System.Drawing.Rectangle(0,0,thumb.Width,thumb.Height),
-            left,top,width,height,System.Drawing.GraphicsUnit.Pixel);
+            crop.Left,crop.Top,width,height,System.Drawing.GraphicsUnit.Pixel);
       }
       using (var stream=new System.IO.MemoryStream()) {
         thumb.Save(stream,System.Drawing.Imaging.ImageFormat.Jpeg);
         return "data:image/jpeg;base64,"+Convert.ToBase64String(stream.ToArray());
       }
     }
+  }
+  // The user may already have an image open. Sample only its Weixin-owned
+  // client surface, without activating, moving, opening or closing a window.
+  // Never copy the desktop, toolbar, clipboard, or an unmatched viewer image.
+  static bool IsPhotoViewer(IntPtr view,int pid) {
+    int actual; uint affinity;
+    if(view==IntPtr.Zero || GetWindowThreadProcessId(view,out actual)==0 || actual!=pid ||
+       !IsWindowVisible(view) || IsIconic(view) || GetAncestor(view,2)!=view ||
+       !GetWindowDisplayAffinity(view,out affinity) || affinity!=0)return false;
+    string title=WindowText(view);
+    return title=="图片和视频" || title=="Photos and Videos" || title=="圖片和影片";
+  }
+  static Bitmap SmallSample(Bitmap source,Rectangle bounds) {
+    var small=new Bitmap(48,36,PixelFormat.Format24bppRgb);
+    using(var g=Graphics.FromImage(small)) {
+      g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+      g.PixelOffsetMode=System.Drawing.Drawing2D.PixelOffsetMode.Half;
+      g.DrawImage(source,new Rectangle(0,0,48,36),bounds,GraphicsUnit.Pixel);
+    }
+    return small;
+  }
+  static bool SamePicture(Bitmap a,Bitmap b) {
+    double x=0,y=0,xx=0,yy=0,xy=0,err=0,n=0;
+    // Ignore WeChat's rounded thumbnail corners. A flat field or a similar
+    // aspect ratio alone cannot establish an image match.
+    for(int j=1;j<35;j++) for(int i=1;i<47;i++) {
+      Color p=a.GetPixel(i,j),q=b.GetPixel(i,j);
+      double u=(p.R+2*p.G+p.B)/4.0,v=(q.R+2*q.G+q.B)/4.0;
+      x+=u;y+=v;xx+=u*u;yy+=v*v;xy+=u*v;n++;
+      err+=Math.Abs(p.R-q.R)+Math.Abs(p.G-q.G)+Math.Abs(p.B-q.B);
+    }
+    double vx=xx-x*x/n,vy=yy-y*y/n;
+    return vx>n*20 && vy>n*20 && err/(n*3)<10 && xy-x*y/n>0.94*Math.Sqrt(vx*vy);
+  }
+  public static string[] MatchViewerCopy(Bitmap canvas,string[] previews) {
+    if(canvas==null || previews==null || previews.Length>100)return null;
+    int match=-1;
+    Rectangle crop=Rectangle.Empty;
+    for(int i=0;i<previews.Length;i++) {
+      string url=previews[i], prefix="data:image/jpeg;base64,";
+      if(url==null || !url.StartsWith(prefix,StringComparison.Ordinal) || url.Length>220000)continue;
+      using(var bytes=new System.IO.MemoryStream(Convert.FromBase64String(url.Substring(prefix.Length))))
+      using(var photo=new Bitmap(bytes)) {
+        if(photo.Width<32 || photo.Height<32 || photo.Width>320 || photo.Height>320)continue;
+        double scale=Math.Min((double)canvas.Width/photo.Width,(double)canvas.Height/photo.Height);
+        if(scale<1.45)continue;
+        int w=(int)Math.Round(photo.Width*scale),h=(int)Math.Round(photo.Height*scale);
+        var area=new Rectangle((canvas.Width-w)/2,(canvas.Height-h)/2,w,h);
+        using(var a=SmallSample(photo,new Rectangle(0,0,photo.Width,photo.Height)))
+        using(var b=SmallSample(canvas,area)) {
+          if(!SamePicture(a,b))continue;
+        }
+        if(match>=0)return null;
+        match=i;crop=area;
+      }
+    }
+    if(match<0)return null;
+    using(var copy=canvas.Clone(crop,PixelFormat.Format24bppRgb))
+    using(var output=new System.IO.MemoryStream()) {
+      copy.Save(output,System.Drawing.Imaging.ImageFormat.Png);
+      if(output.Length>1100000) {
+        output.SetLength(0);output.Position=0;
+        copy.Save(output,System.Drawing.Imaging.ImageFormat.Jpeg);
+      }
+      if(output.Length>1100000)return null;
+      string type=output.GetBuffer()[0]==137?"png":"jpeg";
+      return new string[]{match.ToString(),"data:image/"+type+";base64,"+Convert.ToBase64String(output.ToArray())};
+    }
+  }
+  public static string[] OpenViewerCopy(IntPtr main,int pid,string[] previews) {
+    try {
+      int actual;
+      if(main==IntPtr.Zero || GetWindowThreadProcessId(main,out actual)==0 || actual!=pid)return null;
+      IntPtr view=IntPtr.Zero;
+      foreach(IntPtr h in ProcessWindows(pid)) {
+        if(h==main || !IsPhotoViewer(h,pid))continue;
+        if(view!=IntPtr.Zero)return null;
+        view=h;
+      }
+      Rect r;
+      if(view==IntPtr.Zero || !GetClientRect(view,out r))return null;
+      int dpi=(int)GetDpiForWindow(view);
+      if(dpi<96 || dpi>240 || r.Right<160 || r.Bottom<180 || (long)r.Right*r.Bottom>10000000)return null;
+      int top=(41*dpi+48)/96;
+      var area=new Rectangle(1,top,r.Right-2,r.Bottom-top-1);
+      using(var surface=new Bitmap(r.Right,r.Bottom,PixelFormat.Format24bppRgb))
+      using(var mask=new Region(area)) {
+        foreach(uint flags in new uint[]{3,1}) {
+          if(!IsPhotoViewer(view,pid) || !PrintClientMask(view,surface,mask,flags))continue;
+          Rect fresh;
+          if(!IsPhotoViewer(view,pid) || !GetClientRect(view,out fresh) ||
+             fresh.Right!=r.Right || fresh.Bottom!=r.Bottom)return null;
+          using(var canvas=surface.Clone(area,PixelFormat.Format24bppRgb)) {
+            var result=MatchViewerCopy(canvas,previews);
+            if(result!=null)return result;
+          }
+        }
+      }
+    } catch(Exception) { /* A closed or inaccessible viewer must not break history. */ }
+    return null;
   }
   public static int RightClickBubble(IntPtr main,int pid,int physicalX,int physicalY) {
     return ClickPhysical(main,pid,physicalX,physicalY,true,IntPtr.Zero);

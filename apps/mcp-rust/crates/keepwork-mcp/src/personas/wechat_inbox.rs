@@ -7,14 +7,14 @@ use uuid::Uuid;
 mod db;
 #[path = "wechat_inbox_history.rs"]
 mod history;
-use db::Store;
+pub(super) use db::Store;
 use history::{Entry, History, Roster};
 
 #[cfg(test)]
 #[path = "wechat_inbox_tests.rs"]
 mod tests;
 
-const FILE: &str = "wechat-inbox-v1.sqlite3";
+pub(super) const FILE: &str = "wechat-inbox-v1.sqlite3";
 const IDENTITY: &str = "微信账号尚未核实，已暂停收发。请重新连接并确认本人微信号";
 const GAP: &str = "部分消息未能连续核实，请在微信核对或重新同步历史";
 
@@ -53,6 +53,9 @@ pub(super) struct Inbox {
     polls: usize,
     cursor: usize,
     recent: Option<String>,
+    // Only a complete interactive refresh can acknowledge a new reminder.
+    // This evidence intentionally expires when the helper restarts.
+    displayed: Option<(String, u64)>,
 }
 
 impl Inbox {
@@ -79,6 +82,7 @@ impl Inbox {
             polls: 0,
             cursor: 0,
             recent: None,
+            displayed: None,
         }
     }
 
@@ -102,13 +106,23 @@ impl Inbox {
         self.db.revoke()
     }
 
+    pub(super) fn revoke_local_access(&self) -> Result<(), PersonaError> {
+        local::revoke(self.db.connection(), &self.grant.owner, &self.grant.id)
+    }
+
     fn pause(&mut self, retry: bool) {
+        if !retry {
+            // An identity mismatch invalidates the offline grant as well.
+            // A missing window by itself must leave that grant untouched.
+            let _ = self.revoke_local_access();
+        }
         self.window = None;
         self.roster = Roster::default();
         self.session = token();
         self.notice = IDENTITY.into();
         self.retry = retry;
         self.recent = None;
+        self.displayed = None;
         self.stamp = Value::Null;
     }
 
@@ -145,7 +159,7 @@ impl Inbox {
         if v["ocrInboxVersion"] != 1 || window.chat_read_version != Some(1) || !window.history {
             return Err(unverified());
         }
-        let scope = hash(&[owner, id, account]);
+        let scope = local::scope(owner, id, account);
         let send = window.send_mode.as_deref() == Some("session");
         let grant = Grant {
             owner: owner.into(),
@@ -168,7 +182,15 @@ impl Inbox {
         }
         let roster = db.read_directory(&grant.scope)?;
         if previous.is_none() {
-            db.authorize(&grant)?;
+            let local_account = v["localHistoryAccount"].as_str().filter(|a| *a == account);
+            db.transaction(|tx| {
+                db.authorize(&grant)?;
+                local::authorize(tx, owner, id, local_account)?;
+                if local_account.is_some() && !local::has_directory(tx, &grant.scope) {
+                    Self::import_existing(&db, &grant.scope, &roster)?;
+                }
+                Ok(())
+            })?;
         }
         let mut result = Self::new(db, grant);
         result.roster = roster;
@@ -180,6 +202,42 @@ impl Inbox {
         result.window = Some(packet);
         result.notice = "正在核对微信会话列表".into();
         Ok(result)
+    }
+
+    // Import only once, on an explicit native grant. Legacy OCR databases
+    // have a directory timestamp but do not timestamp individual reads.
+    fn import_existing(db: &Store, scope: &str, roster: &Roster) -> Result<(), PersonaError> {
+        if roster.rows.is_empty() && roster.synced == 0 {
+            return Ok(());
+        }
+        let mut rows: Vec<_> = roster.rows.iter().map(Entry::view).collect();
+        for row in &mut rows {
+            row["localSavedAt"] = json!(roster.synced.saturating_mul(1000));
+        }
+        local::save_directory(db.connection(), scope, &rows, roster.complete)?;
+        for row in &roster.rows {
+            if row.ambiguous {
+                continue;
+            }
+            // A successful empty read and a never-opened contact both have
+            // last_seq == 0. Only the former has a history record.
+            let Some(history) = db.saved_history(scope, &row.key)? else {
+                continue;
+            };
+            let messages = history.page(100);
+            let mut page = json!({"verified":true,"recipient":row.name,"isGroup":row.is_group,
+                "historyCleared":row.history_cleared,"lastSeq":row.last_seq,
+                "messages":messages,"localSavedAt":0});
+            local::save_page(
+                db.connection(),
+                scope,
+                &row.key,
+                &row.name,
+                &mut page,
+                !row.gap,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn view(&self, owner: &str, id: &str, mut view: Value) -> Value {
@@ -210,6 +268,11 @@ impl Inbox {
             "待确认微信账号"
         });
         if !ready {
+            if self.retry {
+                // The native window can be offline while a separate read-only
+                // grant is still valid. A rejected identity is never offline.
+                local::decorate(self.db.connection(), owner, id, &mut view);
+            }
             return view;
         }
         let rows: Vec<_> = self.roster.rows.iter().map(Entry::view).collect();
@@ -238,27 +301,41 @@ impl Inbox {
             .fold(0u64, |n, r| n.saturating_add(r.unread)));
         view["rows"] = json!(rows);
         view["directoryRows"] = Value::Array(rows);
+        local::decorate(self.db.connection(), owner, id, &mut view);
         view
     }
 
-    fn commit(
+    fn commit<T>(
         &mut self,
         roster: Roster,
         updates: &[(String, History)],
-    ) -> Result<(), PersonaError> {
-        self.db.save(&self.grant.scope, &roster, updates)?;
+        publish: impl FnOnce(&rusqlite::Connection, &str) -> Result<T, PersonaError>,
+    ) -> Result<T, PersonaError> {
+        let result = self.db.save(&self.grant.scope, &roster, updates, publish)?;
+        if let Some((key, seq)) = &self.displayed {
+            if !roster.rows.iter().any(|r| {
+                r.key == *key && r.last_seq == *seq && !r.pending && !r.gap && !r.ambiguous
+            }) {
+                self.displayed = None;
+            }
+        }
         self.roster = roster;
         self.revision = token();
-        Ok(())
+        Ok(result)
     }
 
-    fn observe(&mut self, v: &Value, search: bool) -> Result<Vec<Value>, PersonaError> {
+    fn observe(
+        &mut self,
+        v: &Value,
+        search: bool,
+        publish: bool,
+    ) -> Result<(Vec<Value>, bool), PersonaError> {
         if !search && v["deferred"] == true {
             self.notice = v["notice"]
                 .as_str()
                 .unwrap_or("等待微信窗口可用")
                 .to_owned();
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let mut roster = self.roster.clone();
         if !search
@@ -270,15 +347,29 @@ impl Inbox {
                 self.roster.synced = now_ms() / 1000;
                 self.notice.clear();
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let results = roster.observe(v, search)?;
-        self.commit(roster, &[])?;
+        let retained = self.commit(roster, &[], |db, scope| {
+            if !publish {
+                return Ok(false);
+            }
+            if search {
+                // Include explicit search matches without promoting the background roster.
+                local::add_search_rows(db, scope, &results)?;
+                return Ok(false);
+            }
+            let complete =
+                v["complete"] == true && v["restored"] == true && v["incremental"] != true;
+            // The collection also retains search hits and older reminders.
+            // Only rows verified in this scan belong to the displayed list.
+            local::save_directory(db, scope, &results, complete)
+        })?;
         if !search {
             self.stamp = v["windowStamp"].clone();
         }
         self.notice = v["notice"].as_str().unwrap_or_default().to_owned();
-        Ok(results)
+        Ok((results, retained))
     }
 
     fn index(&self, input: &Value) -> Result<usize, PersonaError> {
@@ -314,7 +405,15 @@ impl Inbox {
             }
             Some("conversation" | "message") => {
                 let i = self.index(input)?;
-                if input["rowIndex"].as_u64() != Some(i as u64) {
+                // A background scan can reorder the collection independently
+                // of the list the user saw when confirming this operation.
+                let shown = self.view(&self.grant.owner, &self.grant.id, json!({}));
+                let position = input["rowIndex"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(changed)?;
+                let row = &shown["directoryRows"][position];
+                if row["key"] != input["rowKey"] || row["name"] != input["recipient"] {
                     return Err(changed());
                 }
                 i..i + 1
@@ -324,11 +423,21 @@ impl Inbox {
         let mut updates = Vec::new();
         for row in &mut roster.rows[range] {
             let mut history = self.db.history(&self.grant.scope, &row.key)?;
+            // A validated, displayed message can already have aged out of
+            // the background collection. Keep its newer 100 messages intact.
+            if input["windowsLocalHistoryVersion"] == 1 && seq.is_some_and(|n| history.aged_out(n))
+            {
+                continue;
+            }
             row.clear(&mut history, seq)?;
             updates.push((row.key.clone(), history));
         }
         let previous = self.revision.clone();
-        self.commit(roster, &updates)?;
+        let key = input["rowKey"].as_str();
+        self.commit(roster, &updates, |db, scope| {
+            local::clear(db, scope, key, seq)
+        })?;
+        self.displayed = None;
         Ok(
             json!({"cleared":true,"wechatCacheVersion":1,"draftSession":self.session,
             "previousRevision":previous,"wechatCacheRevision":self.revision}),
@@ -339,10 +448,25 @@ impl Inbox {
         let i = self.index(input)?;
         let mut roster = self.roster.clone();
         let row = &mut roster.rows[i];
+        let through = input["lastSeq"].as_u64().ok_or_else(changed)?;
+        if input["windowsLocalHistoryVersion"] == 1
+            && (through != row.last_seq
+                || !self
+                    .displayed
+                    .as_ref()
+                    .is_some_and(|(key, seq)| *key == row.key && *seq == through))
+        {
+            return Err(PersonaError::bad("尚未显示最新消息，已保留未读提醒"));
+        }
         let history = self.db.history(&self.grant.scope, &row.key)?;
-        row.mark(&history, input["lastSeq"].as_u64().ok_or_else(changed)?)?;
+        row.mark(&history, through)?;
         let mut result = json!({"marked":true,"unread":row.unread,"mentioned":row.mentioned});
-        self.commit(roster, &[])?;
+        self.commit(roster, &[], |_, _| Ok(()))?;
+        result["wechatUnread"] = json!(self
+            .roster
+            .rows
+            .iter()
+            .fold(0u64, |sum, r| sum.saturating_add(r.unread)));
         result["wechatCacheRevision"] = json!(self.revision);
         Ok(result)
     }
@@ -350,11 +474,15 @@ impl Inbox {
     fn page(&self, index: usize, limit: usize) -> Result<Value, PersonaError> {
         let row = &self.roster.rows[index];
         let history = self.db.history(&self.grant.scope, &row.key)?;
-        Ok(
-            json!({"verified":true,"recipient":row.name,"messages":history.page(limit),
+        let mut page = Self::history_page(row, &history, limit);
+        page["wechatCacheRevision"] = json!(self.revision);
+        Ok(page)
+    }
+
+    fn history_page(row: &Entry, history: &History, limit: usize) -> Value {
+        json!({"verified":true,"recipient":row.name,"messages":history.page(limit),
             "historyCleared":row.history_cleared,"lastSeq":row.last_seq,"isGroup":row.is_group,
-            "truncated":row.gap,"notice":if row.gap {GAP}else{""},"wechatCacheRevision":self.revision}),
-        )
+            "truncated":row.gap,"notice":if row.gap {GAP}else{""}})
     }
 
     fn read(
@@ -369,6 +497,7 @@ impl Inbox {
         }
         let messages = raw["messages"].as_array().ok_or_else(changed)?;
         let limit = limit(input)?;
+        let publish = !background && input["windowsLocalHistoryVersion"] == 1 && limit == 100;
         let mut roster = self.roster.clone();
         let row = &mut roster.rows[i];
         row.is_group = raw["isGroup"].as_bool().or(row.is_group);
@@ -381,6 +510,9 @@ impl Inbox {
                     "本地已清空，请使用最近消息或重新同步历史",
                 ));
             }
+            if fallback && publish {
+                return Err(PersonaError::bad("微信未接受滚动，同步未完成，请重试。"));
+            }
             let mut v = raw.clone();
             if fallback {
                 v["notice"] = json!("微信未接受滚动，仅显示当前可见消息，未更新本机历史。");
@@ -389,17 +521,28 @@ impl Inbox {
             return Ok(v);
         }
         let mut history = self.db.history(&self.grant.scope, &row.key)?;
-        let partial = matches!(
-            raw["history"]["reason"].as_str(),
-            Some("unverified" | "timeout")
-        );
+        let reason = raw["history"]["reason"].as_str();
+        let partial = if publish {
+            // OCR can hit the 100-bubble cap while processing the last frame
+            // of an interrupted scan, leaving reason=limit alongside a gap.
+            match reason {
+                _ if raw["history"]["unverifiedReason"].is_string() => true,
+                Some("start") => raw["truncated"] == true,
+                Some("limit") => messages.len() != limit,
+                _ => true,
+            }
+        } else {
+            matches!(reason, Some("unverified" | "timeout"))
+        };
+        if publish && partial && input["restoreHistory"] == true && row.history_cleared {
+            return Err(PersonaError::bad("同步未完成，未恢复已清空的历史记录。"));
+        }
         history.merge(row, messages, input["restoreHistory"] == true, partial)?;
         let key = row.key.clone();
-        self.commit(roster, &[(key, history)])?;
-        if !background {
-            self.recent = input["recipient"].as_str().map(str::to_owned);
-        }
-        let mut page = self.page(i, limit.min(messages.len()))?;
+        let name = row.name.clone();
+        let complete = !partial && !row.gap;
+        let mut page = Self::history_page(row, &history, limit.min(messages.len()));
+        let selected_row = publish.then(|| row.view());
         page["history"] = raw["history"].clone();
         if let Some(screens) = raw["history"]["screens"].as_u64() {
             let reason = match raw["history"]["reason"].as_str() {
@@ -414,8 +557,31 @@ impl Inbox {
             } else {
                 ""
             };
-            let gap = if self.roster.rows[i].gap { GAP } else { "" };
+            let gap = if row.gap { GAP } else { "" };
             page["notice"] = json!(format!("检查了 {screens} 屏，{reason}{restore}{gap}"));
+        }
+        self.commit(roster, &[(key.clone(), history)], |db, scope| {
+            if let Some(selected_row) = selected_row {
+                if !local::has_directory(db, scope) {
+                    local::save_directory(db, scope, &[selected_row], false)?;
+                }
+                local::save_page(db, scope, &key, &name, &mut page, complete)?;
+            }
+            Ok(())
+        })?;
+        page["wechatCacheRevision"] = json!(self.revision);
+        if !background {
+            self.recent = Some(name);
+        }
+        if publish && complete && page["localRetained"] != true {
+            if let Some(seq) = page["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|m| m["seq"].as_u64())
+                .filter(|&seq| seq == self.roster.rows[i].last_seq)
+            {
+                self.displayed = Some((key, seq));
+            }
         }
         if self.roster.rows[i].gap {
             self.notice = GAP.into();
@@ -564,6 +730,27 @@ impl PersonaWechat {
             if !still_exists() {
                 return Err(changed());
             }
+            if action == "clear-wechat-cache"
+                && input["scope"] == "message"
+                && input["windowsLocalHistoryVersion"] == 1
+            {
+                // Match the sequence against the exact screen the user saw,
+                // not the same index in a newer background collection. The
+                // revision is checked again under the lock in Inbox::clear.
+                let mut lookup = input.clone();
+                lookup["action"] = json!("read-local-history");
+                let saved = self.local_request(owner, id, &lookup)?;
+                let i = input["messageIndex"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(changed)?;
+                if saved["localSavedAt"] != input["localSavedAt"]
+                    || saved["messages"][i]["seq"] != input["messageSeq"]
+                    || saved["wechatCacheRevision"] != input["wechatCacheRevision"]
+                {
+                    return Err(changed());
+                }
+            }
             let mut state = self.lock();
             let b = state
                 .inbox
@@ -572,7 +759,10 @@ impl PersonaWechat {
                 .ok_or_else(changed)?;
             match action {
                 "unbind" => {
-                    b.revoke()?;
+                    b.db.transaction(|tx| {
+                        b.revoke()?;
+                        local::revoke(tx, owner, id)
+                    })?;
                     state.inbox = None;
                     state.cancel(owner, id, false);
                 }
@@ -656,6 +846,9 @@ impl PersonaWechat {
                 }
                 packet = json!({"action":"select","persona":id,"offerOcrInbox":true,
                     "offerChatRead":true,"offerHistory":true,"offerSessionSend":input["sendGrantVersion"]==1});
+                if input["windowsLocalHistoryVersion"] == 1 {
+                    self.offer_local(owner, id, &mut packet)?;
+                }
                 // The native selector compares a fresh profile with the last
                 // authorized scope. Never take comparison data from the client.
                 if let Some(current) = state.inbox.as_ref() {
@@ -755,6 +948,10 @@ impl PersonaWechat {
                     }
                 }
             }
+            if action == "directory-read" && !background && input["windowsLocalHistoryVersion"] == 1
+            {
+                state.inbox.as_mut().ok_or_else(changed)?.displayed = None;
+            }
             let revision = state.inbox.as_ref().map(|b| b.revision.clone());
             let op = self.begin(
                 &mut state,
@@ -822,7 +1019,10 @@ impl PersonaWechat {
                 return b.read(input, &v, background);
             }
             let search = action == "directory-search";
-            let rows = b.observe(&v, search)?;
+            let publish = (action == "directory-sync" || search)
+                && !background
+                && input["windowsLocalHistoryVersion"] == 1;
+            let (rows, retained) = b.observe(&v, search, publish)?;
             if background {
                 return Ok(json!({"deferred":v["deferred"]==true}));
             }
@@ -833,6 +1033,10 @@ impl PersonaWechat {
             );
             if search {
                 view["searchRows"] = Value::Array(rows);
+            }
+            if retained {
+                view["localRetained"] = json!(true);
+                view["directoryNotice"] = json!("同步未完成，已保留上次完整会话列表。请重试。");
             }
             Ok(view)
         });
@@ -1001,6 +1205,7 @@ impl Inbox {
             json!({"direction":"outgoing","text":input["text"]})
         };
         history.append_sent(&mut row, message);
+        let seq = row.last_seq;
         row.time = chrono::Local::now().format("%H:%M").to_string();
         let pos = if row.pinned {
             0
@@ -1008,6 +1213,14 @@ impl Inbox {
             roster.rows.iter().take_while(|e| e.pinned).count()
         };
         roster.rows.insert(pos, row);
-        self.commit(roster, &[(key, history)])
+        self.commit(roster, &[(key.clone(), history)], |db, scope| {
+            local::sent(
+                db,
+                scope,
+                &key,
+                input["text"].as_str().unwrap_or_default(),
+                Some(seq),
+            )
+        })
     }
 }

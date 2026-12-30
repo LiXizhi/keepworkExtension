@@ -1,0 +1,339 @@
+use super::*;
+
+fn native_connect() -> Value {
+    json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1,
+        "historyVersion":2,"imagePreviewVersion":1,"windowsUnifiedConnectVersion":1,"windowsLocalHistoryVersion":1})
+}
+fn user_action(view: &Value, action: &str) -> Value {
+    json!({"action":action,"directoryId":view["directoryId"],"windowsLocalHistoryVersion":1,
+        "localHistoryId":view["localHistory"]["id"],"recipient":"会话1","rowKey":"key1","historyVersion":2})
+}
+fn roster(count: usize, complete: bool) -> Value {
+    let mut rows: Vec<_> = (1..=count)
+        .map(|n| {
+            json!({"name":format!("会话{n}"),"key":format!("key{n}"),"pinned":false,
+        "time":"10:01","preview":"上次同步"})
+        })
+        .collect();
+    rows[0]["avatarPreview"] = json!("data:image/png;base64,iVBORw0KGgoAQ==");
+    json!({"status":"已连接","complete":complete,"restored":true,"rows":rows})
+}
+fn bubbles(start: usize, count: usize, reason: &str) -> Value {
+    let messages:Vec<_>=(start..start+count).map(|n|json!({"text":format!("消息{n}"),"direction":"incoming","time":"10:02","imageKey":"never-cache"})).collect();
+    json!({"verified":true,"recipient":"会话1","truncated":reason!="start","messages":messages,
+        "history":{"version":2,"maxMessages":100,"visibleCount":3,"reason":reason,"restored":true}})
+}
+fn selected(f: &Fixture) {
+    let mut m = f.mock.lock().unwrap();
+    m.selection["chatReadVersion"] = json!(1);
+    m.selection["history"] = json!(true);
+    m.selection["imagePreview"] = json!(true);
+    m.selection["localHistoryAccount"] = json!("synthetic_account");
+    m.snapshot = roster(2, false);
+}
+async fn synced(f: &Fixture) -> Value {
+    selected(f);
+    let initial = f.action(native_connect()).await.unwrap();
+    assert!(initial["localHistory"]["id"].is_string());
+    assert_eq!(initial["localHistory"]["hasDirectory"], false);
+    assert!(!initial.to_string().contains("synthetic_account"));
+    assert_eq!(f.mock.lock().unwrap().calls[0]["offerLocalHistory"], true);
+    assert!(f.mock.lock().unwrap().calls[0]["savedInboxScope"].is_null());
+    assert!(f.mock.lock().unwrap().calls[1]["window"]["localHistoryAccount"].is_null());
+    f.mock.lock().unwrap().snapshot = roster(65, true);
+    let mut scan = user_action(&initial, "directory-sync");
+    scan["confirmed"] = json!(true);
+    scan["windowsAutoMediaVersion"] = json!(1);
+    let view = f.action(scan).await.unwrap();
+    assert_eq!(view["localHistory"]["rows"].as_array().unwrap().len(), 65);
+    assert_eq!(view["localHistory"]["complete"], true);
+    view
+}
+fn restart(f: &Fixture) -> Fixture {
+    let mut next = Fixture::new();
+    Arc::get_mut(&mut next.service).unwrap().legacy = f.service.legacy.clone();
+    next
+}
+
+#[tokio::test]
+async fn restored_offscreen_image_uses_only_the_verified_live_row_for_that_click() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let mut f = Fixture::new();
+    let signing = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+    Arc::get_mut(&mut f.service).unwrap().click_key = Some(signing.public_key().as_ref().to_vec());
+    selected(&f);
+    let initial = f.action(native_connect()).await.unwrap();
+    let provider = "A".repeat(64);
+    let original = format!("2.5#{provider}");
+    let current = format!("9.3#{provider}");
+    let mut directory = roster(65, true);
+    directory["rows"][32]["key"] = json!(original);
+    f.mock.lock().unwrap().snapshot = directory;
+    let mut scan = user_action(&initial, "directory-sync");
+    scan["confirmed"] = json!(true);
+    f.action(scan).await.unwrap();
+    selected(&f);
+    let restored = f.action(native_connect()).await.unwrap();
+    let image = STANDARD.encode([21; 32]);
+    let session = restored["draftSession"].as_str().unwrap();
+    let mut read = user_action(&restored, "directory-read");
+    read["recipient"] = json!("会话33");
+    read["rowKey"] = json!(original);
+    read["windowsAutoMediaVersion"] = json!(1);
+    read["windowsChatMediaVersion"] = json!(1);
+    read["imagePreviewVersion"] = json!(1);
+    let mut open = read.clone();
+    open["action"] = json!("directory-open-image");
+    open["windowsImageOpenVersion"] = json!(1);
+    open["draftSession"] = json!(session);
+    open["imageKey"] = json!(image);
+    let time = now_ms();
+    let signed =
+        format!("wechat-open-image-v1\n{session}\n{time}\nowner\npersona\n会话33\n{image}");
+    open["click"] =
+        json!({"time":time,"signature":STANDARD.encode(signing.sign(signed.as_bytes()).as_ref())});
+    assert!(f.action(open.clone()).await.is_err());
+    f.mock.lock().unwrap().receipt = Some(
+        json!({"recipient":"会话33","verified":true,"verifiedRowKey":current,
+        "history":{"version":2,"maxMessages":100,"reason":"start","restored":true},
+        "messages":[{"text":"[图片]","imagePreview":"data:image/jpeg;base64,/9j/AAAA","imageKey":image}]}),
+    );
+    let page = f.action(read.clone()).await.unwrap();
+    assert!(page.get("verifiedRowKey").is_none());
+    let mut send = read.clone();
+    send["action"] = json!("directory-send");
+    send["text"] = json!("不发送");
+    send["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    assert!(f.action(send).await.is_err());
+    open["verifiedRowKey"] = json!("untrusted");
+    assert_eq!(f.action(open.clone()).await.unwrap()["requested"], true);
+    assert!(f.action(open).await.is_err());
+    let calls = &f.mock.lock().unwrap().calls;
+    let packet = calls.last().unwrap();
+    assert_eq!(packet["action"], "open-image");
+    assert_eq!(packet["rowKey"], current);
+    assert_eq!(packet["seekImage"], true);
+    assert!(calls.iter().all(|p| p["action"] != "send"));
+}
+
+#[tokio::test]
+async fn native_local_history_restart_and_explicit_refresh() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    let cached = user_action(&view, "read-local-history");
+    assert_eq!(
+        f.action(cached.clone()).await.unwrap()["localState"],
+        "missing"
+    );
+    let read = user_action(&view, "directory-read");
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
+    let saved = f.action(read.clone()).await.unwrap();
+    assert_eq!(saved["localState"], "saved");
+    let mut scan = user_action(&view, "directory-sync");
+    scan["confirmed"] = json!(true);
+    let mut partial = roster(20, false);
+    partial["notice"] = json!("无法继续滚动，请检查微信会话列表后重试。");
+    f.mock.lock().unwrap().snapshot = partial;
+    let retained = f.action(scan).await.unwrap();
+    assert_eq!(retained["localRetained"], true);
+    let notice = retained["directoryNotice"].as_str().unwrap();
+    assert!(notice.contains("无法继续滚动") && notice.contains("已保留"));
+    assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["action"], "directory");
+    assert_eq!(retained["directoryRows"].as_array().unwrap().len(), 65);
+    assert_eq!(
+        retained["localHistory"]["savedAt"],
+        view["localHistory"]["savedAt"]
+    );
+    f.mock.lock().unwrap().receipt = Some(bubbles(2, 100, "interrupted"));
+    let stale = f.action(read.clone()).await.unwrap();
+    assert_eq!(stale["localRetained"], true);
+    assert_eq!(stale["localSavedAt"], saved["localSavedAt"]);
+    assert_eq!(stale["messages"][0]["text"], "消息1");
+
+    let next = restart(&f);
+    drop(f);
+    let offline = next.service.view("owner", "persona");
+    assert_eq!(offline["status"], "未绑定");
+    assert_eq!(
+        offline["localHistory"]["rows"].as_array().unwrap().len(),
+        65
+    );
+    assert!(offline["localHistory"]["rows"][0]["avatarPreview"].is_string());
+    assert_eq!(offline["localHistory"]["rows"][0]["localState"], "saved");
+    let page = next.action(cached.clone()).await.unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(page["messages"][99]["text"], "消息100");
+    assert_eq!(page["history"]["visibleCount"], 0);
+    assert!(!page.to_string().contains("never-cache"));
+    assert!(next.action(read).await.is_err());
+    assert!(next.mock.lock().unwrap().calls.is_empty());
+    assert!(next.service.view("other", "persona")["localHistory"].is_null());
+    assert!(next.service.view("owner", "other")["localHistory"].is_null());
+    assert!(next
+        .service
+        .request("other", "persona", &cached, || true)
+        .await
+        .is_err());
+    selected(&next);
+    let restored = next.action(native_connect()).await.unwrap();
+    assert!(next.mock.lock().unwrap().calls[0]["savedInboxScope"].is_string());
+    assert_eq!(restored["directoryRows"].as_array().unwrap().len(), 65);
+    assert!(next.action(cached).await.is_err()); // authorization rotated
+    next.mock.lock().unwrap().receipt = Some(bubbles(2, 100, "limit"));
+    next.action(user_action(&restored, "directory-read"))
+        .await
+        .unwrap();
+    let newest = next
+        .action(user_action(&restored, "read-local-history"))
+        .await
+        .unwrap();
+    assert_eq!(newest["messages"][99]["text"], "消息101");
+}
+
+#[tokio::test]
+async fn native_local_partial_empty_clear_and_revocation() {
+    let f = Fixture::new();
+    let v = synced(&f).await;
+    let read = user_action(&v, "directory-read");
+    let cached = user_action(&v, "read-local-history");
+    f.mock.lock().unwrap().receipt = Some(bubbles(5, 8, "interrupted"));
+    assert_eq!(
+        f.action(read.clone()).await.unwrap()["localState"],
+        "partial"
+    );
+    assert_eq!(
+        f.action(cached.clone()).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 0, "start"));
+    assert_eq!(f.action(read.clone()).await.unwrap()["localState"], "empty");
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 3, "start"));
+    let page = f.action(read.clone()).await.unwrap();
+    let mut clear = user_action(&v, "clear-wechat-cache");
+    clear["wechatCacheVersion"] = json!(1);
+    clear["wechatCacheRevision"] = page["wechatCacheRevision"].clone();
+    clear["draftSession"] = v["draftSession"].clone();
+    clear["confirmed"] = json!(true);
+    clear["rowIndex"] = json!(0);
+    clear["scope"] = json!("message");
+    clear["messageIndex"] = json!(1);
+    clear["clearPreview"] = json!(false);
+    clear["localSavedAt"] = json!(0);
+    assert!(f.action(clear.clone()).await.is_err());
+    clear["localSavedAt"] = page["localSavedAt"].clone();
+    let revision = f.action(clear.clone()).await.unwrap();
+    assert!(f.action(clear.clone()).await.is_err());
+    let page = f.action(cached.clone()).await.unwrap();
+    assert_eq!(page["messages"][1]["text"], "消息3");
+    clear.as_object_mut().unwrap().remove("clearPreview");
+    clear.as_object_mut().unwrap().remove("messageIndex");
+    clear["scope"] = json!("conversation");
+    clear["wechatCacheRevision"] = revision["wechatCacheRevision"].clone();
+    f.action(clear).await.unwrap();
+    let next = restart(&f);
+    assert_eq!(
+        next.action(cached.clone()).await.unwrap()["localState"],
+        "cleared"
+    );
+    f.action(read).await.unwrap();
+    let state = f.service.view("owner", "persona");
+    let all = json!({"action":"clear-wechat-cache","scope":"all","confirmed":true,
+        "wechatCacheVersion":1,"draftSession":state["draftSession"],"wechatCacheRevision":state["wechatCacheRevision"],
+        "windowsLocalHistoryVersion":1,"localHistoryId":state["localHistory"]["id"]});
+    assert_eq!(f.action(all).await.unwrap()["cleared"], true);
+    assert_eq!(
+        next.action(cached.clone()).await.unwrap()["messages"],
+        json!([])
+    );
+    let mut revoke = user_action(&v, "revoke-local-history");
+    assert!(next.action(revoke.clone()).await.is_err());
+    revoke["confirmed"] = json!(true);
+    next.action(revoke).await.unwrap();
+    assert!(next.action(cached).await.is_err());
+    assert!(next.service.view("owner", "persona")["localHistory"].is_null());
+}
+
+#[tokio::test]
+async fn native_local_open_before_scan_and_verified_send_survive_restart() {
+    let f = Fixture::new();
+    selected(&f);
+    let first = f.action(native_connect()).await.unwrap();
+    let mut read = user_action(&first, "directory-read");
+    read["recipient"] = json!("会话2");
+    read["rowKey"] = json!("key2");
+    let mut page = bubbles(1, 100, "limit");
+    page["recipient"] = read["recipient"].clone();
+    f.mock.lock().unwrap().receipt = Some(page);
+    f.action(read.clone()).await.unwrap();
+    let next = restart(&f);
+    let offline = next.service.view("owner", "persona");
+    assert_eq!(offline["localHistory"]["complete"], false);
+    assert_eq!(offline["localHistory"]["rows"][1]["localState"], "saved");
+    let mut send = read.clone();
+    send["action"] = json!("directory-send");
+    send["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    send["text"] = json!("合成回执");
+    assert!(next.action(send.clone()).await.is_err());
+    assert!(next.mock.lock().unwrap().calls.is_empty());
+    f.mock.lock().unwrap().receipt = None;
+    assert_eq!(f.action(send.clone()).await.unwrap()["state"], "sent");
+    assert_eq!(f.action(send).await.unwrap()["state"], "sent");
+    let rows = next.service.view("owner", "persona")["localHistory"]["rows"].clone();
+    assert_eq!(rows[0]["key"], "key2");
+    assert_eq!(rows[0]["preview"], "合成回执");
+    read["action"] = json!("read-local-history");
+    let saved = next.action(read).await.unwrap();
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(saved["messages"][0]["text"], "消息2");
+    assert_eq!(saved["messages"][99]["text"], "合成回执");
+}
+
+#[tokio::test]
+async fn native_local_only_picker_consent_and_same_account_restore() {
+    let f = Fixture::new();
+    let first = synced(&f).await;
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 5, "start"));
+    f.action(user_action(&first, "directory-read"))
+        .await
+        .unwrap();
+    f.mock.lock().unwrap().selection["localHistoryAccount"] = json!("another_account");
+    let other = f.action(native_connect()).await.unwrap();
+    assert_eq!(other["localHistory"]["hasDirectory"], false);
+    assert_eq!(
+        f.action(user_action(&other, "read-local-history"))
+            .await
+            .unwrap()["localState"],
+        "missing"
+    );
+    selected(&f);
+    let restored = f.action(native_connect()).await.unwrap();
+    assert_eq!(restored["localHistory"]["rows"][0]["localState"], "saved");
+    let mut legacy = native_connect();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("windowsLocalHistoryVersion");
+    legacy["localHistoryAccount"] = json!("synthetic_account");
+    assert!(f.action(legacy).await.unwrap()["localHistory"].is_null());
+    f.mock
+        .lock()
+        .unwrap()
+        .selection
+        .as_object_mut()
+        .unwrap()
+        .remove("localHistoryAccount");
+    let mut forged = native_connect();
+    forged["localHistoryAccount"] = json!("synthetic_account");
+    assert!(f.action(forged).await.unwrap()["localHistory"].is_null());
+    selected(&f);
+    f.action(native_connect()).await.unwrap();
+    f.action(json!({"action":"unbind"})).await.unwrap();
+    assert!(restart(&f).service.view("owner", "persona")["localHistory"].is_null());
+    f.action(native_connect()).await.unwrap();
+    f.service.remove("owner", "persona").unwrap();
+    assert!(restart(&f).service.view("owner", "persona")["localHistory"].is_null());
+}

@@ -384,6 +384,33 @@ test('a host-controlled local source switch retains the optional contract on the
   assert.equal(fixture.window.aichatDesktop.capabilities.launchIntents, true);
 });
 
+test('Windows WeChat picture folders restore without a gesture but only a fresh trusted click can pick a directory',async()=>{
+  const ui=renderer('rust','win32',false,false,{crypto,entryUrl});
+  const {capabilities,wechatPictureFolder}=ui.window.aichatDesktop;
+  assert.equal(capabilities.wechatPictureFolderVersion,1);
+  const args={scope:'folder-scope'};
+  const pick=()=>wechatPictureFolder('pick',args);
+  const button=ui.document.createElement('button');
+  ui.document.body.appendChild(button);
+  button.closest=selector=>selector.includes('data-wechat-picture-folder')?button:null;
+  ui.fire(button,'click',{isTrusted:false});
+  await assert.rejects(pick());
+  await wechatPictureFolder('get',args);
+  const last=()=>ui.calls.at(-1);
+  assert.equal(last().command,'desktop_wechat_picture_folder');
+  assert.equal(last().args.op,'get');
+  assert.equal(last().args.document,documentId);
+  assert.equal(last().args.args.scope,args.scope);
+  await assert.rejects(wechatPictureFolder('write',args));
+  ui.fire(button,'click',{isTrusted:true});
+  await pick();
+  assert.equal(last().args.op,'pick');
+  await assert.rejects(pick());
+  ui.fire(ui.window,'pagehide');
+  await assert.rejects(wechatPictureFolder('get',args));
+  assert.equal(renderer('rust','darwin',false,false,{crypto,entryUrl}).window.aichatDesktop.wechatPictureFolder,undefined);
+});
+
 test('WeChat visible history cannot silently enable automatic replies',async()=>{
   for(const platform of ['win32','darwin']){
     const ui=renderer('rust',platform,false,false,{crypto,entryUrl});

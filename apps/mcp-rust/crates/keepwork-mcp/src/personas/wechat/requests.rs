@@ -34,7 +34,11 @@ impl PersonaWechat {
             return Err(PersonaError::bad("未授权 OCR 兜底，请打开微信聊天页后重试。"));
         }
         // Only an explicit, failed native read can request fallback. Never replay a send.
-        let mut packet = json!({"action":"ocr-fallback","window":window});
+        let mut packet = json!({"action":"ocr-fallback","window":window,"persona":id,"inboxOwner":owner});
+        if let Some(account) = &window.local_history_account {
+            packet["savedInboxScope"] = json!(local::scope(owner, id, account));
+            packet["window"]["localHistoryAccount"] = json!(account);
+        }
         if let Some(b) = &self.lock().inbox {
             packet["savedInboxScope"] = json!(b.saved_scope());
             packet["inboxOwner"] = json!(owner);
@@ -66,7 +70,16 @@ impl PersonaWechat {
         input: &Value,
         still_exists: impl FnOnce() -> bool + Send,
     ) -> Result<Value, PersonaError> {
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if matches!(input["action"].as_str(), Some("read-local-history" | "revoke-local-history")) {
+            if !still_exists() { return Err(PersonaError::bad(CHANGED)); }
+            return self.local_request(owner, id, input);
+        }
         self.ensure_native(&mut self.lock())?;
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if input.get("localHistoryId").is_some() {
+            self.checked_local(owner, id, input)?;
+        }
         let unified = cfg!(all(windows, not(target_vendor = "win7"))) && !self.mac
             && !wechat_native::uia_only() && input["action"] == "connect-windows"
             && input["windowsUnifiedConnectVersion"] == 1;
@@ -552,8 +565,12 @@ impl PersonaWechat {
             Some("connect-windows-direct" | "connect-mac-accessibility") => true,
             Some("connect-windows") if !self.mac => true,
             Some(
-                "directory-sync" | "directory-stop" | "directory-read" | "directory-resume"
-                | "directory-send",
+                "directory-sync"
+                | "directory-stop"
+                | "directory-read"
+                | "directory-resume"
+                | "directory-send"
+                | "directory-open-image",
             ) if !self.mac => {
                 if !still_exists() {
                     return Err(PersonaError::bad(CHANGED));
@@ -571,6 +588,8 @@ impl PersonaWechat {
                         #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
                         { binding.watch = None; }
                     } else {
+                        #[cfg(all(windows, not(target_vendor = "win7")))]
+                        self.forget_history_access(owner, id)?;
                         state.binding = None;
                     }
                 } else if revoke
@@ -675,9 +694,20 @@ impl PersonaWechat {
             let fallback = unified && offer_history && (cfg!(test) || wechat_native::ocr_available());
             let mut offer = json!({"action":"select","persona":id,"offerSessionSend":offered,"offerChatRead":offer_read,
                 "offerTargetDraft":offer_target,"offerImagePreview":offer_images,"offerHistory":offer_history});
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if offer_images {
+                offer["offerChatMedia"] = json!(true);
+            }
             if unified {
                 offer["offerUnified"] = json!(true);
                 offer["offerOcrFallback"] = json!(fallback);
+            }
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            let offer_local = !wechat_native::uia_only() && offer_history && !self.mac
+                && input["windowsLocalHistoryVersion"] == 1 && (cfg!(test) || wechat_native::ocr_available());
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if offer_local {
+                self.offer_local(owner, id, &mut offer)?;
             }
             let result = op.call(offer, CHANGED).await?;
             let mut window = Window::from_selection(result, offered, offer_read)?;
@@ -686,6 +716,10 @@ impl PersonaWechat {
             window.history &= offer_history && window.chat_read_version == Some(1);
             window.unified = unified;
             window.ocr_fallback &= fallback && window.history;
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if !offer_local || !window.history {
+                window.local_history_account = None;
+            }
             window
         } else {
             current_window.expect("checked above")
@@ -762,7 +796,7 @@ impl PersonaWechat {
                     binding.typing = None;
                 }
             }
-            if input["directoryVersion"] == 1 {
+            if input["directoryVersion"] == 1 && !binding.directory.local_display {
                 if let Some(rows) = &snapshot.rows {
                     binding.directory.refresh_visible(rows);
                 }
@@ -781,6 +815,18 @@ impl PersonaWechat {
             inbox.revoke()?;
             state.inbox = None;
         }
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let directory = if select && !self.mac && !snapshot.expired && snapshot.status == "已连接" {
+            self.bind_local(owner, id, &window)?
+        } else {
+            if select && !self.mac {
+                self.forget_history_access(owner, id)?;
+                window.local_history_account = None;
+            }
+            Default::default()
+        };
+        #[cfg(not(all(windows, not(target_vendor = "win7"))))]
+        let directory = Default::default();
         state.binding = Some(Binding {
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
             draft_session: uuid::Uuid::new_v4().to_string(),
@@ -788,7 +834,7 @@ impl PersonaWechat {
             last_submit_click: 0,
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
             watch: None,
-            directory: Default::default(),
+            directory,
             owner: owner.into(),
             id: id.into(),
             window,

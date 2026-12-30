@@ -33,6 +33,10 @@ mod directory;
 #[path = "wechat_inbox.rs"]
 mod inbox;
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
+#[path = "wechat_local.rs"]
+mod local;
+
 const OTHER: &str = "本机微信已绑定其他分身";
 const UNKNOWN_SEND: &str = "无法确认微信发送结果，请先查看会话，避免重复发送";
 const CHANGED: &str = "微信授权已更改，请重新检查连接";

@@ -33,6 +33,8 @@ mod startup;
 mod startup_smoke;
 mod state;
 mod updates_window;
+#[cfg(windows)]
+mod wechat_picture_folder;
 #[cfg(all(feature = "dev-bins", windows))]
 mod voice_arbitration_smoke;
 
