@@ -908,6 +908,20 @@ pub(super) fn pet_available(core: &AppCore) -> bool {
 }
 
 pub(super) fn sync_pet_visibility(app: &AppHandle, core: &Arc<AppCore>) {
+    #[cfg(windows)]
+    if app.get_webview_window("pet").is_none() {
+        if pet_available(core) {
+            pet_window::queue_visibility_sync(app);
+        }
+        return;
+    }
+    sync_pet_visibility_on_ui(app, core);
+}
+
+fn sync_pet_visibility_on_ui(app: &AppHandle, core: &Arc<AppCore>) {
+    if core.quitting.load(Ordering::Relaxed) {
+        return;
+    }
     if !core.settings().pet_visible {
         core.pet_visibility.present();
         if let Some(pet) = app
@@ -966,12 +980,14 @@ pub(super) fn ensure_pet_window_on_ui(
         return;
     }
     if let Some(window) = app.get_webview_window("pet").or_else(|| {
-        create_pet_window(
-            app,
-            core,
-            #[cfg(all(feature = "dev-bins", windows))]
-            smoke_data_directory,
-        )
+        pet_window::create_for_presentation(core, &presentation, || {
+            create_pet_window(
+                app,
+                core,
+                #[cfg(all(feature = "dev-bins", windows))]
+                smoke_data_directory,
+            )
+        })
     }) {
         if !matches!(presentation, PetPresentation::Hidden) {
             core.pet_visibility.present();
