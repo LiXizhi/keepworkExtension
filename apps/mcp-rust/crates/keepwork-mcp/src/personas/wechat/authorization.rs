@@ -698,6 +698,7 @@ impl PersonaWechat {
                                 if binding.window.history {
                                     view["windowsImageSwitchVersion"] = json!(1);
                                     view["windowsImageFetchVersion"] = json!(1);
+                                    view["windowsImageFetchForegroundVersion"] = json!(1);
                                 }
                             }
                         }

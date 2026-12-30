@@ -79,6 +79,13 @@ function New-WxHistoryGuard {
     return @{input=$check}
 }
 function Get-WxHistoryPage {
+    if ([WxWindow]::mode -eq 'seek-slow') {
+        return @{mark='newest';area=@{Height=550};rows=@(@{kind='mmui::ChatTextItemView';top=0;message=@{}})}
+    }
+    if ([WxWindow]::mode -like 'seek-edge*') {
+        $end=if([WxWindow]::mode -eq 'seek-edge'){130}else{390}
+        return @{mark='newest';area=@{Height=550};rows=@(@{kind='mmui::ChatImageItemView';partial=@{text='[image]'};top=-100;bottom=$end})}
+    }
     return @{mark='newest';area=@{Height=400};rows=@(@{kind='mmui::ChatImageItemView';message=@{}})}
 }
 function Move-WxHistoryPage($packet,$list,$page,[int]$direction,$guard) {
@@ -88,6 +95,20 @@ function Move-WxHistoryPage($packet,$list,$page,[int]$direction,$guard) {
         return $page
     }
     $script:olderPages++
+    if ([WxWindow]::mode -eq 'seek-slow') {
+        if ($script:olderPages -eq 1) {
+            if ($guard.repeat -ne 3) {throw 'first page must start conservatively'}
+            return @{mark='middle';area=$page.area;rows=@(@{kind='mmui::ChatTextItemView';top=120;message=@{}})}
+        }
+        if ($guard.repeat -ne 5) {throw 'slow wheel travel was not accounted for'}
+        $script:located=$true
+        return @{mark='older';area=$page.area;rows=@(@{kind='mmui::ChatImageItemView';top=320;message=@{}})}
+    }
+    if ([WxWindow]::mode -like 'seek-edge*') {
+        $script:edgeStep=$guard.repeat
+        $script:located=$true
+        return @{mark='older';area=$page.area;rows=@(@{kind='mmui::ChatImageItemView';message=@{}})}
+    }
     if ([WxWindow]::mode -eq 'seek-input') {[WxWindow]::tick++}
     $script:located=$true
     return @{mark='older';area=$page.area;rows=$page.rows}
@@ -115,7 +136,18 @@ foreach ($case in 'permission','background','wrong','stale','empty','oneString',
     catch { if ($_.Exception.Message -notin 'chat-permission','chat-target','chat-foreground') { throw } }
     if ([WxWindow]::activated -or [WxWindow]::clicked) {throw "touched $case"}
 }
-foreach ($case in 'batch','single','loading','busy','duplicate','existing','changed','move','switch','replace','timeout','mismatch','limit','seek','seek-input') {
+# If Keepwork lost focus during the read, only continue inside WeChat.
+# Never raise a background window over an unrelated foreground app.
+[WxWindow]::Reset('other-app')
+$packet=New-Packet
+$packet.requireWechatForeground=$true
+$out=Get-WxImageCopies $packet
+if ($out.reason -ne 'interrupted' -or $out.copies.Count -or [WxWindow]::activated -or [WxWindow]::clicked) {throw 'stole foreground'}
+[WxWindow]::Reset('wechat-front')
+[WxWindow]::front=[WxWindow]::main
+$out=Get-WxImageCopies $packet
+if ($out.copies.Count -ne 2 -or [WxWindow]::activated -or [WxWindow]::closed -ne 2) {throw 'missed foreground photos'}
+foreach ($case in 'batch','single','loading','busy','duplicate','existing','changed','move','switch','replace','timeout','mismatch','limit','seek','seek-input','seek-edge','seek-edge-large','seek-slow') {
     [WxWindow]::Reset($case)
     $packet=New-Packet
     if ($case -like 'seek*') { $script:located=$false; $script:olderPages=0; $packet.window.history=$true }
@@ -132,7 +164,9 @@ foreach ($case in 'batch','single','loading','busy','duplicate','existing','chan
         {$_ -in 'move','switch','replace'} { $reason='interrupted' }
         'mismatch' { $clicked=2; $count=$closed=1 }
         'limit' { $clicked=$closed=2; $count=1; $reason='limit' }
-        {$_ -in 'batch','loading','single','seek'} {
+        {$_ -in 'batch','loading','single','seek','seek-edge','seek-edge-large','seek-slow'} {
+            if ($case -eq 'seek-edge' -and $script:edgeStep -ne 2) {throw 'unnecessary single-step seek'}
+            if ($case -eq 'seek-edge-large' -and $script:edgeStep -ne 1) {throw 'skipped partial image'}
             $count=$closed=$clicked=$packet.imageKeys.Count; $reason=$null
             if ([WxWindow]::front -ne [WxWindow]::client -or [WxWindow]::activated -ne 2) {throw "focus $case"}
             foreach ($i in 0..($count-1)) {

@@ -395,6 +395,7 @@ async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_sess
     );
     assert!(f.action(input).await.is_err());
     assert_eq!(view["windowsImageFetchVersion"], 1);
+    assert_eq!(view["windowsImageFetchForegroundVersion"], 1);
     let sign = |target: &str, time: i64| {
         let signed = format!("wechat-fetch-images-v1\n{session}\n{time}\nowner\npersona\n合成会话\n8.2\n{target}");
         json!({"time":time,"signature":STANDARD.encode(key.sign(signed.as_bytes()).as_ref())})
@@ -436,10 +437,13 @@ async fn directory_open_image_requires_a_fresh_click_for_the_same_photo_and_sess
     }
     let valid = json!({"verified":true,"recipient":"合成会话","copies":[{"key":image,"url":avatar}]});
     f.mock.lock().unwrap().receipt = Some(valid.clone());
+    fetch["requireWechatForeground"] = json!(true);
     assert_eq!(f.action(fetch.clone()).await.unwrap(), valid);
+    assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["requireWechatForeground"], true);
     assert!(f.action(fetch.clone()).await.is_err());
     assert!(f.mock.lock().unwrap().calls.last().unwrap().get("imageFetchTicket").is_none());
     fetch.as_object_mut().unwrap().remove("imageFetchTicket");
+    fetch.as_object_mut().unwrap().remove("requireWechatForeground");
     fetch["click"] = sign("refresh", time + 2);
     assert!(f.action(fetch.clone()).await.is_err());
     fetch["click"] = sign(&image, time + 2);

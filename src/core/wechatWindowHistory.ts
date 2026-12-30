@@ -127,7 +127,7 @@ function Seek-WxChatImage($packet,$list,$handle,$batch=$null) {
         if ($next.mark -ceq $page.mark) { break }
         $page=$next
     }
-    $seen=0
+    $seen=0; $stride=145
     while ($true) {
         if ([WxWindow]::GetForegroundWindow() -ne $handle -or $guard.input.Changed()) { throw 'scan-user' }
         if (@($page.rows | Where-Object { $_.kind -ceq 'mmui::ChatImageItemView' -and $_.message }).Count) {
@@ -135,12 +135,25 @@ function Seek-WxChatImage($packet,$list,$handle,$batch=$null) {
             if ($match) { return $match }
         }
         if ($seen -ge 100 -or !$page.rows.Count) { break }
-        $guard.repeat=[Math]::Max(1,[Math]::Min(6,[int][Math]::Floor($page.area.Height/145)))
-        if ($page.rows[0].partial -and $page.rows[0].kind -ceq 'mmui::ChatImageItemView') { $guard.repeat=1 }
+        $space=$page.area.Height
+        if ($page.rows[0].partial -and $page.rows[0].kind -ceq 'mmui::ChatImageItemView') {
+            # Leave the bottom of this photo on screen. A short visible
+            # strip usually leaves room for more than a single wheel tick.
+            $space=if ($batch) { $space-$page.rows[0].bottom } else { 0 }
+        }
+        $guard.repeat=[Math]::Max(1,[Math]::Min(6,[int][Math]::Floor($space/$stride)))
         $next=Move-WxHistoryPage $packet $list $page -1 $guard
         if ($next.mark -ceq $page.mark) { break }
         $n=Get-WxHistoryOverlap $next.rows $page.rows
         if (!$n) { throw 'chat-image' }
+        if ($batch) {
+            # Estimate wheel travel from the verified overlap, allowing for
+            # acceleration. Always check the next page before clicking.
+            $moved=$next.rows[$next.rows.Count-$n].top-$page.rows[0].top
+            if ($moved -gt 0 -and $guard.repeat -ge 2) {
+                $stride=[Math]::Max(100.0,1.8*$moved/$guard.repeat)
+            }
+        }
         for ($i=$n;$i -lt $page.rows.Count;$i++) { if ($page.rows[$i].message -or $page.rows[$i].partial) { $seen++ } }
         $page=$next
     }
@@ -264,7 +277,15 @@ function Get-WxImageCopies($packet) {
     $returnTo=[WxWindow]::GetForegroundWindow()
     $handle=Resolve-Grant $grant
     if (!$handle -or ![WxWindow]::IsWindowVisible($handle) -or [WxWindow]::IsIconic($handle)) { throw 'chat-foreground' }
-    $batch=@{handle=$handle;grant=$grant;tick=$tick;until=[DateTime]::UtcNow.AddSeconds(75);existing=[WxWindow]::ProcessWindows($grant.pid)}
+    # A signed refresh can hand focus to WeChat during the history read.
+    # On a blurred client, never bring WeChat over a different application.
+    if ($packet.requireWechatForeground -and $returnTo -ne $handle) {
+        return @{verified=$true;recipient=$packet.recipient;copies=@();reason='interrupted'}
+    }
+    # Keep time for process startup and serializing copies within the 110s
+    # native call. Extra time is only available after a verified saveable copy.
+    $started=[DateTime]::UtcNow
+    $batch=@{handle=$handle;grant=$grant;tick=$tick;until=$started.AddSeconds(75);existing=[WxWindow]::ProcessWindows($grant.pid)}
     # The signed keys belong to the already selected row. No directory lookup,
     # tray restoration or switching chats is permitted here.
     Assert-WxTarget $packet $false
@@ -293,6 +314,7 @@ function Get-WxImageCopies($packet) {
             $url=Read-WxOpenedCopy $one $batch $photo
             if (!$url -or $url.Length -gt $remaining) { $result.reason='limit'; break }
             $result.copies+=@{key=$key;url=$url}
+            if (!$batch.locatedOne) { $batch.until=$started.AddSeconds(95) }
             $batch.locatedOne=$true
             $remaining-=$url.Length
         }
@@ -624,7 +646,7 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
     if ($guard.until -gt $deadline.AddSeconds(-15)) { $guard.until=$deadline.AddSeconds(-15) }
     $first=Get-WxHistoryPage $packet $list
     $h=@{version=2;maxMessages=100;screens=1;visibleCount=0;restored=$true;reason='unverified'}
-    $unverifiedReason='empty'
+    $unverifiedReason='empty'; $stoppedBeforeOlderPage=$false
     # Bind previews and delegated reply context to the original stable viewport
     # by id. The Qt provider can enumerate its children out of visual order.
     $byId=@{}
@@ -751,7 +773,12 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
                     continue
                 }
             }
-            if (!$n) { $unverifiedReason='gap'; break }
+            if (!$n) {
+                # The older page was never appended. The verified run from
+                # the newest edge is intact, even though history is partial.
+                $unverifiedReason='gap'; $stoppedBeforeOlderPage=$true
+                break
+            }
             $prefix=$next.rows.Count-$n
             # A row may appear on three or more pages. A missing observation
             # in the middle cannot erase an earlier verified direction.
@@ -898,6 +925,9 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
     elseif ($keep -lt $messages.Count) { $messages=@($messages[($messages.Count-$keep)..($messages.Count-1)]) }
     $h.visibleCount=[Math]::Min($keep,$h.visibleCount)
     if ($h.reason -eq 'unverified') { $h.unverifiedReason=$unverifiedReason }
+    if ($stoppedBeforeOlderPage -and $h.reason -eq 'unverified' -and $keep -gt 0 -and $packet.includeHistoryMedia) {
+        $h.verifiedImageRange=$true
+    }
     # Bound total payload inside the 2 MiB history pipe, alongside the text
     # and avatar budgets. Keep recent previews first, never discard messages.
     if ($packet.includeHistoryMedia) {

@@ -1563,9 +1563,50 @@ public static class WxWindow {
     double vx=xx-x*x/n,vy=yy-y*y/n;
     return vx>n*20 && vy>n*20 && err/(n*3)<10 && xy-x*y/n>0.94*Math.Sqrt(vx*vy);
   }
+  // WeChat caps very wide/tall thumbnails at 3:1, but the viewer shows
+  // the whole picture. Only infer its edges from symmetric, solid padding.
+  static int ViewerMargin(Bitmap canvas,bool vertical,bool reverse,int background) {
+    int depth=vertical?canvas.Height:canvas.Width;
+    int span=vertical?canvas.Width:canvas.Height;
+    for(int i=2;i<depth/2;i++) {
+      int d=reverse?depth-1-i:i;
+      for(int j=1;j<32;j++) {
+        int t=span*j/32;
+        var pixel=vertical?canvas.GetPixel(t,d):canvas.GetPixel(d,t);
+        if(pixel.ToArgb()!=background)return i==2?0:i;
+      }
+    }
+    return depth/2;
+  }
+  static Rectangle PaddedViewerPhoto(Bitmap canvas) {
+    if(canvas.Width<48 || canvas.Height<48)return Rectangle.Empty;
+    Color bg=canvas.GetPixel(3,3);
+    if(Math.Abs(bg.R-bg.G)>3 || Math.Abs(bg.B-bg.G)>3)return Rectangle.Empty;
+    int color=bg.ToArgb();
+    int top=ViewerMargin(canvas,true,false,color),bottom=ViewerMargin(canvas,true,true,color);
+    int left=ViewerMargin(canvas,false,false,color),right=ViewerMargin(canvas,false,true,color);
+    if(Math.Abs(left-right)>2 || Math.Abs(top-bottom)>2 || Math.Max(top,left)<4 ||
+       canvas.Width-left-right<48 || canvas.Height-top-bottom<48)return Rectangle.Empty;
+    return Rectangle.FromLTRB(left,top,canvas.Width-right,canvas.Height-bottom);
+  }
+  static bool MatchesPaddedPhoto(Bitmap canvas,Rectangle area,Bitmap small,int width,int height) {
+    double scale=Math.Min((double)area.Width/width,(double)area.Height/height);
+    if(scale<1.45)return false;
+    int w=(int)Math.Round(width*scale),h=(int)Math.Round(height*scale);
+    // For a normal thumbnail require the original aspect ratio. For a
+    // capped one verify the centre slice and retain the original edges.
+    if(area.Width-w>2 || area.Height-h>2) {
+      if(Math.Abs(Math.Max(width,height)-3*Math.Min(width,height))>3 ||
+         (width>height ? area.Height-h>2 : area.Width-w>2) ||
+         w<area.Width*0.7 || h<area.Height*0.7)return false;
+    }
+    var centre=new Rectangle(area.Left+(area.Width-w)/2,area.Top+(area.Height-h)/2,w,h);
+    using(var sample=SmallSample(canvas,centre))return SamePicture(small,sample);
+  }
   public static string[] MatchViewerCopy(Bitmap canvas,string[] previews) {
     if(canvas==null || previews==null || previews.Length>100)return null;
     int match=-1;
+    Rectangle? padded=null;
     Rectangle crop=Rectangle.Empty;
     for(int i=0;i<previews.Length;i++) {
       string url=previews[i], prefix="data:image/jpeg;base64,";
@@ -1577,9 +1618,14 @@ public static class WxWindow {
         if(scale<1.45)continue;
         int w=(int)Math.Round(photo.Width*scale),h=(int)Math.Round(photo.Height*scale);
         var area=new Rectangle((canvas.Width-w)/2,(canvas.Height-h)/2,w,h);
-        using(var a=SmallSample(photo,new Rectangle(0,0,photo.Width,photo.Height)))
-        using(var b=SmallSample(canvas,area)) {
-          if(!SamePicture(a,b))continue;
+        using(var a=SmallSample(photo,new Rectangle(0,0,photo.Width,photo.Height))) {
+          bool same;
+          using(var b=SmallSample(canvas,area))same=SamePicture(a,b);
+          if(!same) {
+            if(!padded.HasValue)padded=PaddedViewerPhoto(canvas);
+            area=padded.Value;
+            if(area.IsEmpty || !MatchesPaddedPhoto(canvas,area,a,photo.Width,photo.Height))continue;
+          }
         }
         if(match>=0)return null;
         match=i;crop=area;

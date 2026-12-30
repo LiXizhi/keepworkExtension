@@ -1,6 +1,6 @@
 [package]
 name = "keepwork-mcp"
-version = "0.2.317"
+version = "0.2.321"
 description = "Keepwork local MCP daemon (Rust)"
 edition.workspace = true
 license.workspace = true

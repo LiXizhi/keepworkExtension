@@ -262,6 +262,7 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
             assert.equal(row.position, row.recovery.boundary);
         }
         assert.deepEqual(messages(input,'interrupted',5), expectedMessages(260).slice(-53));
+        assert.equal(input.value.history.verifiedImageRange,undefined);
         assert.equal(input.value.history.restored,false);
         assert.equal(changed.error, 'chat-changed');
         assert.equal(changed.value, null);
@@ -275,6 +276,7 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
             if (scenario === 'jump-loop') assert.ok(row.recovery.returns > 0);
             assert.equal(row.recovery.resumed, false);
             assert.deepEqual(messages(row,'unverified',5), expectedMessages(260).slice(-count));
+            assert.equal(row.value.history.verifiedImageRange,true);
             assert.equal(row.value.history.unverifiedReason, 'gap');
             assert.equal(row.value.truncated, true);
             assert.equal(row.position, 0);

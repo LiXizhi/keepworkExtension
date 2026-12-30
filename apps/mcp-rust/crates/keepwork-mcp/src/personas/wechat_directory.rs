@@ -541,6 +541,9 @@ impl PersonaWechat {
                             }
                             // Consume before operating the viewer, including on a native timeout.
                             entry.fetch_ticket = None;
+                            if input["requireWechatForeground"] == true {
+                                packet["requireWechatForeground"] = json!(true);
+                            }
                         } else {
                             let keys = input["imageKeys"].as_array().ok_or_else(denied)?;
                             if keys.len() != 1 { return Err(denied()); }
@@ -836,6 +839,22 @@ impl PersonaWechat {
             Some("limit") => value["messages"].as_array().is_some_and(|m| m.len() == 100),
             _ => false,
         };
+        // A failed join with an older viewport cannot invalidate pictures
+        // already read from the verified suffix. It cannot make history complete.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let verified_range = issue_ticket && history_media && value["truncated"] == true
+            && value["history"]["reason"] == "unverified"
+            && value["history"]["unverifiedReason"] == "gap"
+            && value["history"]["verifiedImageRange"] == true
+            && value["history"]["restored"].is_boolean()
+            && value["messages"].as_array().is_some_and(|rows| rows.iter().any(|row|
+                row["text"] == "[图片]" && row["imagePreview"].is_string()
+                && matches!(row["direction"].as_str(), Some("incoming" | "outgoing"))
+                && row["imageKey"].as_str().is_some_and(valid_image_key)));
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if !verified_range {
+            if let Some(info) = value["history"].as_object_mut() { info.remove("verifiedImageRange"); }
+        }
         #[cfg(all(windows, not(target_vendor = "win7")))]
         if history && b.directory.local_display && input["windowsLocalHistoryVersion"] == 1 {
             let (store, scope) = self.checked_local(owner, id, input)?;
@@ -866,18 +885,19 @@ impl PersonaWechat {
             let key = input["rowKey"].as_str().unwrap_or_default();
             let mut duplicates = HashSet::new();
             let mut images = HashSet::new();
-            for id in value["messages"]
+            for message in value["messages"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|m| m["text"] == "[图片]" && m["imagePreview"].is_string())
-                .filter_map(|m| {
-                    m["imageKey"]
-                        .as_str()
-                        .filter(|k| k.len() == 44)
-                        .map(String::from)
-                })
             {
+                let Some(key) = message["imageKey"].as_str().filter(|k| k.len() == 44) else { continue };
+                let id = key.to_owned();
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                if verified_range && !matches!(message["direction"].as_str(), Some("incoming" | "outgoing")) {
+                    duplicates.insert(id);
+                    continue;
+                }
                 if !images.insert(id.clone()) { duplicates.insert(id); }
             }
             images.retain(|id| !duplicates.contains(id));
@@ -899,9 +919,10 @@ impl PersonaWechat {
             #[cfg(all(windows, not(target_vendor = "win7")))]
             // "restored" describes the scroll offset, not chat identity. A
             // complete scan can end a few pixels away from its starting point.
-            // Interrupted/partial scans never qualify. Native fetch checks the
-            // live selected row, title and image pixels again before each click.
-            let fetch_ticket = (issue_ticket && complete && value["history"]["restored"].is_boolean() && !images.is_empty())
+            // Interrupted or cached reads never qualify. Native fetch verifies
+            // the selected row, title and image pixels again before each click.
+            let fetch_ticket = (issue_ticket && (complete || verified_range)
+                && value["history"]["restored"].is_boolean() && !images.is_empty())
                 .then(|| {
                     let token = uuid::Uuid::new_v4().to_string();
                     value["imageFetchTicket"] = json!(token);

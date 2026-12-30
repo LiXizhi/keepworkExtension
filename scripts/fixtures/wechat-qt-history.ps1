@@ -416,6 +416,7 @@ function Invoke-HistoryCase($name,$screens,[int]$start=0) {
     }
     $script:switched=$false
     $packet=@{rowKey='fixture-key';recipient=$script:selectedRecipient;includeHistory=$true;window=@{pid=12;chatReadVersion=1;history=$true}}
+    if ($script:scenario -in 'jump-gap','jump-loop','jump-rebuild-input') { $packet.includeHistoryMedia=$true }
     $list=@{id='fixture-transcript'}
     $first=Get-WxHistoryPage $packet $list
     $visible=@(foreach($row in $first.rows) { if ($row.message) { $row.message.Clone() } })
