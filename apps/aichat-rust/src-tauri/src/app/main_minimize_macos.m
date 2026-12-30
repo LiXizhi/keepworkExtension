@@ -20,6 +20,12 @@ void keepwork_run_window_action(void *context, KeepworkMinimizeCallback action) 
     });
 }
 
+void keepwork_fit_main_webview_to_content(void *native) {
+    NSView *webview = (__bridge NSView *)native;
+    webview.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    webview.frame = webview.superview.bounds;
+}
+
 // Observe the main window without replacing the delegate installed by Tao.
 @interface KeepworkMinimizeObserver : NSObject
 @property(nonatomic, assign) void *context;

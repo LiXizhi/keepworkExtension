@@ -1863,6 +1863,7 @@ pub fn run_startup_smoke(profile: PathBuf) -> i32 {
                             );
                         })
                         .build()?;
+                main_window::size_webview_with_appkit(&main)?;
                 super::pet_approval::observe_main(&main, Arc::clone(&setup_core));
                 main_window::observe_main_minimize(&main)?;
                 main.set_focusable(foreground)?;

@@ -13,6 +13,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{webview::PageLoadEvent, AppHandle, Manager, WebviewWindow};
 
+#[cfg(target_os = "macos")]
+pub(super) fn size_webview_with_appkit(window: &WebviewWindow) -> tauri::Result<()> {
+    extern "C" {
+        fn keepwork_fit_main_webview_to_content(native: *mut std::ffi::c_void);
+    }
+    // Tauri's child WebView autoresizing converts queued physical resize events
+    // with the live screen scale, which may have changed since the event was sent.
+    // AppKit sizes the view in points from its current parent bounds.
+    window.as_ref().set_auto_resize(false)?;
+    window.with_webview(|view| unsafe { keepwork_fit_main_webview_to_content(view.inner()) })
+}
+
 // Protect both editable WebViews if AppKit supplies the Home function character
 // without a device identity that the native event tap can verify.
 #[cfg(windows)]
