@@ -92,6 +92,63 @@ try {
         $canvas.RotateFlip([Drawing.RotateFlipType]::Rotate180FlipNone)
         if ([WxWindow]::MatchViewerCopy($canvas,[string[]]@($small))) { throw 'same size but different picture' }
     } finally { $canvas.Dispose() }
+    # A 3:1 chat thumbnail is a centred slice of this wider photo.
+    # The viewer shows both edges, with even padding outside the photo.
+    $wide=[Drawing.Bitmap]::new(856,258)
+    try {
+        $g=[Drawing.Graphics]::FromImage($wide)
+        $g.Clear([Drawing.Color]::FromArgb(12,12,18))
+        $g.FillRectangle([Drawing.Brushes]::DarkGreen,0,0,28,258)
+        $g.FillRectangle([Drawing.Brushes]::DarkRed,828,0,28,258)
+        $g.FillRectangle([Drawing.Brushes]::SlateGray,466,24,317,36)
+        foreach ($j in 0..4) { $g.FillRectangle([Drawing.Brushes]::White,86,(116+24*$j),(520-57*$j),9) }
+        $g.Dispose()
+        $thumb=[Drawing.Bitmap]::new(246,82)
+        try {
+            $g=[Drawing.Graphics]::FromImage($thumb)
+            $g.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.DrawImage($wide,[Drawing.Rectangle]::new(0,0,246,82),41,0,774,258,[Drawing.GraphicsUnit]::Pixel)
+            $g.Dispose()
+            $slice=[WxWindow]::CropPreview($thumb,[Drawing.Rectangle]::new(0,0,246,82))
+        } finally { $thumb.Dispose() }
+        foreach ($size in @(@(856,459),@(1024,600))) {
+            $frame=[Drawing.Bitmap]::new($size[0],$size[1])
+            try {
+                $g=[Drawing.Graphics]::FromImage($frame)
+                $g.Clear([Drawing.Color]::FromArgb(247,247,247))
+                $g.DrawImageUnscaled($wide,[int](($size[0]-856)/2),[int](($size[1]-258)/2))
+                $g.Dispose()
+                $result=[WxWindow]::MatchViewerCopy($frame,[string[]]@($small,$slice))
+                if (!$result -or $result[0] -ne '1') { throw 'missing wide viewer copy' }
+                $bytes=[IO.MemoryStream]::new([Convert]::FromBase64String($result[1].Split(',')[1]))
+                $copy=[Drawing.Bitmap]::new($bytes)
+                try {
+                    if ($copy.Width -ne 856 -or $copy.Height -ne 258 -or
+                        $copy.GetPixel(0,0).ToArgb() -ne [Drawing.Color]::DarkGreen.ToArgb() -or
+                        $copy.GetPixel(855,257).ToArgb() -ne [Drawing.Color]::DarkRed.ToArgb()) {throw 'wrong wide crop'}
+                } finally { $copy.Dispose();$bytes.Dispose() }
+                if ([WxWindow]::MatchViewerCopy($frame,[string[]]@($slice,$slice))) { throw 'duplicate wide photo' }
+                $frame.RotateFlip([Drawing.RotateFlipType]::Rotate90FlipNone)
+                $wide.RotateFlip([Drawing.RotateFlipType]::Rotate90FlipNone)
+                $vertical=[WxWindow]::CropPreview($wide,[Drawing.Rectangle]::new(0,41,258,774))
+                if (![WxWindow]::MatchViewerCopy($frame,[string[]]@($vertical))) { throw 'missing tall viewer copy' }
+                $wide.RotateFlip([Drawing.RotateFlipType]::Rotate270FlipNone)
+                $frame.RotateFlip([Drawing.RotateFlipType]::Rotate270FlipNone)
+                $frame.RotateFlip([Drawing.RotateFlipType]::Rotate180FlipNone)
+                if ([WxWindow]::MatchViewerCopy($frame,[string[]]@($slice))) { throw 'wrong wide photo' }
+                $g=[Drawing.Graphics]::FromImage($frame)
+                $g.Clear([Drawing.Color]::White)
+                $g.Dispose()
+                if ([WxWindow]::MatchViewerCopy($frame,[string[]]@($slice))) { throw 'empty viewer' }
+                # The actual photo is only 1.22 times as tall as the preview.
+                # Padding must not count toward the required scale.
+                $g=[Drawing.Graphics]::FromImage($frame)
+                $g.DrawImage($wide,[Drawing.Rectangle]::new([int](($size[0]-332)/2),[int](($size[1]-100)/2),332,100))
+                $g.Dispose()
+                if ([WxWindow]::MatchViewerCopy($frame,[string[]]@($slice))) { throw 'undersized wide photo' }
+            } finally { $frame.Dispose() }
+        }
+    } finally { $wide.Dispose() }
     $test.Hide()
     if ([WxWindow]::HistoryBubbleDirections($test.Handle,$rects)) {throw 'read hidden target'}
     'synthetic client pass'

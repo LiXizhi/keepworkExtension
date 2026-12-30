@@ -271,6 +271,20 @@ pub(super) fn save_page(
                     .as_array()
                     .is_some_and(|m| m.len() >= messages.len())
         }) {
+            // A repeat of exactly the same partial history may have fresh
+            // thumbnails. Keep the stored text and timestamp untouched. Never
+            // reattach a new locator to a different or longer saved transcript.
+            if old["localState"] == "partial" && result["history"]["verifiedImageRange"] == true
+                && old["messages"].as_array().is_some_and(|prior| {
+                    prior.len() == messages.len() && prior.iter().zip(messages).all(|(a,b)| {
+                        ["text","direction","sender","time","seq"].iter().all(|&k| a[k] == b[k])
+                    })
+                })
+            {
+                result["localState"] = json!("partial");
+                result["localSavedAt"] = old["localSavedAt"].clone();
+                return Ok(());
+            }
             old["localRetained"] = json!(true);
             old["notice"] = json!("同步未完成，已保留上次的本机记录。请刷新消息重试。");
             *result = old;

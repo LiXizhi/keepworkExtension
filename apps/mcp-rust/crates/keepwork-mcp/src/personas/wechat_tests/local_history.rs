@@ -114,7 +114,64 @@ async fn restored_offscreen_image_uses_only_the_verified_live_row_for_that_click
     assert_eq!(packet["action"], "open-image");
     assert_eq!(packet["rowKey"], current);
     assert_eq!(packet["seekImage"], true);
+    assert!(packet.get("switchConversation").is_none());
     assert!(calls.iter().all(|p| p["action"] != "send"));
+}
+
+#[tokio::test]
+async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let mut f = Fixture::new();
+    let signing = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    Arc::get_mut(&mut f.service).unwrap().click_key = Some(signing.public_key().as_ref().to_vec());
+    f.mock.lock().unwrap().selection["imagePreview"] = json!(true);
+    let view = synced(&f).await;
+    let session = view["draftSession"].as_str().unwrap();
+    let mut read = user_action(&view, "directory-read");
+    for flag in ["imagePreviewVersion","windowsChatMediaVersion","windowsAutoMediaVersion",
+                 "windowsImageCacheVersion","windowsImageFetchVersion"] {
+        read[flag] = json!(1);
+    }
+    read["draftSession"] = json!(session);
+    let stamp = now_ms();
+    let click = |n: i64| {
+        let time = stamp + n;
+        let payload = format!("wechat-fetch-images-v1\n{session}\n{time}\nowner\npersona\n会话1\nkey1\nrefresh");
+        json!({"time":time,"signature":STANDARD.encode(signing.sign(payload.as_bytes()).as_ref())})
+    };
+    let mut live = bubbles(1, 86, "unverified");
+    live["history"]["unverifiedReason"] = json!("gap");
+    live["history"]["verifiedImageRange"] = json!(true);
+    live["messages"][85] = json!({"text":"[图片]","direction":"incoming",
+        "imagePreview":"data:image/jpeg;base64,/9j/AAAA","imageKey":STANDARD.encode([21; 32])});
+    f.mock.lock().unwrap().receipt = Some(live.clone());
+    for n in 0..2 {
+        read["imageFetchClick"] = click(n);
+        let page = f.action(read.clone()).await.unwrap();
+        assert_eq!(page["localState"],"partial");
+        assert_eq!(page["messages"].as_array().unwrap().len(),86);
+        assert!(page["imageFetchTicket"].is_string());
+        assert_eq!(page["history"]["unverifiedReason"],"gap");
+    }
+    let cached = f.action(user_action(&view,"read-local-history")).await.unwrap();
+    assert!(cached["imageFetchTicket"].is_null() && !cached.to_string().contains("imageKey"));
+    for (n, (field, value)) in [("reason",json!("interrupted")), ("reason",json!("timeout")),
+        ("unverifiedReason",json!("bottom")), ("verifiedImageRange",json!(false))].into_iter().enumerate() {
+        let mut unsafe_page = live.clone();
+        unsafe_page["history"][field] = value;
+        f.mock.lock().unwrap().receipt = Some(unsafe_page);
+        read["imageFetchClick"] = click(2+n as i64);
+        assert!(f.action(read.clone()).await.unwrap()["imageFetchTicket"].is_null());
+    }
+    f.mock.lock().unwrap().receipt = Some(bubbles(1,100,"limit"));
+    f.action(read.clone()).await.unwrap();
+    f.mock.lock().unwrap().receipt = Some(live);
+    read["imageFetchClick"] = click(8);
+    let retained = f.action(read).await.unwrap();
+    assert_eq!(retained["localRetained"],true);
+    assert_eq!(retained["messages"].as_array().unwrap().len(),100);
+    assert!(retained["imageFetchTicket"].is_null());
 }
 
 #[tokio::test]

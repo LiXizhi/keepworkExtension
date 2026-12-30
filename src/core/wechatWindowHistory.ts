@@ -84,7 +84,7 @@ function Add-ChatImagePreviews($packet,$handle,$list,$images) {
     Assert-WxSelected $packet
 }
 function Find-WxChatImage($packet,$list,$handle,[bool]$allowMissing=$false) {
-    $found=$null
+    $found=$null; $others=@()
     foreach ($row in (Get-ChatBubbles $list $packet.window.pid)) {
         if (!$row.isImage) { continue }
         $r=$row.rect
@@ -92,28 +92,42 @@ function Find-WxChatImage($packet,$list,$handle,[bool]$allowMissing=$false) {
         if ($side -cnotin 'incoming','outgoing') { continue }
         $target=[Drawing.Rectangle]::Empty
         $url=[WxWindow]::ImagePreview($handle,$r.Left,$r.Top,$r.Right,$r.Bottom,$side,[ref]$target)
-        if (!$url -or $target.IsEmpty -or (Get-WechatNoticeKey 'image-preview' $side $url) -cne $packet.imageKey) { continue }
+        if (!$url -or $target.IsEmpty) { continue }
+        if ((Get-WechatNoticeKey 'image-preview' $side $url) -cne $packet.imageKey) {
+            if ($packet.action -ceq 'fetch-images') { $others+=$url }
+            continue
+        }
         if ($found) { throw 'chat-image' }
-        $found=@{id=$row.id;rect=$r;target=$target}
+        $found=@{id=$row.id;rect=$r;target=$target;preview=$url}
     }
     if (!$found -and !$allowMissing) { throw 'chat-image' }
+    if ($found -and $packet.action -ceq 'fetch-images') {
+        # A viewer matching another visible photo as well is ambiguous.
+        if ($others.Count -ge 100 -or $others -ccontains $found.preview) { throw 'chat-image' }
+        $found.previews=[string[]](@($found.preview)+$others)
+    }
     return $found
 }
-function Seek-WxChatImage($packet,$list,$handle) {
+function Seek-WxChatImage($packet,$list,$handle,$batch=$null) {
     # Rust accepts only a signed click on a key from this grant's synced
     # history. Never dispatch a click from cached geometry or from a partial row.
     $guard=New-WxHistoryGuard $packet $list
+    if ($batch) {
+        $guard.until=$batch.until
+        $guard.input.ExpectedInput=$batch.tick
+    }
     $page=Get-WxHistoryPage $packet $list
     $guard.repeat=12
-    # The last sync can leave the chat at any scroll position. Anchor the
-    # search to its newest edge before moving back in overlapping viewports.
-    while ($true) {
+    # Anchor the first seek at the newest edge. The desktop requests missing
+    # images newest first. After a verified viewer closes, continue toward
+    # older images without replaying the entire chat for each remaining key.
+    while (!$batch -or !$batch.locatedOne) {
         if ([WxWindow]::GetForegroundWindow() -ne $handle) { throw 'scan-user' }
         $next=Move-WxHistoryPage $packet $list $page 1 $guard
         if ($next.mark -ceq $page.mark) { break }
         $page=$next
     }
-    $seen=0
+    $seen=0; $stride=145
     while ($true) {
         if ([WxWindow]::GetForegroundWindow() -ne $handle -or $guard.input.Changed()) { throw 'scan-user' }
         if (@($page.rows | Where-Object { $_.kind -ceq 'mmui::ChatImageItemView' -and $_.message }).Count) {
@@ -121,50 +135,205 @@ function Seek-WxChatImage($packet,$list,$handle) {
             if ($match) { return $match }
         }
         if ($seen -ge 100 -or !$page.rows.Count) { break }
-        $guard.repeat=[Math]::Max(1,[Math]::Min(6,[int][Math]::Floor($page.area.Height/145)))
-        if ($page.rows[0].partial -and $page.rows[0].kind -ceq 'mmui::ChatImageItemView') { $guard.repeat=1 }
+        $space=$page.area.Height
+        if ($page.rows[0].partial -and $page.rows[0].kind -ceq 'mmui::ChatImageItemView') {
+            # Leave the bottom of this photo on screen. A short visible
+            # strip usually leaves room for more than a single wheel tick.
+            $space=if ($batch) { $space-$page.rows[0].bottom } else { 0 }
+        }
+        $guard.repeat=[Math]::Max(1,[Math]::Min(6,[int][Math]::Floor($space/$stride)))
         $next=Move-WxHistoryPage $packet $list $page -1 $guard
         if ($next.mark -ceq $page.mark) { break }
         $n=Get-WxHistoryOverlap $next.rows $page.rows
         if (!$n) { throw 'chat-image' }
+        if ($batch) {
+            # Estimate wheel travel from the verified overlap, allowing for
+            # acceleration. Always check the next page before clicking.
+            $moved=$next.rows[$next.rows.Count-$n].top-$page.rows[0].top
+            if ($moved -gt 0 -and $guard.repeat -ge 2) {
+                $stride=[Math]::Max(100.0,1.8*$moved/$guard.repeat)
+            }
+        }
         for ($i=$n;$i -lt $page.rows.Count;$i++) { if ($page.rows[$i].message -or $page.rows[$i].partial) { $seen++ } }
         $page=$next
     }
     throw 'chat-image'
 }
-function Open-WxChatImage($packet) {
+function Open-WxChatImage($packet,$batch=$null) {
     $grant=$packet.window
     if (!$packet.rowKey -or $packet.background -or $grant.chatReadVersion -ne 1 -or
         ![object]::Equals($grant.imagePreview,$true) -or $packet.imageKey -cnotmatch '^[A-Za-z0-9+/]{43}=$') { throw 'chat-permission' }
-    # Stay in the selected conversation. Older clients only open visible rows.
+    # Only a signed single click on a verified history key may change chats.
+    # Batch fetches and older clients are confined to the selected conversation.
     $seek=[object]::Equals($packet.seekImage,$true) -and [object]::Equals($grant.history,$true)
     # Get-WxPage needs a visible client. Restore the granted window before
     # inspecting the selected row. Never select a different chat here.
-    Enter-SendWindow $grant $true
-    Assert-WxTarget $packet $false
+    if (!$batch) { Enter-SendWindow $grant $true }
+    $switch=$seek -and !$batch -and $packet.action -ceq 'open-image' -and [object]::Equals($packet.switchConversation,$true)
+    if ($switch -and !(Test-RecipientTitle (Get-SendRoot $grant) $grant.pid $packet.recipient)) {
+        # Reuse exact row selection and the two stable transcript reads. Keep
+        # action=open-image: no search, recycled-row remapping or history read.
+        $opened=Read-ChatWindow $packet
+        if (!$opened.verified -or $opened.recipient -cne $packet.recipient) { throw 'chat-target' }
+    } else {
+        Assert-WxTarget $packet $false
+    }
     Assert-WxSelected $packet
     $handle=Resolve-Grant $grant
     if (!$handle -or [WxWindow]::GetForegroundWindow() -ne $handle) { throw 'chat-foreground' }
     $tick=[WxWindow]::InputTick()
+    if ($batch -and ($batch.tick -ne $tick -or $batch.handle -ne $handle)) { throw 'scan-user' }
     $list=Find-ChatTranscript (Get-SendRoot $grant) $grant.pid
     if (!$list) { throw 'chat-list' }
     Assert-WxHistoryList $packet $list
     $first=Find-WxChatImage $packet $list $handle $seek
     if (!$first -and $seek) {
-        $first=Seek-WxChatImage $packet $list $handle
-        $tick=[WxWindow]::InputTick()
+        $first=Seek-WxChatImage $packet $list $handle $batch
+        if (!$batch) { $tick=[WxWindow]::InputTick() }
     }
     Assert-WxHistoryList $packet $list
     $second=Find-WxChatImage $packet $list $handle
     $target=$second.target
-    if ($first.id -cne $second.id -or $first.rect -ne $second.rect -or $first.target -ne $target) { throw 'chat-image' }
+    if ($first.id -cne $second.id -or $first.rect -ne $second.rect -or $first.target -ne $target -or
+        $first.preview -cne $second.preview) { throw 'chat-image' }
+    if ($batch) {
+        Assert-WxHistoryList $packet $list
+        Assert-WxImageBatch $batch
+    }
     Assert-WechatKeyboardIdle
     if ((Resolve-Grant $grant) -ne $handle -or [WxWindow]::GetForegroundWindow() -ne $handle -or
-        [WxWindow]::InputTick() -ne $tick -or
-        [WxWindow]::ClickVerifiedClient($handle,$grant.pid,($target.Left+[int]($target.Width/2)),($target.Top+[int]($target.Height/2))) -ne 1) {
-        throw 'chat-image'
+        [WxWindow]::InputTick() -ne $tick) { throw 'chat-image' }
+    $x=$target.Left+[int]($target.Width/2); $y=$target.Top+[int]($target.Height/2)
+    if ($batch) {
+        if ([WxWindow]::ClickPhoto($handle,$grant.pid,$x,$y,$tick) -ne 1) {
+            Assert-WxImageBatch $batch
+            throw 'chat-image'
+        }
+        return $second
     }
+    if ([WxWindow]::ClickVerifiedClient($handle,$grant.pid,$x,$y) -ne 1) { throw 'chat-image' }
     return @{requested=$true;recipient=$packet.recipient}
+}
+function Assert-WxImageBatch($batch) {
+    Assert-WechatKeyboardIdle
+    if ([DateTime]::UtcNow -ge $batch.until) { throw 'scan-timeout' }
+    if ((Resolve-Grant $batch.grant) -ne $batch.handle) { throw 'gone' }
+    if ([WxWindow]::InputTick() -ne $batch.tick) { throw 'scan-user' }
+}
+function Read-WxOpenedCopy($packet,$batch,$photo) {
+    $main=$batch.handle; $owner=$batch.grant.pid
+    $by=[DateTime]::UtcNow.AddSeconds(5)
+    $view=[IntPtr]::Zero; $previous=$null
+    # Wait for two identical larger renders, not the viewer's loading frame.
+    # Never dismiss an unrecognized viewer, even after a timeout.
+    while ([DateTime]::UtcNow -lt $by) {
+        Start-Sleep -Milliseconds 180
+        Assert-WxImageBatch $batch
+        $current=[WxWindow]::PhotoViewer($main,$owner)
+        $front=[WxWindow]::GetForegroundWindow()
+        if ($view -eq [IntPtr]::Zero) {
+            if ($current -eq [IntPtr]::Zero -and $front -eq $main) { continue }
+            if ($current -eq [IntPtr]::Zero -or $current -eq [IntPtr](-1) -or $batch.existing -contains $current) { throw 'chat-image' }
+            $view=$current
+        }
+        if ($current -ne $view -or $front -ne $view) { throw 'scan-user' }
+        $copy=[WxWindow]::OpenViewerCopy($main,$owner,$photo.previews,$view)
+        if (!$copy) { $previous=$null; continue }
+        if ($copy.Length -ne 2 -or $copy[0] -cne '0' -or !$copy[1]) { throw 'chat-image' }
+        if (![string]::Equals($previous,$copy[1],[StringComparison]::Ordinal)) { $previous=$copy[1]; continue }
+        Assert-WxSelected $packet
+        Assert-WxImageBatch $batch
+        if (![WxWindow]::CloseFetchedViewer($main,$owner,$view,$batch.tick)) { throw 'chat-image' }
+        # Closing the viewer is asynchronous on some Qt builds. Never force
+        # focus back to WeChat if the user or another program took over.
+        $closedBy=[DateTime]::UtcNow.AddSeconds(1)
+        do {
+            Assert-WxImageBatch $batch
+            $current=[WxWindow]::PhotoViewer($main,$owner)
+            $front=[WxWindow]::GetForegroundWindow()
+            if ($current -eq [IntPtr]::Zero -and $front -eq $main) {
+                Assert-WxSelected $packet
+                return $copy[1]
+            }
+            if (($current -ne $view -and $current -ne [IntPtr]::Zero) -or
+                ($front -ne $main -and $front -ne $view -and $front -ne [IntPtr]::Zero)) { throw 'scan-user' }
+            Start-Sleep -Milliseconds 60
+        } while ([DateTime]::UtcNow -lt $closedBy)
+        break
+    }
+    throw 'chat-image'
+}
+function Get-WxImageCopies($packet) {
+    $grant=$packet.window
+    if ($packet.action -cne 'fetch-images' -or $packet.recipient -isnot [string] -or !$packet.recipient -or
+        $packet.rowKey -isnot [string] -or !$packet.rowKey -or $packet.background -or
+        $grant.chatReadVersion -ne 1 -or ![object]::Equals($grant.imagePreview,$true) -or
+        $packet.imageKeys -isnot [array] -or $packet.imageKeys.Count -lt 1 -or $packet.imageKeys.Count -gt 6) { throw 'chat-permission' }
+    $unique=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($key in $packet.imageKeys) {
+        if ($key -isnot [string] -or $key -cnotmatch '^[A-Za-z0-9+/]{43}=\z' -or !$unique.Add($key)) { throw 'chat-permission' }
+    }
+    $tick=[WxWindow]::InputTick()
+    $returnTo=[WxWindow]::GetForegroundWindow()
+    $handle=Resolve-Grant $grant
+    if (!$handle -or ![WxWindow]::IsWindowVisible($handle) -or [WxWindow]::IsIconic($handle)) { throw 'chat-foreground' }
+    # A signed refresh can hand focus to WeChat during the history read.
+    # On a blurred client, never bring WeChat over a different application.
+    if ($packet.requireWechatForeground -and $returnTo -ne $handle) {
+        return @{verified=$true;recipient=$packet.recipient;copies=@();reason='interrupted'}
+    }
+    # Keep time for process startup and serializing copies within the 110s
+    # native call. Extra time is only available after a verified saveable copy.
+    $started=[DateTime]::UtcNow
+    $batch=@{handle=$handle;grant=$grant;tick=$tick;until=$started.AddSeconds(75);existing=[WxWindow]::ProcessWindows($grant.pid)}
+    # The signed keys belong to the already selected row. No directory lookup,
+    # tray restoration or switching chats is permitted here.
+    Assert-WxTarget $packet $false
+    Assert-WxSelected $packet
+    $result=@{verified=$true;recipient=$packet.recipient;copies=@()}; $remaining=6*1024*1024
+    $restore=$false
+    try {
+        if ($batch.existing -notcontains $handle -or [WxWindow]::PhotoViewer($handle,$grant.pid) -ne [IntPtr]::Zero) { throw 'viewer-busy' }
+        Assert-WxImageBatch $batch
+        if ($returnTo -ne $handle) {
+            if ($returnTo -eq [IntPtr]::Zero -or [WxWindow]::GetForegroundWindow() -ne $returnTo) { throw 'scan-user' }
+            [WxWindow]::ActivateWindow($handle,$returnTo)
+            $by=[DateTime]::UtcNow.AddSeconds(1)
+            while ([WxWindow]::GetForegroundWindow() -eq $returnTo -and [DateTime]::UtcNow -lt $by) {
+                Start-Sleep -Milliseconds 60
+                Assert-WxImageBatch $batch
+            }
+            $restore=[WxWindow]::GetForegroundWindow() -eq $handle
+        }
+        foreach ($key in $packet.imageKeys) {
+            Assert-WxImageBatch $batch
+            if ([WxWindow]::GetForegroundWindow() -ne $handle -or
+                [WxWindow]::PhotoViewer($handle,$grant.pid) -ne [IntPtr]::Zero) { throw 'scan-user' }
+            $one=@{action='fetch-images';window=$grant;recipient=$packet.recipient;rowKey=$packet.rowKey;imageKey=$key;seekImage=$true}
+            $photo=Open-WxChatImage $one $batch
+            $url=Read-WxOpenedCopy $one $batch $photo
+            if (!$url -or $url.Length -gt $remaining) { $result.reason='limit'; break }
+            $result.copies+=@{key=$key;url=$url}
+            if (!$batch.locatedOne) { $batch.until=$started.AddSeconds(95) }
+            $batch.locatedOne=$true
+            $remaining-=$url.Length
+        }
+    } catch {
+        # Do not discard earlier independently verified images on interruption.
+        $result.reason=switch ($_.Exception.Message) {
+            'viewer-busy' { 'busy' }
+            'scan-timeout' { 'timeout' }
+            { $_ -in 'scan-user','typing-deferred','chat-foreground' } { 'interrupted' }
+            { $_ -in 'chat-target','chat-changed','chat-list','gone' } { 'changed' }
+            default { 'unverified' }
+        }
+    } finally {
+        if ($restore -and $result.reason -notin 'interrupted','changed' -and
+            [WxWindow]::GetForegroundWindow() -eq $handle -and [WxWindow]::InputTick() -eq $tick) {
+            [WxWindow]::ActivateWindow($returnTo,$handle)
+        }
+    }
+    return $result
 }
 function Test-WxHistoryStamp([string]$text) {
     # Match only a whole label on a time separator, never a message body.
@@ -477,7 +646,7 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
     if ($guard.until -gt $deadline.AddSeconds(-15)) { $guard.until=$deadline.AddSeconds(-15) }
     $first=Get-WxHistoryPage $packet $list
     $h=@{version=2;maxMessages=100;screens=1;visibleCount=0;restored=$true;reason='unverified'}
-    $unverifiedReason='empty'
+    $unverifiedReason='empty'; $stoppedBeforeOlderPage=$false
     # Bind previews and delegated reply context to the original stable viewport
     # by id. The Qt provider can enumerate its children out of visual order.
     $byId=@{}
@@ -604,7 +773,12 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
                     continue
                 }
             }
-            if (!$n) { $unverifiedReason='gap'; break }
+            if (!$n) {
+                # The older page was never appended. The verified run from
+                # the newest edge is intact, even though history is partial.
+                $unverifiedReason='gap'; $stoppedBeforeOlderPage=$true
+                break
+            }
             $prefix=$next.rows.Count-$n
             # A row may appear on three or more pages. A missing observation
             # in the middle cannot erase an earlier verified direction.
@@ -751,6 +925,9 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
     elseif ($keep -lt $messages.Count) { $messages=@($messages[($messages.Count-$keep)..($messages.Count-1)]) }
     $h.visibleCount=[Math]::Min($keep,$h.visibleCount)
     if ($h.reason -eq 'unverified') { $h.unverifiedReason=$unverifiedReason }
+    if ($stoppedBeforeOlderPage -and $h.reason -eq 'unverified' -and $keep -gt 0 -and $packet.includeHistoryMedia) {
+        $h.verifiedImageRange=$true
+    }
     # Bound total payload inside the 2 MiB history pipe, alongside the text
     # and avatar budgets. Keep recent previews first, never discard messages.
     if ($packet.includeHistoryMedia) {
@@ -801,7 +978,11 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
     $historyRead=$packet.rowKey -and $packet.action -ceq 'read-chat' -and
         [object]::Equals($grant.history,$true) -and [object]::Equals($packet.includeHistory,$true)
     if ($historyRead) { $initialInput=[WxWindow]::InputTick() }
-    Restore-WxReadWindow $grant $handle ([bool]$packet.rowKey)
+    $photoSwitch=$packet.action -ceq 'open-image'
+    if ($photoSwitch) {
+        if (!$packet.rowKey -or [WxWindow]::GetForegroundWindow() -ne $handle) { throw 'chat-target' }
+        $inputTick=[WxWindow]::InputTick()
+    } else { Restore-WxReadWindow $grant $handle ([bool]$packet.rowKey) }
     if ($packet.rowKey) { Assert-WxTarget $packet $true }
     try { $root=Get-SendRoot $grant } catch { throw 'chat-foreground' }
     $search=$false
@@ -816,7 +997,11 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
         if ($oldList) {
             foreach ($bubble in (Get-ChatBubbles $oldList $grant.pid)) { [void]$oldIds.Add($bubble.id) }
         }
-        try { Enter-SendWindow $grant $true } catch { if ($_.Exception.Message -eq 'window-in-tray') { throw }; throw 'chat-foreground' }
+        if ($photoSwitch) {
+            if ([WxWindow]::GetForegroundWindow() -ne $handle -or [WxWindow]::InputTick() -ne $inputTick) { throw 'scan-user' }
+        } else {
+            try { Enter-SendWindow $grant $true } catch { if ($_.Exception.Message -eq 'window-in-tray') { throw }; throw 'chat-foreground' }
+        }
         if ($search) {
             try { $name=Open-SendRecipientFromSearch $grant $recipient $null } catch { throw 'chat-target' }
         } else {
@@ -828,6 +1013,7 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
     if ($packet.rowKey) { Assert-WxSelected $packet }
     $previous=$null; $previousList=$null; $triedFocus=$false
     do {
+        if ($photoSwitch -and ([WxWindow]::GetForegroundWindow() -ne $handle -or [WxWindow]::InputTick() -ne $inputTick)) { throw 'scan-user' }
         $root=Get-SendRoot $grant
         if (!(Test-RecipientTitle $root $grant.pid $name)) { throw 'chat-changed' }
         $list=Find-ChatTranscript $root $grant.pid

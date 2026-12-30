@@ -570,7 +570,8 @@ impl PersonaWechat {
                 | "directory-read"
                 | "directory-resume"
                 | "directory-send"
-                | "directory-open-image",
+                | "directory-open-image"
+                | "directory-fetch-images",
             ) if !self.mac => {
                 if !still_exists() {
                     return Err(PersonaError::bad(CHANGED));

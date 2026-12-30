@@ -155,4 +155,38 @@ $read.includeHistoryMedia=$false
 $read.includeImagePreviews=$false
 $read.includeChatMedia=$false
 if ((Read-ChatWindow $read).ContainsKey('verifiedRowKey')) {throw 'unexpected runtime key on text-only read'}
+
+# Switching is opt-in for a single signed history photo. An old chat can
+# still render the same picture briefly after the new title appears.
+$script:navigations=0
+$script:selected=$script:visible[1].key
+$script:expected=$verified.verifiedRowKey
+function Test-RecipientTitle {return $script:selected -ceq $script:expected}
+function Open-SendRecipient($grant,$recipient,$key) {
+    if ($recipient -cne 'fixture' -or $key -cne $script:expected) {throw 'wrong navigation'}
+    $script:navigations++
+    $script:selected=$key
+    $script:oldFrames=2
+}
+function Get-ChatBubbles {
+    $id='previous'
+    if ($script:selected -ceq $script:expected) {
+        if ($script:oldFrames -gt 0) {$script:oldFrames--} else {$id='current'}
+    }
+    @{id=$id;isImage=$true;rect=[Windows.Rect]::new(10,20,300,80)}
+}
+$packet.Remove('includeChatMedia')
+$packet.Remove('includeImagePreviews')
+$packet.Remove('includeHistoryMedia')
+try {Open-WxChatImage $packet; throw 'legacy navigation'} catch {if ($_.Exception.Message -ne 'chat-target') {throw}}
+$packet.switchConversation=$true
+$packet.seekImage=$false
+try {Open-WxChatImage $packet; throw 'visible-only navigation'} catch {if ($_.Exception.Message -ne 'chat-target') {throw}}
+$packet.seekImage=$true
+$packet.rowKey=$context[2]
+try {Open-WxChatImage $packet; throw 'recycled key'} catch {if ($_.Exception.Message -ne 'chat-target') {throw}}
+$packet.rowKey=$script:expected
+if ($script:navigations -or [WxWindow]::clicks -ne 3) {throw 'unauthorized navigation'}
+$opened=Open-WxChatImage $packet
+if (!$opened.requested -or $script:navigations -ne 1 -or [WxWindow]::clicks -ne 4 -or $script:oldFrames) {throw 'wrong chat image'}
 'media pass'

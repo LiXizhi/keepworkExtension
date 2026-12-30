@@ -388,6 +388,8 @@ test('Windows WeChat picture folders restore without a gesture but only a fresh 
   const ui=renderer('rust','win32',false,false,{crypto,entryUrl});
   const {capabilities,wechatPictureFolder}=ui.window.aichatDesktop;
   assert.equal(capabilities.wechatPictureFolderVersion,1);
+  assert.equal(capabilities.wechatPictureSaveVersion,1);
+  assert.equal(capabilities.wechatImageFetchVersion,1);
   const args={scope:'folder-scope'};
   const pick=()=>wechatPictureFolder('pick',args);
   const button=ui.document.createElement('button');
@@ -406,9 +408,31 @@ test('Windows WeChat picture folders restore without a gesture but only a fresh 
   await pick();
   assert.equal(last().args.op,'pick');
   await assert.rejects(pick());
+  const pickSave=()=>wechatPictureFolder('pick-save',args);
+  button.dataset.wechatPictureFolder='pick';
+  ui.fire(button,'click',{isTrusted:true});
+  button.dataset.wechatPictureFolder='pick-save';
+  await assert.rejects(pickSave());
+  ui.fire(button,'click',{isTrusted:false});
+  await assert.rejects(pickSave());
+  ui.fire(button,'click',{isTrusted:true});
+  await pickSave();
+  assert.equal(last().args.op,'pick-save');
+  await assert.rejects(pickSave());
+  const photo={...args,id:documentId,imageKey:Buffer.alloc(32).toString('base64')};
+  await wechatPictureFolder('save',{...photo,dataUrl:'data:image/png;base64,iVBORw0KGgo='});
+  assert.equal(last().args.op,'save');
+  assert.equal(last().args.args.imageKey,photo.imageKey);
+  await wechatPictureFolder('lookup',photo);
+  assert.equal(last().args.op,'lookup');
+  assert.equal(last().args.document,documentId);
   ui.fire(ui.window,'pagehide');
   await assert.rejects(wechatPictureFolder('get',args));
-  assert.equal(renderer('rust','darwin',false,false,{crypto,entryUrl}).window.aichatDesktop.wechatPictureFolder,undefined);
+  await assert.rejects(wechatPictureFolder('lookup',photo));
+  const mac=renderer('rust','darwin',false,false,{crypto,entryUrl}).window.aichatDesktop;
+  assert.equal(mac.wechatPictureFolder,undefined);
+  assert.equal(mac.capabilities.wechatPictureSaveVersion,undefined);
+  assert.equal(mac.capabilities.wechatImageFetchVersion,undefined);
 });
 
 test('WeChat visible history cannot silently enable automatic replies',async()=>{

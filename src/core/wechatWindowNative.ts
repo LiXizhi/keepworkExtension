@@ -62,6 +62,7 @@ public static class WxWindow {
     uint tick;
     bool active, stopped;
     public bool VerifyPosition;
+    public uint? ExpectedInput;
     public TranscriptInput(IntPtr hwnd) {
       target=hwnd;
       tick=InputTick();
@@ -73,6 +74,7 @@ public static class WxWindow {
       Point next;
       uint now=InputTick();
       IntPtr front=GetForegroundWindow();
+      if (ExpectedInput.HasValue && (front!=target || ExpectedInput.Value!=now)) return stopped=true;
       if (!GetPhysicalCursorPos(out next)) return stopped=true;
       bool moved=next.X!=cursor.X || next.Y!=cursor.Y;
       bool input=now!=tick;
@@ -1506,13 +1508,38 @@ public static class WxWindow {
   // The user may already have an image open. Sample only its Weixin-owned
   // client surface, without activating, moving, opening or closing a window.
   // Never copy the desktop, toolbar, clipboard, or an unmatched viewer image.
+  static bool PhotoViewerTitle(IntPtr view) {
+    string title=WindowText(view);
+    return title=="图片和视频" || title=="Photos and Videos" || title=="圖片和影片";
+  }
   static bool IsPhotoViewer(IntPtr view,int pid) {
     int actual; uint affinity;
     if(view==IntPtr.Zero || GetWindowThreadProcessId(view,out actual)==0 || actual!=pid ||
        !IsWindowVisible(view) || IsIconic(view) || GetAncestor(view,2)!=view ||
        !GetWindowDisplayAffinity(view,out affinity) || affinity!=0)return false;
-    string title=WindowText(view);
-    return title=="图片和视频" || title=="Photos and Videos" || title=="圖片和影片";
+    return PhotoViewerTitle(view);
+  }
+  // Zero only means absent. A minimized, protected or ambiguous viewer is
+  // occupied too. Never reuse or close it on behalf of an image fetch.
+  public static IntPtr PhotoViewer(IntPtr main,int pid) {
+    IntPtr view=IntPtr.Zero, occupied=new IntPtr(-1);
+    if(main==IntPtr.Zero || WindowProcess(main)!=pid)return occupied;
+    foreach(IntPtr h in ProcessWindows(pid)) {
+      if(h==main || !IsWindowVisible(h) || !PhotoViewerTitle(h))continue;
+      if(view!=IntPtr.Zero || !IsPhotoViewer(h,pid))return occupied;
+      view=h;
+    }
+    return view;
+  }
+  public static int ClickPhoto(IntPtr main,int pid,int x,int y,uint tick) {
+    if(PhotoViewer(main,pid)!=IntPtr.Zero || GetForegroundWindow()!=main || InputTick()!=tick)return -1;
+    return ClickVerifiedClient(main,pid,x,y,false,tick);
+  }
+  public static bool CloseFetchedViewer(IntPtr main,int pid,IntPtr view,uint tick) {
+    if(view==main || !IsPhotoViewer(view,pid) || PhotoViewer(main,pid)!=view ||
+        GetForegroundWindow()!=view || WxTyping.Blocked() || InputTick()!=tick)return false;
+    UIntPtr result;
+    return SendMessageTimeout(view,0x0010,IntPtr.Zero,IntPtr.Zero,0x23,800,out result)!=IntPtr.Zero;
   }
   static Bitmap SmallSample(Bitmap source,Rectangle bounds) {
     var small=new Bitmap(48,36,PixelFormat.Format24bppRgb);
@@ -1536,9 +1563,50 @@ public static class WxWindow {
     double vx=xx-x*x/n,vy=yy-y*y/n;
     return vx>n*20 && vy>n*20 && err/(n*3)<10 && xy-x*y/n>0.94*Math.Sqrt(vx*vy);
   }
+  // WeChat caps very wide/tall thumbnails at 3:1, but the viewer shows
+  // the whole picture. Only infer its edges from symmetric, solid padding.
+  static int ViewerMargin(Bitmap canvas,bool vertical,bool reverse,int background) {
+    int depth=vertical?canvas.Height:canvas.Width;
+    int span=vertical?canvas.Width:canvas.Height;
+    for(int i=2;i<depth/2;i++) {
+      int d=reverse?depth-1-i:i;
+      for(int j=1;j<32;j++) {
+        int t=span*j/32;
+        var pixel=vertical?canvas.GetPixel(t,d):canvas.GetPixel(d,t);
+        if(pixel.ToArgb()!=background)return i==2?0:i;
+      }
+    }
+    return depth/2;
+  }
+  static Rectangle PaddedViewerPhoto(Bitmap canvas) {
+    if(canvas.Width<48 || canvas.Height<48)return Rectangle.Empty;
+    Color bg=canvas.GetPixel(3,3);
+    if(Math.Abs(bg.R-bg.G)>3 || Math.Abs(bg.B-bg.G)>3)return Rectangle.Empty;
+    int color=bg.ToArgb();
+    int top=ViewerMargin(canvas,true,false,color),bottom=ViewerMargin(canvas,true,true,color);
+    int left=ViewerMargin(canvas,false,false,color),right=ViewerMargin(canvas,false,true,color);
+    if(Math.Abs(left-right)>2 || Math.Abs(top-bottom)>2 || Math.Max(top,left)<4 ||
+       canvas.Width-left-right<48 || canvas.Height-top-bottom<48)return Rectangle.Empty;
+    return Rectangle.FromLTRB(left,top,canvas.Width-right,canvas.Height-bottom);
+  }
+  static bool MatchesPaddedPhoto(Bitmap canvas,Rectangle area,Bitmap small,int width,int height) {
+    double scale=Math.Min((double)area.Width/width,(double)area.Height/height);
+    if(scale<1.45)return false;
+    int w=(int)Math.Round(width*scale),h=(int)Math.Round(height*scale);
+    // For a normal thumbnail require the original aspect ratio. For a
+    // capped one verify the centre slice and retain the original edges.
+    if(area.Width-w>2 || area.Height-h>2) {
+      if(Math.Abs(Math.Max(width,height)-3*Math.Min(width,height))>3 ||
+         (width>height ? area.Height-h>2 : area.Width-w>2) ||
+         w<area.Width*0.7 || h<area.Height*0.7)return false;
+    }
+    var centre=new Rectangle(area.Left+(area.Width-w)/2,area.Top+(area.Height-h)/2,w,h);
+    using(var sample=SmallSample(canvas,centre))return SamePicture(small,sample);
+  }
   public static string[] MatchViewerCopy(Bitmap canvas,string[] previews) {
     if(canvas==null || previews==null || previews.Length>100)return null;
     int match=-1;
+    Rectangle? padded=null;
     Rectangle crop=Rectangle.Empty;
     for(int i=0;i<previews.Length;i++) {
       string url=previews[i], prefix="data:image/jpeg;base64,";
@@ -1550,9 +1618,14 @@ public static class WxWindow {
         if(scale<1.45)continue;
         int w=(int)Math.Round(photo.Width*scale),h=(int)Math.Round(photo.Height*scale);
         var area=new Rectangle((canvas.Width-w)/2,(canvas.Height-h)/2,w,h);
-        using(var a=SmallSample(photo,new Rectangle(0,0,photo.Width,photo.Height)))
-        using(var b=SmallSample(canvas,area)) {
-          if(!SamePicture(a,b))continue;
+        using(var a=SmallSample(photo,new Rectangle(0,0,photo.Width,photo.Height))) {
+          bool same;
+          using(var b=SmallSample(canvas,area))same=SamePicture(a,b);
+          if(!same) {
+            if(!padded.HasValue)padded=PaddedViewerPhoto(canvas);
+            area=padded.Value;
+            if(area.IsEmpty || !MatchesPaddedPhoto(canvas,area,a,photo.Width,photo.Height))continue;
+          }
         }
         if(match>=0)return null;
         match=i;crop=area;
@@ -1572,6 +1645,9 @@ public static class WxWindow {
     }
   }
   public static string[] OpenViewerCopy(IntPtr main,int pid,string[] previews) {
+    return OpenViewerCopy(main,pid,previews,IntPtr.Zero);
+  }
+  public static string[] OpenViewerCopy(IntPtr main,int pid,string[] previews,IntPtr expected) {
     try {
       int actual;
       if(main==IntPtr.Zero || GetWindowThreadProcessId(main,out actual)==0 || actual!=pid)return null;
@@ -1582,7 +1658,7 @@ public static class WxWindow {
         view=h;
       }
       Rect r;
-      if(view==IntPtr.Zero || !GetClientRect(view,out r))return null;
+      if(view==IntPtr.Zero || (expected!=IntPtr.Zero && view!=expected) || !GetClientRect(view,out r))return null;
       int dpi=(int)GetDpiForWindow(view);
       if(dpi<96 || dpi>240 || r.Right<160 || r.Bottom<180 || (long)r.Right*r.Bottom>10000000)return null;
       int top=(41*dpi+48)/96;
@@ -1590,9 +1666,11 @@ public static class WxWindow {
       using(var surface=new Bitmap(r.Right,r.Bottom,PixelFormat.Format24bppRgb))
       using(var mask=new Region(area)) {
         foreach(uint flags in new uint[]{3,1}) {
+          if(expected!=IntPtr.Zero && GetForegroundWindow()!=expected)return null;
           if(!IsPhotoViewer(view,pid) || !PrintClientMask(view,surface,mask,flags))continue;
           Rect fresh;
-          if(!IsPhotoViewer(view,pid) || !GetClientRect(view,out fresh) ||
+          if((expected!=IntPtr.Zero && GetForegroundWindow()!=expected) ||
+             !IsPhotoViewer(view,pid) || !GetClientRect(view,out fresh) ||
              fresh.Right!=r.Right || fresh.Bottom!=r.Bottom)return null;
           using(var canvas=surface.Clone(area,PixelFormat.Format24bppRgb)) {
             var result=MatchViewerCopy(canvas,previews);
@@ -1634,7 +1712,7 @@ public static class WxWindow {
         SetPhysicalCursorPos(previous.X, previous.Y);
     }
   }
-  static int ClickVerifiedClient(IntPtr main,int pid,int physicalX,int physicalY,bool searchPopup) {
+  static int ClickVerifiedClient(IntPtr main,int pid,int physicalX,int physicalY,bool searchPopup,uint? expectedInput=null) {
     Point screen = new Point { X=physicalX, Y=physicalY };
     IntPtr hit=WindowFromPhysicalPoint(screen), previousDpi=IntPtr.Zero;
     bool pressed=false;
@@ -1654,6 +1732,8 @@ public static class WxWindow {
       IntPtr coords=new IntPtr((client.Y << 16) | client.X);
       if (WxTyping.Blocked() || !MouseMessage(hit,0x0200,0,coords) || !HitMatches(main,pid,screen,hit,searchPopup)) return -1;
       // The hover message can take 1.2s. Stop here, never between down and up.
+      if(expectedInput.HasValue && (PhotoViewer(main,pid)!=IntPtr.Zero ||
+          GetForegroundWindow()!=main || InputTick()!=expectedInput.Value))return -1;
       if (WxTyping.Blocked()) return -1;
       pressed=true;
       if (!MouseMessage(hit,0x0201,1,coords)) return 0;
