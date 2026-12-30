@@ -1,4 +1,5 @@
 //! POSIX descriptor-relative access. Never resolve a client path via another root.
+use super::path_rules::{parts, private_name};
 use super::{error, MAX_FILE};
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -10,43 +11,6 @@ use std::path::Path;
 pub struct Root {
     file: File,
     identity: (u64, u64),
-}
-
-fn private_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    name.starts_with('.')
-        || name.len() > 180
-        || name.chars().any(|c| c.is_control())
-        || [
-            "id_rsa",
-            "id_ed25519",
-            "authorized_keys",
-            "known_hosts",
-            "credentials",
-            "auth.json",
-        ]
-        .contains(&lower.as_str())
-        || [".pem", ".key", ".p12", ".pfx"]
-            .iter()
-            .any(|suffix| lower.ends_with(suffix))
-}
-
-fn parts(path: &str) -> Result<Vec<&str>, String> {
-    if path.len() > 1024 || path.contains(['\\', ':', '%', '\0']) || path.starts_with('/') {
-        return Err(error());
-    }
-    if path.is_empty() {
-        return Ok(vec![]);
-    }
-    let parts: Vec<_> = path.split('/').collect();
-    if parts.len() > 24
-        || parts
-            .iter()
-            .any(|part| part.is_empty() || *part == "." || *part == ".." || private_name(part))
-    {
-        return Err(error());
-    }
-    Ok(parts)
 }
 
 fn open_at(fd: i32, name: &str, directory: bool) -> Result<File, String> {

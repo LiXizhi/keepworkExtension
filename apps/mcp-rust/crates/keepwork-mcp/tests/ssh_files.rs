@@ -12,7 +12,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        #[cfg(not(windows))]
         let parent = std::env::temp_dir().canonicalize().unwrap();
+        // Windows CI can inherit TEMP under another user's profile. Use the
+        // checkout drive so opening ancestors does not depend on that ACL.
+        #[cfg(windows)]
+        let parent = std::env::current_dir().unwrap().canonicalize().unwrap();
         let home = parent.join(format!("kp-ssh-files-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join("shared/sub")).unwrap();
         std::fs::write(home.join("private.txt"), "not shared").unwrap();
@@ -396,7 +401,7 @@ async fn http_managed_identity_is_local_owner_scoped_and_reuses_the_request() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod local_shares {
     use super::*;
     use base64::Engine;
@@ -546,6 +551,7 @@ mod local_shares {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn overlapping_grants_are_rejected_and_insecure_settings_do_not_disable_ssh() {
         use std::os::unix::fs::PermissionsExt;
         let f = Fixture::new();
@@ -587,6 +593,7 @@ mod local_shares {
         for index in 0..12 {
             std::fs::write(shared.join(format!("file-{index:02}")), "sample").unwrap();
         }
+        #[cfg(unix)]
         std::os::unix::fs::symlink(f.home.join("private.txt"), shared.join("link")).unwrap();
         std::fs::hard_link(f.home.join("private.txt"), shared.join("hard")).unwrap();
         let app = f.app();
@@ -608,7 +615,13 @@ mod local_shares {
         assert_eq!(second["next"], Value::Null);
         assert_eq!(ok(page(0)).await, first);
 
-        for path in ["../private.txt", "link", "hard", "/private.txt"] {
+        for path in [
+            "../private.txt",
+            #[cfg(unix)]
+            "link",
+            "hard",
+            "/private.txt",
+        ] {
             denied(rpc(id, "open", json!({"rootId":root,"path":path}))).await;
         }
         denied(rpc(id, "list", json!({"rootId":"other","path":""}))).await;
@@ -635,6 +648,65 @@ mod local_shares {
         .await;
         denied(open.clone()).await;
         request(&f.app(), open, 400).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shares_hide_junctions_and_accept_unicode_filenames() {
+        let f = Fixture::new();
+        let shared = f.home.join("shared");
+        let outside = f.home.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("private.txt"), "outside share").unwrap();
+        std::fs::write(shared.join("资料.txt"), "public text").unwrap();
+        let junction = shared.join("junction");
+        // A junction on the same volume needs no symlink privilege or Developer Mode.
+        let junction_args = |path: PathBuf| {
+            let path = path.to_str().unwrap();
+            path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+        };
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(junction_args(junction))
+            .arg(junction_args(outside))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        let app = f.app();
+        let mut invalid = create(&f);
+        invalid["root"] = json!(shared.join("junction"));
+        request(&app, invalid, 400).await;
+        let grant = request(&app, create(&f), 200).await;
+        let id = &grant["id"];
+        let roots = request(&app, rpc(id, "roots", json!({})), 200).await;
+        let root = &roots["roots"][0]["id"];
+        let op = |method, path| rpc(id, method, json!({"rootId":root,"path":path}));
+        assert_eq!(
+            request(&app, op("list", ""), 200).await["items"],
+            json!([{"name":"sub","directory":true},{"name":"资料.txt","directory":false}])
+        );
+        request(&app, op("list", "junction"), 400).await;
+        for path in [
+            "junction/private.txt",
+            r"sub\notes.txt",
+            "sub/notes.txt:stream",
+        ] {
+            request(&app, op("open", path), 400).await;
+        }
+        let opened = request(&app, op("open", "资料.txt"), 200).await;
+        let chunk = request(
+            &app,
+            rpc(id, "read", json!({"handle":opened["handle"],"offset":0})),
+            200,
+        )
+        .await;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(chunk["data"].as_str().unwrap())
+                .unwrap(),
+            b"public text"
+        );
     }
 }
 

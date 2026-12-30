@@ -4,12 +4,17 @@ mod client;
 mod config_hosts;
 #[cfg(unix)]
 mod confined;
+#[cfg(windows)]
+#[path = "confined_windows.rs"]
+mod confined;
 mod exports;
 mod http;
 #[cfg(unix)]
 mod identities;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod local;
+#[cfg(any(unix, windows))]
+mod path_rules;
 mod server;
 #[cfg(unix)]
 mod terminal_roots;

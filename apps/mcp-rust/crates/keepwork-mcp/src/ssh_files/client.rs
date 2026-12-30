@@ -239,21 +239,21 @@ impl Connection {
 
 enum Target {
     Ssh(Profile),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Local(super::local::Share),
 }
 impl Target {
     fn revision(&self) -> &str {
         match self {
             Self::Ssh(profile) => &profile.revision,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Local(share) => &share.id,
         }
     }
     fn allows_root(&self, root: &str, relay: bool) -> bool {
         match self {
             Self::Ssh(profile) => !relay || profile.share_roots.iter().any(|id| id == root),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Local(share) => root == share.root_id(),
         }
     }
@@ -265,7 +265,7 @@ enum OpenFile {
         remote: String,
         connection: String,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Local(super::local::Snapshot),
 }
 
@@ -283,11 +283,11 @@ struct Transfer {
 }
 pub struct Manager {
     pub(super) home: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     local: super::local::Shares,
     #[cfg(unix)]
     terminal_roots: super::terminal_roots::Grants,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     local_reads: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)]
     identities: tokio::sync::Mutex<()>,
@@ -299,11 +299,11 @@ impl Manager {
     pub fn open(home: PathBuf) -> Self {
         let profiles = read_profiles(&home.join("profiles.json"));
         Self {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             local: super::local::Shares::open(&home),
             #[cfg(unix)]
             terminal_roots: Default::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             local_reads: Arc::new(tokio::sync::Semaphore::new(4)),
             home,
             #[cfg(unix)]
@@ -326,7 +326,7 @@ impl Manager {
     }
     fn target(&self, owner: &str, id: &str, actor: &str, relay: bool) -> Result<Target, String> {
         // ':' is excluded from SSH profile IDs, including legacy profiles.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if id.starts_with("local:") {
             return self.local.get(owner, id, actor, relay).map(Target::Local);
         }
@@ -365,18 +365,28 @@ impl Manager {
             return Err("unsupported-operation".into());
         }
         #[cfg(unix)]
+        if matches!(
+            action,
+            "terminal-roots-create" | "terminal-roots-read" | "terminal-roots-revoke"
+        ) {
+            return self
+                .terminal_roots
+                .execute(&self.home, &self.local_reads, body)
+                .await;
+        }
+        #[cfg(any(unix, windows))]
         match action {
             "export-list" => {
-                let mut result = super::exports::execute(&self.home, owner, &body)?;
+                #[cfg(unix)]
+                let mut result = {
+                    let mut exports = super::exports::execute(&self.home, owner, &body)?;
+                    exports["terminalRootsApi"] = json!("readonly-v1");
+                    exports
+                };
+                #[cfg(windows)]
+                let mut result = json!({"exports": [], "sshExportSupported": false});
                 self.local.describe(owner, &mut result);
-                result["terminalRootsApi"] = json!("readonly-v1");
                 return Ok(result);
-            }
-            "terminal-roots-create" | "terminal-roots-read" | "terminal-roots-revoke" => {
-                return self
-                    .terminal_roots
-                    .execute(&self.home, &self.local_reads, body)
-                    .await;
             }
             "local-share-create" => return self.local.create(&self.home, owner, &body),
             "local-share-revoke" => {
@@ -514,7 +524,7 @@ impl Manager {
         }
         if method == "catalog" {
             let mut profiles = Vec::new();
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             self.local.catalog(owner, actor, relay, &mut profiles);
             let stored = self.profiles.lock().map_err(|_| error())?;
             profiles.extend(
@@ -630,7 +640,7 @@ impl Manager {
     ) -> Result<(Value, Option<OpenFile>), String> {
         let profile = match target {
             Target::Ssh(profile) => profile,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Target::Local(share) => {
                 // Limit work and memory while files are still opening, before
                 // the completed snapshots count towards the transfer limit.

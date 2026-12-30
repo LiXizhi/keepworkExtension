@@ -13,6 +13,8 @@
 - 默认「仅访问指定目录」，初始不勾选目录。机主可选 1 至 8 个目录。AIChat 只解释 `ls`、`pwd`、`cd`、`cat`、`help`、`clear` 和 `exit`，虚拟根目录只列选中的名称。此模式不启动系统 shell，不向对端提供本机绝对路径、文件句柄或授权 ID。已共享目录逐次验证 `local:` 授权的成员、根和有效期。临时目录单独授权，不进入普通文件共享列表。
 - 机主选择「完全访问」并额外勾选风险确认后，AIChat 才可为远程申请在回环 `/terminal/sessions` 新建 PTY。对方能以本机服务的系统账号执行任意命令及读写共享目录外的文件。断开不撤销已执行的命令或保证终止独立后台任务。普通文件共享、会话内容和模型工具的权限独立管理。
 
+Windows 上的「共享这台电脑的文件」支持本机 NTFS 盘上的文件夹。Windows Rust MCP 在 `export-list` 返回 `localShareApi: "members-v1"` 和 `sshExportSupported: false`。文件授权不需要安装 OpenSSH。目录联接、符号链接、其他重解析点、文件硬链接和备用数据流不参与共享。
+
 ### 仅限本机的临时目录接口
 
 POSIX Rust MCP 在 `POST /ssh-files` 的 `export-list` 响应中声明 `terminalRootsApi: "readonly-v1"`。下列动作仅供机主页面调用，复用 Origin 和配对校验。团队中继的 `rpc` 不接受这些动作，也不能把临时授权当作文件配置。请求均带 `owner`、`member`、`sessionId`，拒绝额外字段。缺少能力时不自动改为完全访问。
