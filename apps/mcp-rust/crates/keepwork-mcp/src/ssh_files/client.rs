@@ -31,7 +31,7 @@ pub(super) struct Profile {
     pub revision: String,
 }
 
-fn account(value: &str) -> bool {
+pub(super) fn account(value: &str) -> bool {
     !value.trim().is_empty()
         && value.len() <= 128
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -237,21 +237,60 @@ impl Connection {
     }
 }
 
+enum Target {
+    Ssh(Profile),
+    #[cfg(unix)]
+    Local(super::local::Share),
+}
+impl Target {
+    fn revision(&self) -> &str {
+        match self {
+            Self::Ssh(profile) => &profile.revision,
+            #[cfg(unix)]
+            Self::Local(share) => &share.id,
+        }
+    }
+    fn allows_root(&self, root: &str, relay: bool) -> bool {
+        match self {
+            Self::Ssh(profile) => !relay || profile.share_roots.iter().any(|id| id == root),
+            #[cfg(unix)]
+            Self::Local(share) => root == share.root_id(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum OpenFile {
+    Ssh {
+        remote: String,
+        connection: String,
+    },
+    #[cfg(unix)]
+    Local(super::local::Snapshot),
+}
+
 #[derive(Clone)]
 struct Transfer {
     owner: String,
     actor: String,
     binding: String,
     profile: String,
-    remote: String,
+    file: OpenFile,
     root: String,
     revision: String,
-    connection: String,
     relay: bool,
     at: i64,
 }
 pub struct Manager {
     pub(super) home: PathBuf,
+    #[cfg(unix)]
+    local: super::local::Shares,
+    #[cfg(unix)]
+    terminal_roots: super::terminal_roots::Grants,
+    #[cfg(unix)]
+    local_reads: Arc<tokio::sync::Semaphore>,
+    #[cfg(unix)]
+    identities: tokio::sync::Mutex<()>,
     profiles: Mutex<Result<Vec<Profile>, String>>,
     connections: tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Connection>>>>,
     transfers: Mutex<BTreeMap<String, Transfer>>,
@@ -260,7 +299,15 @@ impl Manager {
     pub fn open(home: PathBuf) -> Self {
         let profiles = read_profiles(&home.join("profiles.json"));
         Self {
+            #[cfg(unix)]
+            local: super::local::Shares::open(&home),
+            #[cfg(unix)]
+            terminal_roots: Default::default(),
+            #[cfg(unix)]
+            local_reads: Arc::new(tokio::sync::Semaphore::new(4)),
             home,
+            #[cfg(unix)]
+            identities: tokio::sync::Mutex::new(()),
             profiles: Mutex::new(profiles),
             connections: tokio::sync::Mutex::new(BTreeMap::new()),
             transfers: Mutex::new(BTreeMap::new()),
@@ -277,12 +324,13 @@ impl Manager {
             .cloned()
             .ok_or_else(error)
     }
-    fn check(&self, profile: &Profile, actor: &str, relay: bool) -> Result<(), String> {
-        let current = self.profile(&profile.owner, &profile.id, actor, relay)?;
-        if current.revision != profile.revision {
-            return Err(error());
+    fn target(&self, owner: &str, id: &str, actor: &str, relay: bool) -> Result<Target, String> {
+        // ':' is excluded from SSH profile IDs, including legacy profiles.
+        #[cfg(unix)]
+        if id.starts_with("local:") {
+            return self.local.get(owner, id, actor, relay).map(Target::Local);
         }
-        Ok(())
+        self.profile(owner, id, actor, relay).map(Target::Ssh)
     }
     async fn connection(
         &self,
@@ -309,14 +357,69 @@ impl Manager {
             .filter(|s| account(s))
             .ok_or_else(error)?;
         let action = body["action"].as_str().unwrap_or("");
+        if action != "rpc"
+            && ["relay", "actor", "binding"]
+                .iter()
+                .any(|field| body.get(field).is_some())
+        {
+            return Err("unsupported-operation".into());
+        }
+        #[cfg(unix)]
+        match action {
+            "export-list" => {
+                let mut result = super::exports::execute(&self.home, owner, &body)?;
+                self.local.describe(owner, &mut result);
+                result["terminalRootsApi"] = json!("readonly-v1");
+                return Ok(result);
+            }
+            "terminal-roots-create" | "terminal-roots-read" | "terminal-roots-revoke" => {
+                return self
+                    .terminal_roots
+                    .execute(&self.home, &self.local_reads, body)
+                    .await;
+            }
+            "local-share-create" => return self.local.create(&self.home, owner, &body),
+            "local-share-revoke" => {
+                let id = body["id"].as_str().ok_or_else(error)?;
+                self.local.revoke(&self.home, owner, id)?;
+                self.transfers
+                    .lock()
+                    .map_err(|_| error())?
+                    .retain(|_, t| t.profile != id);
+                return Ok(json!({}));
+            }
+            _ => {}
+        }
         if action.starts_with("export-") {
             return super::exports::execute(&self.home, owner, &body);
         }
+        if action == "identity-prepare" {
+            #[cfg(unix)]
+            {
+                let _guard = self.identities.lock().await;
+                return super::identities::prepare(&self.home, owner, &body).await;
+            }
+            #[cfg(not(unix))]
+            return Err("ssh-identity-unsupported".into());
+        }
+        if action == "ssh-config-hosts" {
+            if body.as_object().is_none_or(|fields| fields.len() != 2) {
+                return Err("unsupported-operation".into());
+            }
+            return tokio::task::spawn_blocking(super::config_hosts::discover)
+                .await
+                .map_err(|_| error())?;
+        }
         if action == "profiles" {
             let profiles = self.profiles.lock().map_err(|_| error())?;
-            return Ok(
-                json!({"api":API,"profiles":profiles.as_ref().map_err(Clone::clone)?.iter().filter(|p|p.owner==owner).collect::<Vec<_>>()}),
-            );
+            let value = json!({"api":API,"sshConfigApi":"hosts-v1","profiles":profiles.as_ref().map_err(Clone::clone)?.iter().filter(|p|p.owner==owner).collect::<Vec<_>>()});
+            #[cfg(unix)]
+            if super::identities::available() {
+                let mut value = value;
+                value["identityApi"] = json!("managed-v1");
+                return Ok(value);
+            }
+            return Ok(value);
         }
         if action == "save" {
             let mut profile: Profile =
@@ -328,6 +431,12 @@ impl Manager {
             let expected_revision = profile.revision.clone();
             profile.revision = uuid::Uuid::new_v4().to_string();
             profile.validate()?;
+            #[cfg(unix)]
+            super::identities::validate_reference(
+                &self.home,
+                owner,
+                Path::new(&profile.identity_file),
+            )?;
             if profile.relay_consent
                 && (profile.share_expires_at <= now()
                     || profile.share_expires_at > now() + 7 * 24 * 60 * 60 * 1000)
@@ -404,15 +513,24 @@ impl Manager {
             return Err("ssh-relay-consent-required".into());
         }
         if method == "catalog" {
-            return Ok(
-                json!({"profiles":self.profiles.lock().map_err(|_|error())?.as_ref().map_err(Clone::clone)?.iter()
-                .filter(|p|p.owner==owner && p.allowed(actor,relay)).map(|p|json!({"id":p.id,"name":p.name})).collect::<Vec<_>>() }),
+            let mut profiles = Vec::new();
+            #[cfg(unix)]
+            self.local.catalog(owner, actor, relay, &mut profiles);
+            let stored = self.profiles.lock().map_err(|_| error())?;
+            profiles.extend(
+                stored
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .iter()
+                    .filter(|p| p.owner == owner && p.allowed(actor, relay))
+                    .map(|p| json!({"id":p.id, "name":p.name})),
             );
+            return Ok(json!({"profiles":profiles}));
         }
         if !["roots", "list", "open", "read", "close"].contains(&method) {
             return Err("unsupported-operation".into());
         }
-        let profile = self.profile(owner, id, actor, relay)?;
+        let target = self.target(owner, id, actor, relay)?;
         let mut params = body["params"].clone();
         if params.is_null() {
             params = json!({});
@@ -433,53 +551,42 @@ impl Manager {
                         && t.binding == binding
                         && t.profile == id
                         && t.relay == relay
-                        && t.revision == profile.revision
+                        && t.revision == target.revision()
                 })
                 .cloned()
                 .ok_or_else(error)?;
-            if relay && !profile.share_roots.contains(&entry.root) {
+            if !target.allows_root(&entry.root, relay) {
                 return Err(error());
             }
-            params["handle"] = json!(entry.remote);
-            transfer = Some((handle.to_owned(), entry));
+            transfer = Some((handle, entry.file));
         } else if method != "roots" {
             let root = params["rootId"].as_str().ok_or_else(error)?;
-            if relay && !profile.share_roots.iter().any(|id| id == root) {
+            if !target.allows_root(root, relay) {
                 return Err(error());
             }
         }
-        let connection = self.connection(&profile).await?;
-        let mut session = connection.lock().await;
-        self.check(&profile, actor, relay)?;
-        if transfer
-            .as_ref()
-            .is_some_and(|(_, t)| t.connection != session.id)
-        {
+        let (mut result, opened) = self
+            .read_target(
+                &target,
+                method,
+                params.clone(),
+                transfer.as_ref().map(|(_, file)| file.clone()),
+                actor,
+                relay,
+            )
+            .await?;
+        if self.target(owner, id, actor, relay)?.revision() != target.revision() {
             return Err(error());
         }
-        let mut result = match session.rpc(method, params.clone()).await {
-            Ok(value) => value,
-            Err(reason) => {
-                drop(session);
-                self.connections.lock().await.remove(id);
-                return Err(reason);
-            }
-        };
-        self.check(&profile, actor, relay)?;
         if method == "roots" && relay {
             let roots = result["roots"].as_array_mut().ok_or_else(error)?;
             roots.retain(|root| {
                 root["id"]
                     .as_str()
-                    .is_some_and(|id| profile.share_roots.iter().any(|allowed| allowed == id))
+                    .is_some_and(|id| target.allows_root(id, relay))
             });
         }
-        if method == "open" {
-            let remote = result["handle"]
-                .as_str()
-                .filter(|s| identifier(s))
-                .ok_or_else(error)?
-                .to_string();
+        if let Some(file) = opened {
             let handle = uuid::Uuid::new_v4().to_string();
             let mut transfers = self.transfers.lock().map_err(|_| error())?;
             transfers.retain(|_, t| now() - t.at < TTL);
@@ -493,10 +600,9 @@ impl Manager {
                     actor: actor.into(),
                     binding: binding.into(),
                     profile: id.into(),
-                    remote,
+                    file,
                     root: params["rootId"].as_str().ok_or_else(error)?.into(),
-                    revision: profile.revision.clone(),
-                    connection: session.id.clone(),
+                    revision: target.revision().into(),
                     relay,
                     at: now(),
                 },
@@ -513,45 +619,89 @@ impl Manager {
         }
         Ok(result)
     }
-    fn persist(&self, profiles: &[Profile]) -> Result<(), String> {
-        std::fs::create_dir_all(&self.home).map_err(|_| error())?;
-        if std::fs::symlink_metadata(&self.home)
-            .map_err(|_| error())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(error());
-        }
-        let destination = self.home.join("profiles.json");
-        let temporary = self.home.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let bytes = serde_json::to_vec(profiles).map_err(|_| error())?;
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            std::fs::set_permissions(&self.home, std::fs::Permissions::from_mode(0o700))
+    async fn read_target(
+        &self,
+        target: &Target,
+        method: &str,
+        mut params: Value,
+        file: Option<OpenFile>,
+        actor: &str,
+        relay: bool,
+    ) -> Result<(Value, Option<OpenFile>), String> {
+        let profile = match target {
+            Target::Ssh(profile) => profile,
+            #[cfg(unix)]
+            Target::Local(share) => {
+                // Limit work and memory while files are still opening, before
+                // the completed snapshots count towards the transfer limit.
+                let permit = Arc::clone(&self.local_reads)
+                    .try_acquire_owned()
+                    .map_err(|_| "transfer-limit")?;
+                let snapshot = match file {
+                    Some(OpenFile::Local(bytes)) => Some(bytes),
+                    Some(_) => return Err(error()),
+                    None => None,
+                };
+                let share = share.clone();
+                let method = method.to_string();
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let (value, opened) = share.read(&method, &params, snapshot.as_deref())?;
+                    Ok((value, opened.map(OpenFile::Local)))
+                })
+                .await
                 .map_err(|_| error())?;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).map_err(|_| error())?;
-        let outcome = file
-            .write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .and_then(|_| super::replace_file(&temporary, &destination));
-        if outcome.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+            }
+        };
+        let connection = self.connection(profile).await?;
+        let mut session = connection.lock().await;
+        if self
+            .profile(&profile.owner, &profile.id, actor, relay)?
+            .revision
+            != profile.revision
+        {
             return Err(error());
         }
-        Ok(())
+        if let Some(file) = file {
+            match file {
+                OpenFile::Ssh { remote, connection } if connection == session.id => {
+                    params["handle"] = json!(remote);
+                }
+                _ => return Err(error()),
+            }
+        }
+        let result = match session.rpc(method, params).await {
+            Ok(value) => value,
+            Err(reason) => {
+                drop(session);
+                self.connections.lock().await.remove(&profile.id);
+                return Err(reason);
+            }
+        };
+        let opened = if method == "open" {
+            let remote = result["handle"]
+                .as_str()
+                .filter(|s| identifier(s))
+                .ok_or_else(error)?;
+            Some(OpenFile::Ssh {
+                remote: remote.into(),
+                connection: session.id.clone(),
+            })
+        } else {
+            None
+        };
+        Ok((result, opened))
+    }
+
+    fn persist(&self, profiles: &[Profile]) -> Result<(), String> {
+        super::exports::write(&self.home, &self.home.join("profiles.json"), &profiles)
     }
 }
 
-fn read_profiles(path: &Path) -> Result<Vec<Profile>, String> {
+pub(super) fn read_private(path: &Path) -> Result<Vec<u8>, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(b"[]".to_vec()),
         Err(_) => return Err(error()),
     };
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 262144 {
@@ -565,7 +715,11 @@ fn read_profiles(path: &Path) -> Result<Vec<Profile>, String> {
             return Err(error());
         }
     }
-    let bytes = std::fs::read(path).map_err(|_| error())?;
+    std::fs::read(path).map_err(|_| error())
+}
+
+fn read_profiles(path: &Path) -> Result<Vec<Profile>, String> {
+    let bytes = read_private(path)?;
     let profiles: Vec<Profile> = serde_json::from_slice(&bytes).map_err(|_| error())?;
     let mut ids = std::collections::BTreeSet::new();
     if profiles.len() > 32

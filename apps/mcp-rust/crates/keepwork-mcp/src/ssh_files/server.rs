@@ -38,6 +38,56 @@ struct Service {
     snapshots: BTreeMap<String, (String, Vec<u8>, i64)>,
 }
 
+// Local folders and the restricted SSH command accept the same read-only operations.
+#[cfg(unix)]
+pub(super) fn validate_params(method: &str, params: &Value) -> Result<(), String> {
+    let params = params.as_object().ok_or_else(error)?;
+    let fields: &[&str] = match method {
+        "hello" | "roots" => &[],
+        "list" => &["rootId", "path", "offset"],
+        "open" => &["rootId", "path"],
+        "read" => &["handle", "offset"],
+        "close" => &["handle"],
+        _ => return Err("unsupported-operation".into()),
+    };
+    if params.keys().any(|key| !fields.contains(&key.as_str())) {
+        return Err(error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn list(root: &super::confined::Root, params: &Value) -> Result<Value, String> {
+    let offset = params
+        .get("offset")
+        .map(|v| v.as_u64().ok_or_else(error))
+        .transpose()?
+        .unwrap_or(0);
+    if offset > 4096 {
+        return Err(error());
+    }
+    let offset = offset as usize;
+    let (items, limited) = root.list(params["path"].as_str().unwrap_or(""))?;
+    Ok(json!({
+        "items": items.iter().skip(offset).take(12).collect::<Vec<_>>(),
+        "next": (offset + 12 < items.len()).then_some(offset + 12),
+        "limited": limited,
+    }))
+}
+
+#[cfg(unix)]
+pub(super) fn chunk(bytes: &[u8], params: &Value) -> Result<Value, String> {
+    let offset = params["offset"]
+        .as_u64()
+        .filter(|n| *n <= bytes.len() as u64)
+        .ok_or_else(error)? as usize;
+    let end = (offset + CHUNK).min(bytes.len());
+    Ok(json!({
+        "data": base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]),
+        "next": (end < bytes.len()).then_some(end),
+    }))
+}
+
 #[cfg(unix)]
 impl Service {
     fn load(&mut self) -> Result<(), String> {
@@ -95,18 +145,8 @@ impl Service {
     fn execute(&mut self, request: &Request) -> Result<Value, String> {
         self.load()?;
         self.snapshots.retain(|_, (_, _, at)| now() - *at < TTL);
-        let params = request.params.as_object().ok_or_else(error)?;
-        let fields: &[&str] = match request.method.as_str() {
-            "hello" | "roots" => &[],
-            "list" => &["rootId", "path", "offset"],
-            "open" => &["rootId", "path"],
-            "read" => &["handle", "offset"],
-            "close" => &["handle"],
-            _ => return Err("unsupported-operation".into()),
-        };
-        if params.keys().any(|key| !fields.contains(&key.as_str())) {
-            return Err(error());
-        }
+        let params = &request.params;
+        validate_params(&request.method, params)?;
         if request.method == "hello" {
             return Ok(json!({"sshFilesVersion":1,"maxFile":MAX_FILE,"chunkSize":CHUNK}));
         }
@@ -126,18 +166,7 @@ impl Service {
                 return Err(error());
             }
             if request.method == "list" {
-                let offset = params
-                    .get("offset")
-                    .map(|v| v.as_u64().ok_or_else(error))
-                    .transpose()?
-                    .unwrap_or(0) as usize;
-                if offset > 4096 {
-                    return Err(error());
-                }
-                let (items, limited) = root.list(path)?;
-                return Ok(
-                    json!({"items":items.iter().skip(offset).take(12).collect::<Vec<_>>(),"next":if offset+12<items.len() {Some(offset+12)}else{None},"limited":limited}),
-                );
+                return list(root, params);
             }
             if self.snapshots.len() >= 4 {
                 return Err("transfer-limit".into());
@@ -166,18 +195,9 @@ impl Service {
             return Ok(json!({}));
         }
         let (_, bytes, at) = self.snapshots.get_mut(handle).ok_or_else(error)?;
-        let offset = params
-            .get("offset")
-            .and_then(Value::as_u64)
-            .ok_or_else(error)? as usize;
-        if offset > bytes.len() {
-            return Err(error());
-        }
-        let end = (offset + CHUNK).min(bytes.len());
+        let result = chunk(bytes, params)?;
         *at = now();
-        Ok(
-            json!({"data":base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]),"next":if end<bytes.len(){Some(end)}else{None}}),
-        )
+        Ok(result)
     }
 }
 

@@ -100,10 +100,17 @@ impl Root {
     pub fn same(&self, path: &Path) -> bool {
         Self::open(path).is_ok_and(|root| root.identity == self.identity)
     }
+    pub(super) fn identity(&self) -> (u64, u64) {
+        self.identity
+    }
     fn resolve(&self, path: &str, directory: bool) -> Result<File, String> {
         let names = parts(path)?;
-        if !directory && names.is_empty() {
-            return Err(error());
+        if names.is_empty() {
+            if !directory {
+                return Err(error());
+            }
+            // dup/try_clone shares the directory cursor. Each page needs a fresh scan.
+            return open_at(self.file.as_raw_fd(), ".", true);
         }
         let mut file = self.file.try_clone().map_err(|_| error())?;
         for (index, name) in names.iter().enumerate() {
@@ -193,18 +200,21 @@ impl Root {
         Ok((names, scanned > 4096))
     }
     pub fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_limited(path, MAX_FILE)
+    }
+    pub(super) fn read_limited(&self, path: &str, limit: usize) -> Result<Vec<u8>, String> {
         let file = self.resolve(path, false)?;
         let before = file.metadata().map_err(|_| error())?;
-        if before.len() > MAX_FILE as u64 {
+        if before.len() > limit as u64 {
             return Err("ssh-file-too-large".into());
         }
         let mut bytes = Vec::new();
         (&file)
-            .take(MAX_FILE as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| error())?;
         let after = file.metadata().map_err(|_| error())?;
-        if bytes.len() > MAX_FILE
+        if bytes.len() > limit
             || before.dev() != after.dev()
             || before.ino() != after.ino()
             || before.len() != after.len()
@@ -256,6 +266,7 @@ mod tests {
             assert!(root.read(path).is_err(), "{path}");
         }
         assert_eq!(root.list("").unwrap().0.len(), 1);
+        assert_eq!(root.list("").unwrap().0.len(), 1, "refresh the same root");
         let pinned = root.resolve("sub/ok.txt", false).unwrap();
         std::fs::rename(base.join("shared/sub"), base.join("moved-sub")).unwrap();
         std::fs::create_dir_all(base.join("shared/sub")).unwrap();

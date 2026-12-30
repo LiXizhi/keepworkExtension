@@ -1,11 +1,18 @@
-//! Explicitly shared, read-only files over a restricted SSH stdio entry.
+//! Owner-selected, read-only folders on this computer or a restricted SSH host.
 //! Independent of local `/fs` grants and of chat write permissions.
 mod client;
+mod config_hosts;
 #[cfg(unix)]
 mod confined;
 mod exports;
 mod http;
+#[cfg(unix)]
+mod identities;
+#[cfg(unix)]
+mod local;
 mod server;
+#[cfg(unix)]
+mod terminal_roots;
 
 pub use client::{available, Manager};
 pub use http::route;

@@ -20,7 +20,7 @@ struct Export {
 fn quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
-fn public_key(raw: &str) -> Result<String, String> {
+pub(super) fn public_key(raw: &str) -> Result<String, String> {
     if raw.len() > 512 || raw.chars().any(char::is_control) {
         return Err(error());
     }
@@ -36,8 +36,12 @@ fn public_key(raw: &str) -> Result<String, String> {
     }
     Ok(format!("ssh-ed25519 {}", parts[1]))
 }
-fn write(home: &Path, path: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(super) fn write(home: &Path, path: &Path, value: &impl Serialize) -> Result<(), String> {
     use std::io::Write;
+    let bytes = serde_json::to_vec(value).map_err(|_| error())?;
+    if bytes.len() > 262144 {
+        return Err(error());
+    }
     std::fs::create_dir_all(home).map_err(|_| error())?;
     if std::fs::symlink_metadata(home)
         .map_err(|_| error())?
@@ -57,7 +61,6 @@ fn write(home: &Path, path: &Path, value: &impl Serialize) -> Result<(), String>
         options.mode(0o600);
     }
     let mut file = options.open(&temporary).map_err(|_| error())?;
-    let bytes = serde_json::to_vec(value).map_err(|_| error())?;
     if file
         .write_all(&bytes)
         .and_then(|_| file.sync_all())

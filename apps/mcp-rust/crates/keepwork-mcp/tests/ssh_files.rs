@@ -19,6 +19,16 @@ impl Fixture {
         std::fs::write(home.join("shared/sub/notes.txt"), "shared text").unwrap();
         Self { home }
     }
+    fn app(&self) -> axum::Router {
+        router(Arc::new(AppState::new_at(
+            8089,
+            self.home.clone(),
+            true,
+            "fixture-token".into(),
+            Identity::from_env(Some("standalone".into()), None),
+            self.home.join("personas"),
+        )))
+    }
     #[cfg(unix)]
     fn policy(&self, expires: i64) {
         use std::os::unix::fs::PermissionsExt;
@@ -188,15 +198,7 @@ async fn http_keeps_explicit_origin_auth_body_limits_and_owner_isolation() {
         http::Request,
     };
     let f = Fixture::new();
-    let state = Arc::new(AppState::new_at(
-        8089,
-        f.home.clone(),
-        true,
-        "fixture-token".into(),
-        Identity::from_env(Some("standalone".into()), None),
-        f.home.join("personas"),
-    ));
-    let app = router(state);
+    let app = f.app();
     for (origin, token, status) in [
         ("", "fixture-token", 403),
         ("https://evil.invalid", "fixture-token", 403),
@@ -255,4 +257,603 @@ async fn http_keeps_explicit_origin_auth_body_limits_and_owner_isolation() {
             .status(),
         413
     );
+}
+
+async fn post(app: &axum::Router, body: Value, token: &str) -> (u16, Value) {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/ssh-files")
+                .header("Origin", "https://keepwork.com")
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    if status == 200 {
+        assert_eq!(response.headers()["Cache-Control"], "no-store");
+    }
+    let value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 128 * 1024).await.unwrap()).unwrap();
+    (status, value)
+}
+
+#[tokio::test]
+async fn config_suggestions_are_owner_only_and_never_part_of_the_team_catalog() {
+    let f = Fixture::new();
+    let app = f.app();
+    let token = "fixture-token";
+    let send = |body| post(&app, body, token);
+    let (_, profiles) = send(json!({"action":"profiles","owner":"alice"})).await;
+    assert_eq!(profiles["sshConfigApi"], "hosts-v1");
+    assert!(profiles.get("hosts").is_none());
+    let discover = json!({"action":"ssh-config-hosts","owner":"alice"});
+    assert_eq!(post(&app, discover.clone(), "wrong").await.0, 401);
+    for field in ["path", "relay", "binding", "actor"] {
+        let mut invalid = discover.clone();
+        invalid[field] = json!("invalid");
+        assert_eq!(send(invalid).await.1["error"], "unsupported-operation");
+    }
+    let mut rpc = json!({"action":"rpc","owner":"alice","actor":"bob","relay":true,
+        "consent":true,"binding":"peer","method":"catalog"});
+    assert_eq!(send(rpc.clone()).await.1, json!({"profiles":[]}));
+    rpc["method"] = json!("ssh-config-hosts");
+    assert_eq!(send(rpc).await.1["error"], "unsupported-operation");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn http_managed_identity_is_local_owner_scoped_and_reuses_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let app = f.app();
+    let send = |body: Value, token: &'static str| post(&app, body, token);
+    let token = "fixture-token";
+    let (_, profiles) = send(json!({"action":"profiles","owner":"alice"}), token).await;
+    let id = uuid::Uuid::new_v4();
+    let generate = json!({"action":"identity-prepare","owner":"alice","requestId":id.to_string()});
+    if !["/usr/bin/ssh", "/usr/bin/ssh-keygen"]
+        .iter()
+        .all(|path| std::path::Path::new(path).is_file())
+    {
+        assert!(profiles.get("identityApi").is_none());
+        assert_eq!(
+            send(generate, token).await.1["error"],
+            "ssh-identity-unsupported"
+        );
+        return;
+    }
+    assert_eq!(profiles["identityApi"], "managed-v1");
+    let mut restore = generate.clone();
+    restore["existingOnly"] = json!(true);
+    assert_eq!(send(generate.clone(), "wrong-token").await.0, 401);
+    let (status, missing) = send(restore.clone(), token).await;
+    assert_eq!(status, 400);
+    assert_eq!(missing["error"], "ssh-identity-missing");
+    assert!(!f.home.join("ssh-files-v1").exists());
+
+    let ((status, identity), retry) =
+        tokio::join!(send(generate.clone(), token), send(generate.clone(), token));
+    assert_eq!(status, 200);
+    assert_eq!(retry, (200, identity.clone()));
+    assert_eq!(identity.as_object().unwrap().len(), 2);
+    let key = identity["publicKey"].as_str().unwrap();
+    assert!(key.starts_with("ssh-ed25519 "));
+    assert_eq!(send(restore.clone(), token).await, (200, identity.clone()));
+    let restarted = keepwork_mcp::ssh_files::Manager::open(f.home.join("ssh-files-v1"));
+    assert_eq!(restarted.execute(restore.clone()).await.unwrap(), identity);
+    let mut second = generate.clone();
+    second["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    let (_, second) = send(second, token).await;
+    assert_ne!(identity["publicKey"], second["publicKey"]);
+    let identity_path = PathBuf::from(identity["identityFile"].as_str().unwrap());
+    assert!(identity_path.starts_with(f.home.join("ssh-files-v1")));
+    assert_eq!(
+        std::fs::metadata(&identity_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let mut other_owner = restore.clone();
+    other_owner["owner"] = json!("bob");
+    assert_eq!(
+        send(other_owner, token).await.1["error"],
+        "ssh-identity-missing"
+    );
+    let mut relay = generate;
+    relay["relay"] = json!(true);
+    assert_eq!(send(relay, token).await.1["error"], "unsupported-operation");
+
+    let mut save = json!({"action":"save","owner":"bob","profile":{
+        "id":"fixture","owner":"bob","name":"SSH","host":"example.invalid","port":22,"user":"reader","identityFile":identity_path}});
+    assert_eq!(send(save.clone(), token).await.0, 400);
+    save["owner"] = json!("alice");
+    assert_eq!(send(save, token).await.0, 200);
+    let (status, grant) = send(json!({"action":"export-create","owner":"alice","name":"Shared","rootId":"shared","root":f.home.join("shared"),
+        "publicKey":key,"expiresAt":chrono::Utc::now().timestamp_millis()+60000}), token).await;
+    assert_eq!(status, 200);
+    let authorization = grant["authorizedKey"].as_str().unwrap();
+    assert!(authorization.starts_with("restrict,command=\""));
+    assert!(authorization.ends_with(key));
+
+    let public_path = identity_path.with_extension("key.pub");
+    std::fs::remove_file(&public_path).unwrap();
+    let second_public =
+        PathBuf::from(second["identityFile"].as_str().unwrap()).with_extension("key.pub");
+    std::os::unix::fs::symlink(second_public, public_path).unwrap();
+    assert_eq!(
+        send(restore, token).await.1["error"],
+        "ssh-identity-unavailable"
+    );
+}
+
+#[cfg(unix)]
+mod local_shares {
+    use super::*;
+    use base64::Engine;
+
+    fn create(f: &Fixture) -> Value {
+        json!({
+            "action":"local-share-create", "owner":"alice", "name":"Documents",
+            "root":f.home.join("shared"), "shareUsers":["bob","carol"], "relayConsent":true,
+            "expiresAt":chrono::Utc::now().timestamp_millis() + 60_000
+        })
+    }
+
+    pub(super) fn rpc(id: &Value, method: &str, params: Value) -> Value {
+        json!({
+            "action":"rpc", "owner":"alice", "actor":"bob", "binding":"peer-b",
+            "relay":true, "consent":true, "profileId":id, "method":method, "params":params
+        })
+    }
+
+    pub(super) async fn request(app: &axum::Router, body: Value, expected: u16) -> Value {
+        let (status, reply) = post(app, body.clone(), "fixture-token").await;
+        assert_eq!(status, expected, "request {body} returned {reply}");
+        if expected == 400 {
+            assert_eq!(reply["ok"], false);
+            assert!(reply.get("data").is_none());
+        }
+        reply
+    }
+
+    #[tokio::test]
+    async fn requires_explicit_consent_members_and_a_limited_lifetime() {
+        let f = Fixture::new();
+        let app = f.app();
+        let list = json!({"action":"export-list","owner":"alice"});
+        let empty = request(&app, list.clone(), 200).await;
+        assert_eq!(empty["localShareApi"], "members-v1");
+        assert_eq!(empty["exports"], json!([]));
+        assert_eq!(empty["localShares"], json!([]));
+        assert_eq!(post(&app, create(&f), "wrong-token").await.0, 401);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        for (field, value) in [
+            ("relayConsent", json!(false)),
+            ("shareUsers", json!([])),
+            ("shareUsers", json!(["_guest"])),
+            ("shareUsers", json!(vec!["alice"; 33])),
+            ("shareUsers", json!(["bob,carol"])),
+            ("expiresAt", json!(now - 1)),
+            ("expiresAt", json!(now + 8 * 86_400_000)),
+            ("root", json!("/")),
+            ("root", json!(f.home)),
+            ("relay", json!(true)),
+            ("actor", json!("alice")),
+            ("binding", json!("peer-a")),
+        ] {
+            let mut body = create(&f);
+            body[field] = value;
+            request(&app, body, 400).await;
+        }
+        assert_eq!(request(&app, list, 200).await["localShares"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn members_use_the_read_only_catalog_and_revocation_invalidates_handles() {
+        let f = Fixture::new();
+        let body = create(&f);
+        let grant = request(&f.app(), body.clone(), 200).await;
+        let id = &grant["id"];
+        assert!(id.as_str().is_some_and(|s| !s.is_empty()));
+        let app = f.app(); // New manager must reload local grants without SSH profiles.
+        let ok = |body| request(&app, body, 200);
+        let denied = |body| request(&app, body, 400);
+        let list = json!({"action":"export-list","owner":"alice"});
+        let saved = ok(list.clone()).await;
+        assert_eq!(saved["exports"], json!([]));
+        assert_eq!(saved["localShares"], json!([grant]));
+        for field in ["root", "name", "shareUsers", "expiresAt"] {
+            assert_eq!(grant[field], body[field]);
+        }
+        assert_eq!(
+            ok(json!({"action":"profiles","owner":"alice"})).await["profiles"],
+            json!([])
+        );
+        let other = ok(json!({"action":"export-list","owner":"bob"})).await;
+        assert_eq!(other["localShares"], json!([]));
+
+        let catalog = rpc(id, "catalog", json!({}));
+        let visible = json!([{"id":id,"name":"Documents"}]);
+        assert_eq!(ok(catalog.clone()).await["profiles"], visible);
+        let mut local = catalog.clone();
+        local["relay"] = json!(false);
+        assert_eq!(ok(local.clone()).await["profiles"], json!([]));
+        local["actor"] = json!("alice");
+        assert_eq!(ok(local).await["profiles"], visible);
+        for actor in ["alice", "mallory"] {
+            let mut remote = catalog.clone();
+            remote["actor"] = json!(actor);
+            assert_eq!(ok(remote.clone()).await["profiles"], json!([]));
+            remote["method"] = json!("roots");
+            denied(remote).await;
+        }
+        let mut unconsented = catalog;
+        unconsented["consent"] = json!(false);
+        denied(unconsented).await;
+
+        let roots = ok(rpc(id, "roots", json!({}))).await;
+        let root = &roots["roots"][0]["id"];
+        assert!(root.is_string());
+        assert_eq!(roots["roots"], json!([{"id":root,"name":"Documents"}]));
+        let open = rpc(id, "open", json!({"rootId":root,"path":"sub/notes.txt"}));
+        let opened = ok(open.clone()).await;
+        let read = rpc(id, "read", json!({"handle":opened["handle"],"offset":0}));
+        for (field, value) in [
+            ("actor", json!("carol")),
+            ("binding", json!("other-peer")),
+            ("owner", json!("other-owner")),
+            ("relay", json!(false)),
+            ("consent", json!(false)),
+        ] {
+            let mut forged = read.clone();
+            forged[field] = value;
+            denied(forged).await;
+        }
+        let chunk = ok(read.clone()).await;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(chunk["data"].as_str().unwrap())
+                .unwrap(),
+            b"shared text"
+        );
+        assert_eq!(chunk["next"], Value::Null);
+        denied(json!({"action":"local-share-revoke","owner":"bob","id":id})).await;
+        denied(rpc(id, "local-share-revoke", json!({"id":id}))).await;
+        ok(json!({"action":"local-share-revoke","owner":"alice","id":id})).await;
+        denied(read).await;
+        denied(open).await;
+        assert_eq!(request(&f.app(), list, 200).await["localShares"], json!([]));
+
+        let mut own = create(&f);
+        own["shareUsers"] = json!(["alice"]);
+        let new_grant = ok(own).await;
+        assert_ne!(new_grant["id"], *id);
+        let mut remote = rpc(&new_grant["id"], "roots", json!({}));
+        denied(remote.clone()).await;
+        remote["actor"] = json!("alice");
+        assert_eq!(ok(remote).await["roots"][0]["name"], "Documents");
+    }
+
+    #[tokio::test]
+    async fn overlapping_grants_are_rejected_and_insecure_settings_do_not_disable_ssh() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let app = f.app();
+        let grant = request(&app, create(&f), 200).await;
+        let mut second = create(&f);
+        second["shareUsers"] = json!(["dan", "bob"]);
+        assert_eq!(
+            request(&app, second.clone(), 400).await["error"],
+            "local-share-exists"
+        );
+        second["shareUsers"] = json!(["dan", "dan"]);
+        let other = request(&app, second, 200).await;
+        assert_eq!(other["shareUsers"], json!(["dan"]));
+        assert_ne!(other["id"], grant["id"]);
+        let path = f.home.join("ssh-files-v1/local-shares.json");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let restarted = f.app();
+        let config = json!({"action":"export-list","owner":"alice"});
+        let response = request(&restarted, config, 200).await;
+        assert!(response.get("localShareApi").is_none());
+        assert_eq!(response["localShareError"], "local-share-unavailable");
+        assert_eq!(response["exports"], json!([]));
+        let catalog = rpc(&grant["id"], "catalog", json!({}));
+        assert_eq!(
+            request(&restarted, catalog, 200).await["profiles"],
+            json!([])
+        );
+        request(&restarted, create(&f), 400).await;
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn paginates_the_same_root_and_rejects_links_and_directory_replacement() {
+        let f = Fixture::new();
+        let shared = f.home.join("shared");
+        for index in 0..12 {
+            std::fs::write(shared.join(format!("file-{index:02}")), "sample").unwrap();
+        }
+        std::os::unix::fs::symlink(f.home.join("private.txt"), shared.join("link")).unwrap();
+        std::fs::hard_link(f.home.join("private.txt"), shared.join("hard")).unwrap();
+        let app = f.app();
+        let ok = |body| request(&app, body, 200);
+        let denied = |body| request(&app, body, 400);
+        let grant = ok(create(&f)).await;
+        let id = &grant["id"];
+        let roots = ok(rpc(id, "roots", json!({}))).await;
+        let root = &roots["roots"][0]["id"];
+        let page = |offset| rpc(id, "list", json!({"rootId":root,"path":"","offset":offset}));
+        let first = ok(page(0)).await;
+        assert_eq!(first["items"].as_array().unwrap().len(), 12);
+        assert_eq!(first["next"], 12);
+        let second = ok(page(12)).await;
+        assert_eq!(
+            second["items"],
+            json!([{"name":"file-11","directory":false}])
+        );
+        assert_eq!(second["next"], Value::Null);
+        assert_eq!(ok(page(0)).await, first);
+
+        for path in ["../private.txt", "link", "hard", "/private.txt"] {
+            denied(rpc(id, "open", json!({"rootId":root,"path":path}))).await;
+        }
+        denied(rpc(id, "list", json!({"rootId":"other","path":""}))).await;
+        denied(rpc(
+            id,
+            "open",
+            json!({"rootId":root,"path":"sub/notes.txt","followLinks":true}),
+        ))
+        .await;
+        let open = rpc(id, "open", json!({"rootId":root,"path":"sub/notes.txt"}));
+        let opened = ok(open.clone()).await;
+        let handle = &opened["handle"];
+        ok(rpc(id, "close", json!({"handle":handle}))).await;
+        denied(rpc(id, "read", json!({"handle":handle,"offset":0}))).await;
+        let opened = ok(open.clone()).await;
+        std::fs::rename(&shared, f.home.join("old")).unwrap();
+        std::fs::create_dir_all(shared.join("sub")).unwrap();
+        std::fs::write(shared.join("sub/notes.txt"), "replacement").unwrap();
+        denied(rpc(
+            id,
+            "read",
+            json!({"handle":opened["handle"],"offset":0}),
+        ))
+        .await;
+        denied(open.clone()).await;
+        request(&f.app(), open, 400).await;
+    }
+}
+
+#[cfg(unix)]
+mod terminal_roots {
+    use super::local_shares::{request, rpc};
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use uuid::Uuid;
+
+    fn create(f: &Fixture) -> Value {
+        json!({
+            "action":"terminal-roots-create","owner":"alice","member":"bob",
+            "sessionId":Uuid::new_v4().to_string(), "roots":[f.home.join("shared")],
+            "expiresAt":chrono::Utc::now().timestamp_millis() + 60_000
+        })
+    }
+
+    fn read(body: &Value, grant: &Value, index: usize, method: &str, path: &str) -> Value {
+        json!({
+            "action":"terminal-roots-read","owner":body["owner"],"member":body["member"],
+            "sessionId":body["sessionId"],"grantId":grant["grantId"],
+            "index":index,"method":method,"path":path
+        })
+    }
+
+    fn revoke(body: &Value, grant: &Value) -> Value {
+        json!({
+            "action":"terminal-roots-revoke","owner":body["owner"],"member":body["member"],
+            "sessionId":body["sessionId"],"grantId":grant["grantId"]
+        })
+    }
+
+    #[tokio::test]
+    async fn private_to_owner_session_never_exported_or_relayed() {
+        let f = Fixture::new();
+        let app = f.app();
+        let mut body = create(&f);
+        fs::create_dir(f.home.join("second")).unwrap();
+        fs::write(f.home.join("second/notes.txt"), "second root").unwrap();
+        body["roots"] = json!([f.home.join("shared"), f.home.join("second")]);
+        assert_eq!(post(&app, body.clone(), "bad-token").await.0, 401);
+        let grant = request(&app, body.clone(), 200).await;
+        let id = &grant["grantId"];
+        Uuid::parse_str(id.as_str().unwrap()).unwrap();
+        assert_eq!(grant, json!({"grantId":id}));
+        request(&app, body.clone(), 400).await;
+        let list = json!({"action":"export-list","owner":"alice"});
+        let saved = request(&app, list, 200).await;
+        assert_eq!(saved["terminalRootsApi"], "readonly-v1");
+        assert_eq!(saved["exports"], json!([]));
+        assert_eq!(saved["localShares"], json!([]));
+        assert!(!saved.to_string().contains(id.as_str().unwrap()));
+        let catalog = request(&app, rpc(id, "catalog", json!({})), 200).await;
+        assert_eq!(catalog["profiles"], json!([]));
+        for method in ["roots", "list", "terminal-roots-read"] {
+            request(&app, rpc(id, method, json!({"rootId":id,"path":""})), 400).await;
+        }
+        let ls = read(&body, &grant, 0, "list", "");
+        let stop = revoke(&body, &grant);
+        request(&f.app(), ls.clone(), 400).await; // A new manager has no grants.
+        for (field, value) in [
+            ("owner", json!("mallory")),
+            ("member", json!("carol")),
+            ("sessionId", json!(Uuid::new_v4().to_string())),
+            ("grantId", json!(Uuid::new_v4().to_string())),
+            ("actor", json!("bob")),
+            ("binding", json!("peer-b")),
+            ("relay", json!(false)),
+            ("extra", Value::Null),
+        ] {
+            for mut forged in [ls.clone(), stop.clone()] {
+                forged[field] = value.clone();
+                request(&app, forged, 400).await;
+            }
+        }
+        assert_eq!(
+            request(&app, ls.clone(), 200).await,
+            json!({"items":[{"name":"sub","directory":true}],"limited":false})
+        );
+        for (index, path, expected) in [
+            (0, "sub/notes.txt", "shared text"),
+            (1, "notes.txt", "second root"),
+        ] {
+            assert_eq!(
+                request(&app, read(&body, &grant, index, "cat", path), 200).await,
+                json!({"text":expected})
+            );
+        }
+        request(&app, read(&body, &grant, 2, "list", ""), 400).await;
+        request(&app, stop, 200).await;
+        request(&app, ls.clone(), 400).await;
+        let replacement = request(&app, body, 200).await;
+        assert_ne!(replacement, grant);
+        request(&app, ls, 400).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_grants_and_replaced_roots() {
+        let f = Fixture::new();
+        let app = f.app();
+        let shared = f.home.join("shared");
+        symlink(&shared, f.home.join("alias")).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        for (field, value) in [
+            ("member", json!("_guest")),
+            ("sessionId", json!("bad")),
+            ("expiresAt", json!(now)),
+            ("expiresAt", json!(now + 31 * 60_000)),
+            ("relay", json!(false)),
+            ("actor", json!("bob")),
+            ("binding", json!("peer")),
+            ("relayConsent", json!(true)),
+            ("roots", json!([])),
+            ("roots", json!([shared, shared])),
+            ("roots", json!(vec![&shared; 9])),
+            ("roots", json!(["shared"])),
+            ("roots", json!(["/"])),
+            ("roots", json!(["/etc"])),
+            ("roots", json!([f.home])),
+            ("roots", json!([f.home.join("alias/sub")])),
+            ("roots", json!([shared, f.home.join("private.txt")])),
+        ] {
+            let mut invalid = create(&f);
+            invalid[field] = value;
+            request(&app, invalid, 400).await;
+        }
+        let body = create(&f);
+        let grant = request(&app, body.clone(), 200).await;
+        fs::rename(&shared, f.home.join("moved")).unwrap();
+        fs::create_dir(&shared).unwrap();
+        fs::write(shared.join("private.txt"), "replaced").unwrap();
+        request(&app, read(&body, &grant, 0, "list", ""), 400).await;
+        request(&app, read(&body, &grant, 0, "cat", "private.txt"), 400).await;
+    }
+
+    #[tokio::test]
+    async fn grants_expire_without_a_revoke_request() {
+        let f = Fixture::new();
+        let app = f.app();
+        let mut body = create(&f);
+        body["expiresAt"] = json!(chrono::Utc::now().timestamp_millis() + 500);
+        let grant = request(&app, body.clone(), 200).await;
+        let ls = read(&body, &grant, 0, "list", "");
+        request(&app, ls.clone(), 200).await;
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        request(&app, ls, 400).await;
+    }
+
+    #[test]
+    fn revoking_while_io_is_pending_discards_the_result() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let f = Fixture::new();
+            let manager = keepwork_mcp::ssh_files::Manager::open(f.home.join("ssh-files-v1"));
+            let body = create(&f);
+            let grant = manager.execute(body.clone()).await.unwrap();
+            // Keep the worker occupied while the read passes authorization and queues I/O.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let cat = read(&body, &grant, 0, "cat", "sub/notes.txt");
+            let mut reading = std::pin::pin!(manager.execute(cat));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(reading.as_mut(), &mut cx).is_pending());
+            manager.execute(revoke(&body, &grant)).await.unwrap();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert!(reading.await.is_err());
+        });
+    }
+
+    #[tokio::test]
+    async fn confines_text_and_directory_reads_and_limits_responses() {
+        let f = Fixture::new();
+        let app = f.app();
+        let shared = f.home.join("shared");
+        symlink(f.home.join("private.txt"), shared.join("link")).unwrap();
+        fs::hard_link(f.home.join("private.txt"), shared.join("hard")).unwrap();
+        fs::write(shared.join(".env"), "private").unwrap();
+        fs::write(shared.join("binary"), [0xff]).unwrap();
+        fs::write(shared.join("nul"), b"a\0b").unwrap();
+        fs::write(shared.join("too-big"), vec![b'x'; 65537]).unwrap();
+        fs::write(shared.join("limit"), vec![b'x'; 65536]).unwrap();
+        let body = create(&f);
+        let grant = request(&app, body.clone(), 200).await;
+        let op = |method, path| read(&body, &grant, 0, method, path);
+        for path in [
+            "",
+            "../private.txt",
+            "/private.txt",
+            "link",
+            "hard",
+            ".env",
+            "binary",
+            "nul",
+            "too-big",
+        ] {
+            request(&app, op("cat", path), 400).await;
+        }
+        request(&app, op("exec", "ls"), 400).await;
+        request(&app, op("list", ".."), 400).await;
+        assert_eq!(
+            request(&app, op("cat", "limit"), 200).await["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            65536
+        );
+        let sub = shared.join("sub");
+        for i in 0..128 {
+            fs::write(sub.join(i.to_string()), "").unwrap();
+        }
+        let result = request(&app, op("list", "sub"), 200).await;
+        assert_eq!(result["items"].as_array().unwrap().len(), 128);
+        assert_eq!(result["limited"], true);
+    }
 }
