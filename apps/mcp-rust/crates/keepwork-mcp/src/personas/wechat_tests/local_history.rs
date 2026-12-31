@@ -56,6 +56,53 @@ fn restart(f: &Fixture) -> Fixture {
 }
 
 #[tokio::test]
+async fn busy_preflight_connects_only_a_readable_window_without_offline_access() {
+    let f = Fixture::new();
+    selected(&f);
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.selection["localHistoryAccount"] = Value::Null;
+        m.selection["localHistoryDeferred"] = json!(true);
+        m.selection["ocrFallback"] = json!(true);
+    }
+    let view = f.action(native_connect()).await.unwrap();
+    assert_eq!(view["status"], "已连接");
+    assert_eq!(view["directoryRows"].as_array().unwrap().len(), 2);
+    assert!(view["localHistory"].is_null());
+    assert!(view["localHistoryNotice"].as_str().unwrap().contains("未开启离线查看"));
+    assert!(restart(&f).service.view("owner", "persona")["localHistory"].is_null());
+    {
+        let mut m = f.mock.lock().unwrap();
+        assert_eq!(m.calls[0]["allowVisibleOnly"], true);
+        assert_eq!(m.calls[1]["visibleOnly"], true);
+        assert!(m.calls[1]["window"]["localHistoryDeferred"].is_null());
+        m.snapshot = json!({"status":"未能读取会话列表","uiaUnavailable":true});
+    }
+    assert!(f.action(native_connect()).await.is_err());
+    assert_eq!(f.mock.lock().unwrap().calls.len(), 4); // no automatic OCR
+    assert_eq!(f.service.view("owner", "persona")["directoryId"], view["directoryId"]);
+}
+
+#[tokio::test]
+async fn busy_preflight_cannot_replace_saved_history_or_be_requested_by_the_browser() {
+    let f = Fixture::new();
+    selected(&f);
+    let mut request = native_connect();
+    request["localHistoryDeferred"] = json!(true);
+    let view = f.action(request).await.unwrap();
+    assert!(view["localHistory"]["id"].is_string());
+    {
+        let mut m = f.mock.lock().unwrap();
+        assert!(m.calls[1]["visibleOnly"].is_null());
+        m.selection["localHistoryAccount"] = Value::Null;
+        m.selection["localHistoryDeferred"] = json!(true);
+    }
+    assert!(f.action(native_connect()).await.is_err());
+    assert!(f.mock.lock().unwrap().calls[2]["allowVisibleOnly"].is_null());
+    assert_eq!(f.service.view("owner", "persona")["localHistory"]["id"], view["localHistory"]["id"]);
+}
+
+#[tokio::test]
 async fn active_chat_refresh_appends_once_without_scrolling_or_replacing_the_snapshot() {
     let f = Fixture::new();
     let view = synced(&f).await;
