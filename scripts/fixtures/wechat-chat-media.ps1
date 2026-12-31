@@ -6,7 +6,11 @@ public static class WxWindow {
     public static int clicks=0, captures=0;
     public static int GetForegroundWindow(){return 8;}
     public static int InputTick(){return 100;}
-    public static string HistoryImagePreview(int h,int l,int t,int r,int b,string side){return "jpeg";}
+    public static string[] frames;
+    public static int samples=0;
+    public static string HistoryImagePreview(int h,int l,int t,int r,int b,string side){
+        return t==140 && frames!=null ? frames[samples++ % frames.Length] : "jpeg";
+    }
     public static string BubbleDirection(int h,int l,int t,int r,int b){return t<140?"incoming":"outgoing";}
     public static string[] HistoryBubbleSlots(int h,int[] slots,string[] photos) {
         string[] sides=new string[photos.Length];
@@ -60,6 +64,11 @@ $list | Add-Member ScriptMethod FindAll {
             AutomationId='chat_bubble_item_view';BoundingRectangle=[Windows.Rect]::new(10,$y,300,60)}}
         $item | Add-Member ScriptMethod GetRuntimeId {return $this.id}
         if ($y -eq 80) {$item.Current.ClassName='mmui::ChatImageItemView'}
+        if ($y -eq 140 -and [WxWindow]::frames) {
+            $item.Current.ClassName='mmui::ChatBubbleReferItemView'
+            $item.Current.Name='动画表情'
+            $script:sticker=$item
+        }
         $item
     }
 }
@@ -77,6 +86,51 @@ if ($result.messages[1].imagePreview) {throw 'visible-only packet should not exp
 $packet.includeHistoryMedia=$true; $packet.includeHistory=$true; $packet.window.history=$true
 $photo=(Get-WxHistoryPage $packet $list).rows[1].message
 if ($photo.imagePreview -cne 'jpeg' -or $photo.imageKey -cne (Get-WechatNoticeKey 'image-preview' 'incoming' 'jpeg')) {throw 'missing history thumbnail'}
+function New-StickerFrame($color) {
+    $bitmap=[Drawing.Bitmap]::new(132,132)
+    $g=[Drawing.Graphics]::FromImage($bitmap)
+    $bytes=[IO.MemoryStream]::new()
+    try {
+        $g.Clear($color)
+        $bitmap.Save($bytes,[Drawing.Imaging.ImageFormat]::Jpeg)
+        return 'data:image/jpeg;base64,'+[Convert]::ToBase64String($bytes.ToArray())
+    } finally { $bytes.Dispose(); $g.Dispose(); $bitmap.Dispose() }
+}
+[WxWindow]::frames=@((New-StickerFrame 'Red'),(New-StickerFrame 'Blue'))
+$packet.action='peek-chat'
+$peek=Read-WxOpenChat $packet
+$motion=$peek.messages[2]
+if ($peek.stickerView.Length -ne 44) {throw 'missing viewport hint'}
+$packet.previousStickerView=$peek.stickerView
+$before=[WxWindow]::samples
+$again=Read-WxOpenChat $packet
+if ($again.messages[2].text -cne '[动画表情]' -or [WxWindow]::samples -ne $before+1) {throw 'repeated GIF capture'}
+if ($motion.text -cne '[动画表情]' -or $motion.direction -ne 'outgoing' -or $motion.ContainsKey('imageKey') -or
+    $motion.imagePreview -cnotmatch '^data:image/gif;base64,R0lGODlh' -or $motion.imagePreview.Length -gt 98304) {throw 'invalid animated preview'}
+$bytes=[IO.MemoryStream]::new([Convert]::FromBase64String($motion.imagePreview.Split(',')[1]))
+$gif=[Drawing.Image]::FromStream($bytes)
+try {
+    $time=[Drawing.Imaging.FrameDimension]::Time
+    if ($gif.GetFrameCount($time) -lt 2 -or $gif.GetPropertyItem(0x5100).Value[0] -lt 2 -or
+        $gif.GetPixel(10,10).R -lt 220) {throw 'missing first frame or delay'}
+    [void]$gif.SelectActiveFrame($time,1)
+    if ($gif.GetPixel(10,10).B -lt 220) {throw 'missing second frame'}
+} finally { $gif.Dispose(); $bytes.Dispose() }
+if (ConvertTo-WxStickerGif ([WxWindow]::frames) 10 100) {throw 'exceeded GIF budget'}
+$packet.action='read-chat'
+$still=(Get-WxHistoryPage $packet $list).rows[2].message
+if (!$still.imagePreview.StartsWith('data:image/jpeg;') -or $still.ContainsKey('imageKey')) {throw 'sticker in older history'}
+$old=[WxWindow]::samples
+$packet.window.imagePreview=$false
+$hidden=(Get-WxHistoryPage $packet $list -sampleStickers).rows[2].message
+if ($hidden.text -cne '[动画表情]' -or $hidden.imagePreview -or [WxWindow]::samples -ne $old) {throw 'unauthorized sticker'}
+$packet.window.imagePreview=$true
+$script:sticker.Current.Name='Other card'
+$record=@{item=$script:sticker;id='140';rect=$script:sticker.Current.BoundingRectangle;value=$still}
+try { Add-WxStickerMotion $packet $list 8 @($record) $true 64000; throw 'stale sticker' }
+catch { if ($_.Exception.Message -ne 'chat-changed') {throw} }
+if ([WxWindow]::samples -ne $old) {throw 'sampled a recycled row'}
+[WxWindow]::frames=$null
 $packet.includeChatMedia=$false
 if ((Get-WxHistoryPage $packet $list).rows[0].message.avatarPng) {throw 'unexpected avatar'}
 $packet.action='open-image'

@@ -109,7 +109,49 @@ fn chat_refresh_rejects_ambiguous_or_disjoint_history() {
         assert!(local::new_bubbles(&old, screen.as_array().unwrap(), false).is_empty());
     }
     let image = json!({"text":"[图片]"});
+    let sticker = json!({"text":"[动画表情]", "direction":"outgoing"});
+    let mixed = [image.clone(), sticker.clone(), json!({"text":"后续"})];
+    assert!(local::new_bubbles(&mixed[..2], &mixed, false).is_empty());
+    let anchor = json!({"text":"前文"});
+    let mut screen = [anchor, sticker];
+    screen[1]["imagePreview"] = json!("frame1");
+    assert_eq!(local::new_bubbles(&screen[..1], &screen, false), &screen[1..]);
+    let prior = screen.clone();
+    screen[1]["imagePreview"] = json!("frame2");
+    assert!(local::new_bubbles(&prior, &screen, false).is_empty());
     assert!(local::new_bubbles(&[image.clone()], &[image, json!({"text":"后续"})], false).is_empty());
+}
+
+#[tokio::test]
+async fn passive_sticker_frames_are_display_only_and_do_not_duplicate_the_bubble() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 3, "start"));
+    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let mut poll = user_action(&view, "directory-refresh");
+    for key in ["windowsChatRefreshVersion", "imagePreviewVersion", "windowsChatMediaVersion", "windowsAutoMediaVersion"] {
+        poll[key] = json!(1);
+    }
+    poll["localSavedAt"] = saved["localSavedAt"].clone();
+    let mark = "x".repeat(44);
+    let mut screen = json!({"recipient":"会话1","verified":true,"stickerView":mark,"messages":[
+        {"text":"消息3","direction":"incoming"},
+        {"text":"[动画表情]","direction":"outgoing","imagePreview":"data:image/gif;base64,R0lGODlhAAAA"}]});
+    f.mock.lock().unwrap().receipt = Some(screen.clone());
+    let delta = f.action(poll.clone()).await.unwrap();
+    assert_eq!(delta["messages"], json!([screen["messages"][1]]));
+    assert!(delta.get("stickerView").is_none());
+    poll["localSavedAt"] = delta["localSavedAt"].clone();
+    screen["messages"][1]["imagePreview"] = json!("another frame");
+    f.mock.lock().unwrap().receipt = Some(screen);
+    assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([]));
+    assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["previousStickerView"], mark);
+    poll["imagePreviewVersion"] = json!(0);
+    f.action(poll).await.unwrap();
+    assert!(f.mock.lock().unwrap().calls.last().unwrap().get("previousStickerView").is_none());
+    let page = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    assert_eq!(page["messages"][3], json!({"text":"[动画表情]","direction":"outgoing"}));
+    assert!(!page.to_string().contains(&mark));
 }
 
 #[tokio::test]

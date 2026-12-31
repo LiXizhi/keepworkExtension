@@ -67,6 +67,9 @@ pub(super) struct Directory {
     // Local display data belongs to this window grant, never to model snapshots.
     avatars: HashMap<String, (String, String)>,
     history_images: HashMap<String, HistoryImages>,
+    // In-memory hint only. Never an anchor for merging or a key for opening a photo.
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    sticker_view: Option<String>,
 }
 
 impl Default for Directory {
@@ -85,6 +88,8 @@ impl Default for Directory {
             receipts: HashMap::new(),
             avatars: HashMap::new(),
             history_images: HashMap::new(),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            sticker_view: None,
         }
     }
 }
@@ -422,6 +427,9 @@ impl PersonaWechat {
                 packet["includeImagePreviews"] = json!(true);
                 packet["includeChatMedia"] = json!(true);
                 packet["includeHistoryMedia"] = json!(true);
+                if let Some(view) = &b.directory.sticker_view {
+                    packet["previousStickerView"] = json!(view);
+                }
             }
             let revision = b.directory.cache_revision;
             let op = self.begin(&mut state, owner, id, true);
@@ -450,8 +458,10 @@ impl PersonaWechat {
             json!({"verified":true,"recipient":input["recipient"],
                 "messages":local::screen_updates(old, visible, input, &value)})
         };
+        let b = state.binding.as_mut().expect("checked window");
+        b.directory.sticker_view = value["stickerView"].as_str()
+            .filter(|s| s.len() == 44).map(str::to_owned);
         if let Some(last) = result["messages"].as_array().and_then(|v| v.last()) {
-            let b = state.binding.as_mut().expect("checked window");
             let mut rows = b.directory_rows().to_vec();
             let row = rows.iter_mut().find(|r| input["rowKey"] == r.key).ok_or_else(changed)?;
             row.preview = last["text"].as_str().unwrap_or_default().chars().take(160).collect();

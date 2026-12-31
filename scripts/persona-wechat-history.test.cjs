@@ -34,6 +34,8 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
         assert.equal(cases.peek.latestVerified, undefined);
         assert.equal(cases.olderPeek.latestVerified, undefined);
         assert.equal(cases.latestPeek.latestVerified, true);
+        assert.equal(cases.stickerPeek.latestVerified,true);
+        assert.equal(cases.stickerPeek.messages.at(-1).text,'[动画表情]');
         assert.equal(cases.clippedPeek, 'chat-changed');
         assert.equal(cases.changedPeek, 'chat-changed');
         assert.equal(cases.deniedPeek, 'chat-permission');
@@ -72,6 +74,8 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
         const row = cases.fits;
         assert.deepEqual(messages(row,'start',2), ['2025年12月30日 23:59','[图片]']);
         assert.deepEqual(messages(cases.unordered,'start',2), ['2025年12月30日 23:59','[图片]']);
+        assert.deepEqual(messages(cases.stickers,'start',3), ['2025年12月30日 23:59','[图片]','[动画表情]']);
+        assert.equal(cases.stickers.value.messages[2].direction,'incoming');
         assert.deepEqual(row.value.messages.map(message => message.time), ['昨天 23:40','昨天 23:40']);
         assert.equal(row.value.history.screens, 1);
         assert.equal(row.value.truncated, false);

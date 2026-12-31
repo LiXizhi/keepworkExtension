@@ -357,7 +357,7 @@ pub(super) fn new_bubbles<'a>(old: &[Value], visible: &'a [Value], fits: bool) -
     };
     for n in (1..=old.len().min(visible.len())).rev() {
         let tail = &old[old.len() - n..];
-        if tail.iter().all(|m| m["text"] == "[图片]") {
+        if tail.iter().all(|m| matches!(m["text"].as_str(), Some("[图片]" | "[动画表情]"))) {
             break;
         }
         let mut matches = visible.windows(n).enumerate().filter(|(_, block)| {
