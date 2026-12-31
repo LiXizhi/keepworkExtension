@@ -585,6 +585,7 @@ impl PersonaWechat {
             #[cfg(all(windows, not(target_vendor = "win7")))]
             if !wechat_native::uia_only() {
                 view["windowsUnifiedConnectVersion"] = json!(1);
+                view["windowsWebFallbackVersion"] = json!(1);
             }
             view["windowsChatReadVersion"] = json!(1);
             view["windowsHistoryVersion"] = json!(2);

@@ -577,7 +577,31 @@ SectionEnd
   assert.ok(fs.statSync(path.join(temp, 'Keepwork-launch-hooks-fixture.exe')).size > 0);
 });
 
-test('Mac WeChat Web uses a separate one-shot trusted click and no Windows bridge', async () => {
+test('Windows WeChat Web shares trusted actions without claiming the Mac window API', async () => {
+  const ui=renderer('rust','win32',false,false,{crypto,entryUrl});
+  const bridge=ui.window.aichatDesktop;
+  assert.equal(bridge.capabilities.wechatWindowsWebVersion,1);
+  assert.equal(bridge.capabilities.wechatLoginStateVersion,1);
+  await bridge.wechatLoginState(documentId);
+  assert.equal(ui.calls.at(-1).args.action.op,'login-state');
+  assert.equal(bridge.capabilities.wechatIncomingVersion,1);
+  assert.equal(bridge.wechatWeb,undefined);
+  assert.equal(bridge.wechatLayout,undefined);
+  const button=ui.document.createElement('button');
+  button.dataset.wechatAction='allowlist';
+  button.closest=selector=>selector.includes('data-wechat-action')?button:null;
+  ui.document.body.appendChild(button);
+  ui.fire(button,'click',{isTrusted:false});
+  await assert.rejects(bridge.wechatAction(documentId,'allowlist'),/点击/);
+  ui.fire(button,'click',{isTrusted:true});
+  await bridge.wechatAction(documentId,'allowlist','@fixture','','',['A']);
+  assert.equal(ui.calls.at(-1).command,'desktop_wechat_web');
+  assert.deepEqual([...ui.calls.at(-1).args.action.allowlist],['A']);
+  await assert.rejects(bridge.wechatAction(documentId,'allowlist'),/点击/);
+  await bridge.wechatAction(documentId,'stop');
+});
+
+test('Mac WeChat Web uses a separate one-shot trusted click', async () => {
   const windows = renderer('rust','win32',false,false,{crypto,entryUrl});
   assert.equal(windows.window.aichatDesktop.wechatWeb,undefined);
   const ui = renderer('rust','darwin',false,false,{crypto,entryUrl});

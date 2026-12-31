@@ -249,6 +249,16 @@ mod fixture {
         }
         let main = unsafe { owner.CoreWebView2()? };
         navigate_owner(&main, &format!("{base}/main"))?;
+        // IsVisible can be true even when the owner covers the entire browser.
+        let hit = |x, y| unsafe {
+            ChildWindowFromPointEx(
+                hwnd,
+                windows_sys::Win32::Foundation::POINT { x, y },
+                CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT,
+            )
+        };
+        let owner_window = hit(5, 5);
+        assert!(!owner_window.is_null() && owner_window != hwnd);
         assert_eq!(
             evaluate(&main, "localStorage.getItem('owner-secret')")?,
             json!("private")
@@ -277,6 +287,7 @@ mod fixture {
         let page = unsafe { surface.CoreWebView2()? };
         assert_eq!(evaluate(&page, "({path:location.pathname,title:document.title,bridge:typeof window.aichatDesktop,ipc:typeof window.__TAURI_INTERNALS__,cookie:document.cookie,storage:localStorage.getItem('owner-secret')})")?,
             json!({"path":"/deny","title":"Native fixture /deny","bridge":"undefined","ipc":"undefined","cookie":"","storage":null}));
+        aichat_rust_lib::browser_surface_windows::verify_fixture(&page, pump)?;
         let settings = unsafe { page.Settings()? };
         let mut enabled = BOOL::default();
         unsafe {
@@ -442,8 +453,20 @@ mod fixture {
             let mut actual = RECT::default();
             unsafe {
                 surface.Bounds(&mut actual)?;
+                let mut parent = HWND::default();
+                surface.ParentWindow(&mut parent)?;
+                let mut origin = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                windows_sys::Win32::Graphics::Gdi::MapWindowPoints(parent.0, hwnd, &mut origin, 1);
+                actual.left += origin.x;
+                actual.right += origin.x;
+                actual.top += origin.y;
+                actual.bottom += origin.y;
             }
             let pixel = |value: f64| (value * zoom * raster).round() as i32;
+            let target = hit(actual.left + 10, actual.top + 10);
+            assert!(!target.is_null() && target != hwnd);
+            assert_ne!(target, owner_window, "owner covers visible browser");
+            assert_eq!(hit(actual.left - 1, actual.top + 10), owner_window);
             assert_eq!(
                 (actual.left, actual.top, actual.right, actual.bottom),
                 (
@@ -466,6 +489,13 @@ mod fixture {
 
         command(&environment, &owner, json!({"op":"hide","id":id}), 1.0)?;
         assert_visible(&surface, false)?;
+        let inside = || {
+            hit(
+                (17.0 * raster).round() as i32 + 10,
+                (83.0 * raster).round() as i32 + 10,
+            )
+        };
+        assert_eq!(inside(), owner_window);
         command(
             &environment,
             &owner,
@@ -473,7 +503,9 @@ mod fixture {
             1.0,
         )?;
         assert_visible(&surface, true)?;
+        assert_ne!(inside(), owner_window);
         command(&environment, &owner, json!({"op":"close","id":id}), 1.0)?;
+        assert_eq!(inside(), owner_window);
         assert!(
             inspect(&owner, id).is_none(),
             "close removes native surface"
@@ -488,6 +520,34 @@ mod fixture {
             &inspect(&owner, "initially-hidden").ok_or("Missing hidden surface")?,
             false,
         )?;
+        assert_eq!(inside(), owner_window);
+        // Reproduce the initially hidden WeChat view with the main page in front.
+        unsafe {
+            assert_ne!(
+                SetWindowPos(
+                    owner_window,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                ),
+                0
+            );
+        }
+        command(
+            &environment,
+            &owner,
+            json!({"op":"bounds","id":"initially-hidden","visible":true,"bounds":bounds}),
+            1.0,
+        )?;
+        pump(Duration::from_millis(150));
+        assert_ne!(
+            inside(),
+            owner_window,
+            "show must raise the browser above the owner"
+        );
         command(
             &environment,
             &owner,

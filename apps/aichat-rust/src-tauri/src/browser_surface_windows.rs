@@ -18,6 +18,18 @@ use windows::{
     core::{Interface, BOOL, HSTRING, PWSTR},
     Win32::Foundation::{HWND, RECT},
 };
+use windows_sys::Win32::{
+    System::SystemServices::SS_NOTIFY,
+    UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SW_HIDE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    },
+};
+
+#[path = "wechat_windows.rs"]
+pub(crate) mod wechat;
+#[cfg(feature = "dev-bins")]
+pub use wechat::verify_fixture;
 
 type Completion = Box<dyn FnOnce(Result<Value, String>)>;
 type Key = (usize, String);
@@ -28,6 +40,8 @@ thread_local! {
 struct Surface {
     key: Key,
     owner: ICoreWebView2Controller,
+    host: HWND,
+    wechat: Option<wechat::Session>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     active: Cell<bool>,
     visible: Cell<bool>,
@@ -100,22 +114,44 @@ impl Surface {
                 self.zoom.get(),
                 dpi,
             );
-            if let Some([left, top, right, bottom]) = rect {
-                controller.SetBounds(RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                })?;
-                controller.SetZoomFactor(self.zoom.get())?;
-                controller.NotifyParentWindowPositionChanged()?;
+            let Some([left, top, right, bottom]) = rect.filter(|_| self.visible.get()) else {
+                if let Some(session) = &self.wechat {
+                    if let Ok(view) = controller.CoreWebView2() {
+                        session.cancel(&view, true);
+                    }
+                }
+                ShowWindow(self.host.0, SW_HIDE);
+                return controller.SetIsVisible(false);
+            };
+            let (width, height) = (right - left, bottom - top);
+            controller.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            })?;
+            controller.SetZoomFactor(self.zoom.get())?;
+            controller.SetIsVisible(true)?;
+            if SetWindowPos(
+                self.host.0,
+                HWND_TOP,
+                left,
+                top,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) == 0
+            {
+                return Err(windows::core::Error::from_thread());
             }
-            controller.SetIsVisible(self.visible.get() && rect.is_some())
+            controller.NotifyParentWindowPositionChanged()
         }
     }
 
     fn close(&self) {
-        self.active.set(false);
+        if !self.active.replace(false) {
+            return;
+        }
         unsafe {
             if let Some(token) = self.owner_navigation.take() {
                 if let Ok(owner) = self.owner.CoreWebView2() {
@@ -130,6 +166,7 @@ impl Surface {
                 }
                 let _ = controller.Close();
             }
+            DestroyWindow(self.host.0);
         }
     }
 }
@@ -234,6 +271,9 @@ unsafe fn install(
             } else {
                 let mut navigation = 0;
                 args.NavigationId(&mut navigation)?;
+                if let Some(session) = &surface.wechat {
+                    session.reset();
+                }
                 surface.navigation.set(navigation);
                 surface.emit("loading", "");
             }
@@ -446,6 +486,10 @@ pub fn dispatch(
         return;
     }
     if let Some(surface) = existing {
+        if surface.wechat.is_some() && !matches!(op, "bounds" | "hide" | "reload") {
+            complete(Err("Unsupported WeChat surface operation".into()));
+            return;
+        }
         complete(apply(&surface, &command, zoom));
         return;
     }
@@ -481,9 +525,34 @@ pub fn dispatch(
         complete(Err("This WebView2 runtime cannot create an isolated browser. Update Microsoft Edge WebView2 Runtime and retry.".into()));
         return;
     };
+    // WebView2 visibility alone does not place a controller above the owner's
+    // full-size view. Own a child HWND so layout can order and clip it without
+    // relying on Chromium's private window classes or stealing focus.
+    let host = HWND(unsafe {
+        CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            std::ptr::null(),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_NOTIFY,
+            0,
+            0,
+            1,
+            1,
+            parent.0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    });
+    if host.0.is_null() {
+        complete(Err("Unable to create the browser surface window".into()));
+        return;
+    }
     let surface = Rc::new(Surface {
         key: key.clone(),
         owner: owner.clone(),
+        host,
+        wechat: (command["wechat"] == true).then(wechat::Session::default),
         controller: RefCell::new(None),
         active: Cell::new(true),
         visible: Cell::new(command["visible"].as_bool().unwrap_or(true)),
@@ -539,7 +608,7 @@ pub fn dispatch(
             Ok(())
         },
     ));
-    if unsafe { environment.CreateCoreWebView2ControllerWithOptions(parent, &options, &handler) }
+    if unsafe { environment.CreateCoreWebView2ControllerWithOptions(host, &options, &handler) }
         .is_err()
     {
         retire(&surface);

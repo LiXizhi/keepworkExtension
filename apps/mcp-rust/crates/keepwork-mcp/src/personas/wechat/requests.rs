@@ -701,6 +701,17 @@ impl PersonaWechat {
             };
             window
         } else if select {
+            // Only clients with an embedded fallback opt out of waiting for a
+            // tray window. Discovery neither grants access nor opens the picker.
+            if unified && input["windowsWebFallbackVersion"] == 1 {
+                let result = op.call(json!({"action":"discover"}), CHANGED).await?;
+                let windows = result["windows"].as_array().ok_or_else(|| PersonaError::bad(CHANGED))?;
+                if windows.is_empty() {
+                    let mut error = PersonaError::bad("未找到可用的 Windows 微信主窗口");
+                    error.code = Some("wechat-window-not-found");
+                    return Err(error);
+                }
+            }
             let offered = input["sendGrantVersion"].as_u64() == Some(1);
             let offer_read = input["chatReadVersion"].as_u64() == Some(1);
             let offer_images = offer_read && input["imagePreviewVersion"] == 1;

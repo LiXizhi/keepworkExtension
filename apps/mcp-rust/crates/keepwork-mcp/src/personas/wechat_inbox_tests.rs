@@ -90,6 +90,29 @@ fn no_list() -> Value {
 }
 
 #[tokio::test]
+async fn unified_web_fallback_only_skips_the_picker_after_empty_discovery() {
+    let f = Fixture::new();
+    let svc = f.service();
+    assert_eq!(svc.view("owner", "persona")["windowsWebFallbackVersion"], 1);
+    let mut input = unified();
+    input["windowsWebFallbackVersion"] = json!(1);
+    f.reply(json!({"windows":[]}));
+    let err = svc.request("owner", "persona", &input, || true).await.unwrap_err();
+    assert_eq!(err.code, Some("wechat-window-not-found"));
+    assert_eq!(*f.packets.lock().unwrap(), vec![json!({"action":"discover"})]);
+    f.reply(json!({}));
+    let err = svc.request("owner", "persona", &input, || true).await.unwrap_err();
+    assert_ne!(err.code, Some("wechat-window-not-found"));
+    f.reply(json!({"windows":[{"pid":45,"started":"678","hwnd":"123"}]}));
+    f.reply(picked());
+    f.reply(json!({"status":"已连接","rows":[]}));
+    assert_eq!(call(&svc, input).await["windowsReadMethod"], "uia");
+    let packets = f.packets.lock().unwrap();
+    assert_eq!(packets.iter().map(|v|v["action"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["discover", "discover", "discover", "select", "read"]);
+}
+
+#[tokio::test]
 async fn unified_uses_one_selector_and_retries_native_on_ocr_reconnect() {
     let f = Fixture::new();
     let (svc, _) = f.connect().await;
