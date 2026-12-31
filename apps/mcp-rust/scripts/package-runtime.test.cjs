@@ -6,7 +6,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { packageRuntime } = require('./package-runtime.cjs');
-const { verifyWindowsOcr } = require('../../../scripts/lib/rust-runtime-identity.cjs');
+const { stageWindowsOcr, verifyWindowsOcr } = require('../../../scripts/lib/rust-runtime-identity.cjs');
 
 function entries(bytes) {
   const end = bytes.lastIndexOf(Buffer.from('PK\x05\x06'));
@@ -98,4 +98,20 @@ test('modern Windows archives contain the verified offline OCR assets beside the
     files.delete('bin/wechat-ocr/ch_PP-OCRv4_rec_winml.onnx');
     assert.throws(() => verifyWindowsOcr(name => files.get(name)), /Missing or invalid Windows WeChat OCR asset/);
   }
+});
+
+test('packages the same verified license and notice from a CRLF checkout', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-rust-ocr-crlf-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const relative = 'crates/keepwork-mcp/src/personas/ocr';
+  const source = path.join(root, relative);
+  fs.mkdirSync(source, { recursive: true });
+  for (const name of ['LICENSE.txt', 'NOTICE.txt']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', relative, name), 'utf8');
+    fs.writeFileSync(path.join(source, name), text.replace(/\r?\n/g, '\r\n'));
+  }
+  const model = 'ch_PP-OCRv4_rec_winml.onnx';
+  fs.copyFileSync(path.join(__dirname, '..', relative, model), path.join(source, model));
+  stageWindowsOcr(path.join(root, 'bin'), root);
+  verifyWindowsOcr(name => fs.readFileSync(path.join(root, name)));
 });

@@ -21,7 +21,11 @@ function readWindowsOcrFiles(read) {
 
 function stageWindowsOcr(binaryDirectory, rustRoot = path.resolve(__dirname, '../../apps/mcp-rust')) {
   const source = path.join(rustRoot, 'crates/keepwork-mcp/src/personas/ocr');
-  const files = readWindowsOcrFiles(name => fs.readFileSync(path.join(source, name)));
+  const files = readWindowsOcrFiles(name => {
+    const bytes = fs.readFileSync(path.join(source, name));
+    // Windows Git checkouts may use CRLF. Publish canonical license text bytes.
+    return name.endsWith('.txt') ? Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n')) : bytes;
+  });
   const output = path.join(binaryDirectory, windowsOcrDirectory);
   fs.mkdirSync(output, { recursive: true });
   for (const [name, bytes] of files) fs.writeFileSync(path.join(output, name), bytes);
