@@ -1,4 +1,4 @@
-//! Installer-only cleanup, before the desktop supervisor or webview starts.
+//! Windows process identity checks for installer cleanup and desktop MCP recovery.
 use std::path::Path;
 
 pub fn parse_parent_identity(value: &str) -> Result<(u32, u64), String> {
@@ -173,7 +173,9 @@ mod desktop {
         }
         Ok(())
     }
-    fn processes(mut visit: impl FnMut(u32, &str) -> Result<(), String>) -> Result<(), String> {
+    fn processes(
+        mut visit: impl FnMut(u32, u32, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if raw == INVALID_HANDLE_VALUE {
             return Err(windows_error(
@@ -193,6 +195,7 @@ mod desktop {
                 .unwrap_or(entry.szExeFile.len());
             visit(
                 entry.th32ProcessID,
+                entry.th32ParentProcessID,
                 &String::from_utf16_lossy(&entry.szExeFile[..len]),
             )?;
             more = unsafe { Process32NextW(snapshot.0, &mut entry) };
@@ -323,7 +326,7 @@ mod desktop {
         {
             return Err("只能结束已安装的 Keepwork.exe 或 aichat-rust.exe".into());
         }
-        processes(|pid, name| {
+        processes(|pid, _, name| {
             if !name.eq_ignore_ascii_case(&expected_name) {
                 return Ok(());
             }
@@ -359,7 +362,7 @@ mod desktop {
         }
         let root = dunce::canonicalize(install_dir)
             .map_err(|e| windows_error("无法核对 MCP 安装目录", e))?;
-        processes(|pid, name| {
+        processes(|pid, _, name| {
             if !["keepwork-mcp.exe", "keepworkmcp.exe"]
                 .iter()
                 .any(|v| name.eq_ignore_ascii_case(v))
@@ -374,6 +377,60 @@ mod desktop {
             Ok(())
         })
     }
+    // A forced desktop reload can leave the Rust MCP holding the previous
+    // desktop's click verification key. Never trust /health alone to stop it.
+    // Pin its exact path and creation time across the supervisor's two probes.
+    pub(crate) struct OrphanMcp {
+        pid: u32,
+        path: std::path::PathBuf,
+        started: u64,
+    }
+
+    impl OrphanMcp {
+        pub(crate) fn identify(pid: u32, entry: &Path) -> Option<Self> {
+            if pid == 0 || pid == std::process::id() {
+                return None;
+            }
+            let (process, path) = inspect(pid, "keepwork-mcp.exe").ok()??;
+            if !path.file_name()?.eq_ignore_ascii_case("keepwork-mcp.exe")
+                || !same_path(&path, &dunce::canonicalize(entry).ok()?)
+            {
+                return None;
+            }
+            let started = created(process.0).ok()?;
+            if started >= created(unsafe { GetCurrentProcess() }).ok()? {
+                return None;
+            }
+            let mut parent = None;
+            processes(|id, ppid, _| {
+                if id == pid {
+                    parent = Some(ppid);
+                }
+                Ok(())
+            })
+            .ok()?;
+            let parent = parent.filter(|&id| id != 0)?;
+            // An inaccessible parent is unknown. A reused PID can only
+            // represent the original parent if it predates the child.
+            if let Some((owner, _)) = inspect(parent, "Keepwork.exe").ok()? {
+                if created(owner.0).ok()? <= started {
+                    return None;
+                }
+            }
+            Some(Self { pid, path, started })
+        }
+
+        pub(crate) fn stop(self) -> bool {
+            let name = "keepwork-mcp.exe";
+            let Ok(Some((process, path))) = inspect(self.pid, name) else {
+                return false;
+            };
+            same_path(&path, &self.path)
+                && created(process.0).ok() == Some(self.started)
+                && terminate(&process, &path, self.pid, name).is_ok()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -395,6 +452,9 @@ mod desktop {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) type OrphanMcp = desktop::OrphanMcp;
 
 #[cfg(windows)]
 pub fn current_parent_identity() -> Result<String, String> {

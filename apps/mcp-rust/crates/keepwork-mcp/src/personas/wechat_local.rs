@@ -279,9 +279,16 @@ pub(super) fn save_page(
                 && old["messages"].as_array().is_some_and(|prior| {
                     prior.len() == messages.len()
                         && prior.iter().zip(messages).all(|(a, b)| {
-                            ["text", "direction", "sender", "time", "seq"]
-                                .iter()
-                                .all(|&k| a[k] == b[k])
+                            [
+                                "text",
+                                "videoDuration",
+                                "direction",
+                                "sender",
+                                "time",
+                                "seq",
+                            ]
+                            .iter()
+                            .all(|&k| a[k] == b[k])
                         })
                 })
             {
@@ -329,6 +336,7 @@ fn store_verified_page(
             let mut item = json!({});
             for field in [
                 "text",
+                "videoDuration",
                 "direction",
                 "sender",
                 "time",
@@ -363,7 +371,7 @@ pub(super) fn new_bubbles<'a>(old: &[Value], visible: &'a [Value], fits: bool) -
     }
     let same = |a: &Value, b: &Value| {
         a["text"] == b["text"]
-            && ["direction", "time"].iter().all(|&field| {
+            && ["direction", "time", "videoDuration"].iter().all(|&field| {
                 !a[field].is_string() || !b[field].is_string() || a[field] == b[field]
             })
     };
@@ -371,7 +379,7 @@ pub(super) fn new_bubbles<'a>(old: &[Value], visible: &'a [Value], fits: bool) -
         let tail = &old[old.len() - n..];
         if tail
             .iter()
-            .all(|m| matches!(m["text"].as_str(), Some("[图片]" | "[动画表情]")))
+            .all(|m| matches!(m["text"].as_str(), Some("[图片]" | "[动画表情]" | "[视频]")))
         {
             break;
         }

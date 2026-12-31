@@ -149,7 +149,7 @@ fn grant_path(profile: &Path, origin: &str, scope: &str) -> PathBuf {
     profile.join(format!("wechat-picture-folder-{key}.json"))
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
     volume: u32,
     index: u64,
@@ -165,6 +165,9 @@ struct Grant {
     // checksums in the profile. An unrelated file with that name is not a hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved: Option<HashMap<String, String>>,
+    // Only on a video source. Reselecting either folder invalidates this pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_save_to: Option<String>,
 }
 
 impl Grant {
@@ -224,6 +227,7 @@ fn execute(
             path,
             identity,
             saved,
+            auto_save_to: None,
         };
         current()?;
         atomic_json_write(store, &grant).map_err(|_| STORAGE)?;
@@ -254,10 +258,16 @@ fn execute(
         "save" | "lookup" => {
             let key = args.image_key.as_deref().ok_or(INVALID)?;
             let scope = store.file_name().and_then(|s| s.to_str()).ok_or(INVALID)?;
-            let stem = format!(
+            let mut stem = format!(
                 "WeChat-{}",
                 sha256_hex(format!("{scope}\0{key}").as_bytes())
             );
+            // A reselected folder may already have a different, unindexed
+            // copy. Only the current grant can select the alternate slot.
+            let alternate = format!("{stem}-2");
+            if indexed(&grant, &alternate) {
+                stem = alternate;
+            }
             if op == "lookup" {
                 return Ok(match lookup(&grant, &stem)? {
                     Some(p) => Value::String(format!(
@@ -278,7 +288,7 @@ fn execute(
                 }
             } else {
                 current()?;
-                save_copy(store, &mut grant, &stem, extension, &bytes)?;
+                save_picture(store, &mut grant, &stem, extension, &bytes)?;
             }
             Ok(Value::Bool(true))
         }
@@ -381,6 +391,56 @@ fn lookup(grant: &Grant, stem: &str) -> Result<Option<Picture>, String> {
         }
     }
     Ok(None)
+}
+
+fn indexed(grant: &Grant, stem: &str) -> bool {
+    grant.saved.as_ref().is_some_and(|index| {
+        ["jpg", "png"]
+            .iter()
+            .any(|ext| index.contains_key(&format!("{stem}.{ext}")))
+    })
+}
+
+fn save_picture(
+    store: &Path,
+    grant: &mut Grant,
+    stem: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    // Switching folders discards the old index. Never infer a hit from a
+    // filename alone. Only a freshly verified, byte-identical viewer copy
+    // can restore an entry. Changed *indexed* files remain protected.
+    if indexed(grant, stem) {
+        return save_copy(store, grant, stem, extension, bytes);
+    }
+    for slot in [stem.to_owned(), format!("{stem}-2")] {
+        let mut occupied = false;
+        for ext in ["jpg", "png"] {
+            let name = format!("{slot}.{ext}");
+            match fs::symlink_metadata(grant.path.join(&name)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return Err(SAVE_FAILED.into()),
+                Ok(_) => occupied = true,
+            }
+            let mut budget = MAX_COPY as u64;
+            let previous = picture(grant, Path::new(&name), &mut budget).ok_or(SAVE_FAILED)?;
+            if previous.bytes == bytes {
+                grant
+                    .saved
+                    .as_mut()
+                    .ok_or(READ_ONLY)?
+                    .insert(name, sha256_hex(bytes));
+                return atomic_json_write(store, grant).map_err(|_| STORAGE.into());
+            }
+        }
+        if !occupied {
+            return save_copy(store, grant, &slot, extension, bytes);
+        }
+        // A different verified render can result from changed viewer size.
+        // Preserve the original and allow at most one alternate, never overwrite.
+    }
+    Err(SAVE_FAILED.into())
 }
 
 fn save_copy(
@@ -556,6 +616,8 @@ fn picture(grant: &Grant, name: &Path, budget: &mut u64) -> Option<Picture> {
         bytes,
     })
 }
+
+pub(super) mod video;
 
 #[cfg(test)]
 mod tests;

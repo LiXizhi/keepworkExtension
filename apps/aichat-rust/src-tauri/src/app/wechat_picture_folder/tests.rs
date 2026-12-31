@@ -1,8 +1,8 @@
 use super::*;
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // The desktop sandbox can open %TEMP% but forbids even attribute-only
         // handles on its profile ancestor. Exercise the same full path checks
         // as the picker in a workspace scratch directory instead.
@@ -14,11 +14,11 @@ impl Temp {
         Self(path)
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(super) fn folder(&self) -> PathBuf {
         self.0.join("photos")
     }
 
-    fn store(&self) -> PathBuf {
+    pub(super) fn store(&self) -> PathBuf {
         grant_path(&self.0, "https://fixture.invalid", "a")
     }
 
@@ -30,7 +30,7 @@ impl Temp {
         self.select("pick")
     }
 
-    fn select(&self, op: &str) -> Value {
+    pub(super) fn select(&self, op: &str) -> Value {
         execute(
             &self.store(),
             op,
@@ -232,6 +232,49 @@ fn saved_pictures_are_deduplicated_checked_and_retrievable_without_a_listing() {
         );
         assert_eq!(temp.call("lookup", find).unwrap_err(), STALE);
         assert!(path.is_file());
+    }
+}
+
+#[test]
+fn reselecting_a_picture_folder_rechecks_bytes_and_never_overwrites_existing_files() {
+    for different in [false, true] {
+        let temp = Temp::new();
+        let id = temp.select("pick-save")["id"].clone();
+        let key = STANDARD.encode([11u8; 32]);
+        let url = picture_url(ImageFormat::Png, 360, 240);
+        let mut input = json!({"scope":"a","id":id,"imageKey":key,"dataUrl":url});
+        temp.call("save", input.clone()).unwrap();
+        let original = fs::read_dir(temp.folder())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = fs::read(&original).unwrap();
+        temp.select("pick");
+        let new_id = temp.select("pick-save")["id"].clone();
+        let find = json!({"scope":"a","id":new_id,"imageKey":key});
+        assert_eq!(temp.call("lookup", find.clone()).unwrap(), Value::Null);
+        input["id"] = new_id;
+        if different {
+            input["dataUrl"] = json!(picture_url(ImageFormat::Png, 480, 320));
+        }
+        let link = temp.0.join("outside");
+        fs::hard_link(&original, &link).unwrap();
+        assert!(temp.call("save", input.clone()).is_err());
+        fs::remove_file(link).unwrap();
+        assert_eq!(temp.call("save", input.clone()).unwrap(), true);
+        assert_eq!(temp.call("save", input.clone()).unwrap(), true);
+        assert_eq!(
+            fs::read_dir(temp.folder()).unwrap().count(),
+            if different { 2 } else { 1 }
+        );
+        assert_eq!(fs::read(original).unwrap(), bytes);
+        let (_, expected) = viewer_copy(input["dataUrl"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            temp.call("lookup", find).unwrap(),
+            format!("data:image/png;base64,{}", STANDARD.encode(expected))
+        );
     }
 }
 

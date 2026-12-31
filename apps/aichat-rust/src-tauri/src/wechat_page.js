@@ -1,4 +1,4 @@
-// Main frame only, in WebKit's isolated client world. Never send page data.
+// Shared main-frame sign-in detector, run in the desktop's isolated world.
 (()=>{
     if(!['https://web.wechat.com','https://web2.wechat.com','https://wx.qq.com','https://wx2.qq.com'].includes(location.origin))return;
     const visible=node=>{
@@ -25,6 +25,8 @@
         return 'blank';
     }
     globalThis.kwPageState=()=>document.body?state():'blank';
+    // WebView2 asks for one status at a time. Only WebKit has the event sink.
+    if(!window.webkit?.messageHandlers?.kwChatPage)return;
     let last,timer;
     function update(){
         timer=null;

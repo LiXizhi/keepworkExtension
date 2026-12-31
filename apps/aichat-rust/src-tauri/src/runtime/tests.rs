@@ -53,6 +53,51 @@ async fn vacancy_probe_waits_for_delayed_refusal_and_keeps_unknown_ports_blocked
 }
 
 #[test]
+fn same_version_click_recovery_requires_the_exact_desktop_rust_build() {
+    let peer = HealthProbeResult {
+        compatible: true,
+        pid: std::process::id() + 1,
+        runtime_version: "0.2.335".into(),
+        runtime_commit: "same-build".into(),
+        runtime_built_at: String::new(),
+        runtime_engine: "rust".into(),
+        host_kind: "rust-node-runtime".into(),
+    };
+    let eligible = |p: &HealthProbeResult| p.same_desktop_rust_build("0.2.335", "same-build");
+    assert!(eligible(&peer));
+    for host in [
+        "",
+        "desktop",
+        "local-helper",
+        "vscode-extension",
+        "electron-node-runtime",
+    ] {
+        assert!(!eligible(&HealthProbeResult {
+            host_kind: host.into(),
+            ..peer.clone()
+        }));
+    }
+    assert!(!eligible(&HealthProbeResult {
+        pid: 0,
+        ..peer.clone()
+    }));
+    assert!(!eligible(&HealthProbeResult {
+        pid: std::process::id(),
+        ..peer.clone()
+    }));
+    assert!(!eligible(&HealthProbeResult {
+        compatible: false,
+        ..peer.clone()
+    }));
+    assert!(!eligible(&HealthProbeResult {
+        runtime_engine: "node".into(),
+        ..peer.clone()
+    }));
+    assert!(!peer.same_desktop_rust_build("0.2.334", "same-build"));
+    assert!(!peer.same_desktop_rust_build("0.2.335", "different-build"));
+}
+
+#[test]
 fn restart_reclaims_orphan_desktop_process_and_preserves_foreign_owners() {
     const CHILD_ENV: &str = "AICHAT_TEST_RESTART_HEALTH_CHILD";
     if let Some(ready_path) = std::env::var_os(CHILD_ENV) {

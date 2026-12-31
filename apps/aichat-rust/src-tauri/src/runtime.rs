@@ -130,6 +130,21 @@ pub struct HealthProbeResult {
     pub host_kind: String,
 }
 
+impl HealthProbeResult {
+    #[cfg(any(windows, test))]
+    fn same_desktop_rust_build(&self, version: &str, commit: &str) -> bool {
+        self.compatible
+            && self.pid != 0
+            && self.pid != std::process::id()
+            && self.host_kind == "rust-node-runtime"
+            && self.runtime_engine == "rust"
+            && !version.is_empty()
+            && !commit.is_empty()
+            && self.runtime_version == version
+            && self.runtime_commit == commit
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingPolicy {
     Ignore,
@@ -636,10 +651,33 @@ impl RuntimeSupervisor {
                     })
                     .unwrap_or(false);
             let retry = self.rust_start_retry_state();
+            // Equal versions normally attach. A Windows child left behind by
+            // a dead desktop cannot verify clicks signed by this new process.
+            #[cfg(windows)]
+            let orphan = local_runtime.as_ref().and_then(|(dir, manifest, _)| {
+                if !self.configured_rust_mcp()
+                    || retry != RustStartRetry::Allow
+                    || !manifest.is_rust()
+                    || !probe.same_desktop_rust_build(&manifest.version, &manifest.commit)
+                    || self
+                        .child
+                        .lock()
+                        .ok()?
+                        .as_ref()
+                        .is_some_and(|c| c.id() == probe.pid)
+                {
+                    return None;
+                }
+                crate::installer_stop::OrphanMcp::identify(probe.pid, &dir.join(&manifest.entry))
+            });
+            #[cfg(windows)]
+            let reclaim = orphan.is_some();
+            #[cfg(not(windows))]
+            let reclaim = false;
             let wants_takeover = self.config.id == "mcp"
                 && probe.pid > 0
                 && Self::classify_owner(&probe.host_kind) == "desktop"
-                && (engine_switch || version_upgrade);
+                && (engine_switch || version_upgrade || reclaim);
             // Do not kill a live daemon while a Rust replacement is backing off
             // or has already used its five automatic attempts.
             let should_takeover = wants_takeover && retry == RustStartRetry::Allow;
@@ -677,7 +715,16 @@ impl RuntimeSupervisor {
                         // it nor start a second instance using the stale probe.
                         return self.observe_peer(recheck);
                     }
-                    Self::kill_pid(probe.pid);
+                    if engine_switch || version_upgrade {
+                        Self::kill_pid(probe.pid);
+                    } else {
+                        #[cfg(windows)]
+                        if recheck.host_kind != probe.host_kind
+                            || !orphan.is_some_and(|child| child.stop())
+                        {
+                            return self.observe_peer(recheck);
+                        }
+                    }
                     let mut remaining = None;
                     for _ in 0..25 {
                         remaining = self.probe_health().await;
