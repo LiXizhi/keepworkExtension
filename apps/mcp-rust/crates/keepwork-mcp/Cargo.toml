@@ -1,6 +1,6 @@
 [package]
 name = "keepwork-mcp"
-version = "0.2.331"
+version = "0.2.335"
 description = "Keepwork local MCP daemon (Rust)"
 edition.workspace = true
 license.workspace = true
@@ -61,9 +61,6 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

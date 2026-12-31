@@ -7,27 +7,39 @@ use super::vault::{self, Secret};
 use super::{error, exports};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const INVALID: &str = "ssh-password-invalid";
+pub(super) const MAX_BYTES: usize = 1024;
 
 pub(super) fn valid(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 1024 && !value.contains(['\r', '\n', '\0'])
+    !value.is_empty() && value.len() <= MAX_BYTES && !value.contains(['\r', '\n', '\0'])
 }
 
-fn nonce(profile: &Profile) -> Option<Uuid> {
-    let (key, revision) = profile.revision.strip_prefix("p1.")?.split_once('.')?;
+fn nonce(profile: &Profile) -> Option<(&str, Uuid)> {
+    let (format, rest) = profile.revision.split_once('.')?;
+    if !matches!(format, "p1" | "p2") {
+        return None;
+    }
+    let (key, revision) = rest.split_once('.')?;
     Uuid::parse_str(revision).ok()?;
-    Uuid::parse_str(key).ok()
+    Some((format, Uuid::parse_str(key).ok()?))
 }
 
 pub(super) fn saved(profile: &Profile) -> bool {
-    nonce(profile).is_some()
+    nonce(profile).is_some_and(|(format, _)| format == vault::FORMAT)
+}
+
+pub(super) fn retired_keychain_password(profile: &Profile) -> bool {
+    cfg!(target_os = "macos") && nonce(profile).is_some_and(|(format, _)| format == "p1")
 }
 
 fn account(profile: &Profile) -> Option<String> {
-    let key = nonce(profile)?;
+    let (format, key) = nonce(profile)?;
+    if format != vault::FORMAT {
+        return None;
+    }
     let mut hash = Sha256::new();
     for field in [&profile.owner, &profile.id, &profile.user, &profile.host] {
         hash.update(field.as_bytes());
@@ -58,7 +70,7 @@ impl Change {
 
     pub fn revise(&self, profile: &mut Profile, previous: Option<&Profile>) {
         let key = match self {
-            Self::Set(_) => Some(Uuid::new_v4()),
+            Self::Set(_) => Some((vault::FORMAT, Uuid::new_v4())),
             Self::Keep => previous
                 .filter(|old| {
                     old.id == profile.id
@@ -72,7 +84,7 @@ impl Change {
         };
         let revision = Uuid::new_v4();
         profile.revision = match key {
-            Some(key) => format!("p1.{key}.{revision}"),
+            Some((format, key)) => format!("{format}.{key}.{revision}"),
             None => revision.to_string(),
         };
     }
@@ -95,11 +107,11 @@ impl Change {
             // Stage replacements under a fresh name. A failed write must not
             // change the credential referenced by the previous configuration.
             if let Self::Set(secret) = self {
-                vault::set(new.as_deref().ok_or_else(error)?, &secret)?;
+                vault::set(&home, new.as_deref().ok_or_else(error)?, &secret)?;
             }
             let restore = || {
                 if let Some(key) = new.as_deref().filter(|_| old != new) {
-                    let _ = vault::delete(key);
+                    let _ = vault::delete(&home, key);
                 }
             };
             if let Err(e) = write(&after) {
@@ -107,7 +119,7 @@ impl Change {
                 return Err(e);
             }
             if let Some(key) = old.as_deref().filter(|_| old != new) {
-                if let Err(e) = vault::delete(key) {
+                if let Err(e) = vault::delete(&home, key) {
                     write(&before)?;
                     restore();
                     return Err(e);
@@ -121,18 +133,20 @@ impl Change {
 }
 
 // Only the direct transports can construct this one-shot request. The secret
-// stays in the OS store until OpenSSH actually asks for account authentication.
+// stays in local storage until OpenSSH actually asks for account authentication.
 pub(super) struct Login {
+    home: PathBuf,
     key: String,
     prompt: String,
 }
 
 impl Login {
-    pub fn for_profile(profile: &Profile) -> Result<Self, String> {
+    pub fn for_profile(home: &Path, profile: &Profile) -> Result<Self, String> {
         if !vault::SUPPORTED {
             return Err(vault::UNSUPPORTED.into());
         }
         Ok(Self {
+            home: home.to_owned(),
             key: account(profile).ok_or(vault::UNAVAILABLE)?,
             prompt: format!(
                 "{}@{}'s password:",
@@ -146,8 +160,8 @@ impl Login {
         if login.as_ref()?.prompt != prompt.trim_end() {
             return None;
         }
-        let key = login.take()?.key;
-        tokio::task::spawn_blocking(move || vault::get(&key))
+        let Self { home, key, .. } = login.take()?;
+        tokio::task::spawn_blocking(move || vault::get(&home, &key))
             .await
             .ok()
             .flatten()
@@ -203,11 +217,12 @@ mod tests {
 
     #[tokio::test]
     async fn saved_login_is_one_shot_and_does_not_answer_other_prompts() {
+        let home = std::env::temp_dir().join(format!("kp-vault-{}", Uuid::new_v4()));
         let mut p = profile();
         Change::Set(Secret::new(SECRET.into())).revise(&mut p, None);
         let key = account(&p).unwrap();
-        vault::set(&key, SECRET).unwrap();
-        let mut login = Some(Login::for_profile(&p).unwrap());
+        vault::set(&home, &key, SECRET).unwrap();
+        let mut login = Some(Login::for_profile(&home, &p).unwrap());
         for text in [
             "Password:",
             "Enter passphrase for key 'test':",
@@ -221,9 +236,11 @@ mod tests {
             .await
             .is_some_and(|s| *s == SECRET));
         assert!(Login::answer(&mut login, PROMPT).await.is_none());
-        vault::delete(&key).unwrap();
-        let mut login = Some(Login::for_profile(&p).unwrap());
+        vault::delete(&home, &key).unwrap();
+        let mut login = Some(Login::for_profile(&home, &p).unwrap());
         assert!(Login::answer(&mut login, PROMPT).await.is_none());
+        #[cfg(target_os = "macos")]
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]
@@ -256,7 +273,6 @@ mod tests {
         let key = account(&p).unwrap();
         let bytes = std::fs::read_to_string(home.join("profiles.json")).unwrap();
         assert!(!bytes.contains(SECRET) && !bytes.contains("password"));
-        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
         let manager = Manager::open(home.clone());
         let listed = manager.execute(list("alice")).await.unwrap();
         assert_eq!(listed["sshPasswordApi"], "system-v1");
@@ -284,29 +300,29 @@ mod tests {
             manager.execute(save(&p, Value::Null)).await.unwrap_err(),
             "stale-revision"
         );
-        assert!(vault::get(&key).is_some_and(|s| *s == SECRET));
+        assert!(vault::get(&home, &key).is_some_and(|s| *s == SECRET));
         manager
             .execute(save(&read(), json!("changed")))
             .await
             .unwrap();
-        assert!(vault::get(&key).is_none());
+        assert!(vault::get(&home, &key).is_none());
         let new_key = account(&read()).unwrap();
-        assert!(vault::get(&new_key).is_some_and(|s| *s == "changed"));
+        assert!(vault::get(&home, &new_key).is_some_and(|s| *s == "changed"));
         manager.execute(save(&read(), Value::Null)).await.unwrap();
-        assert!(account(&read()).is_none() && vault::get(&new_key).is_none());
+        assert!(account(&read()).is_none() && vault::get(&home, &new_key).is_none());
         manager.execute(save(&read(), json!(SECRET))).await.unwrap();
         let mut moved = read();
         let key = account(&moved).unwrap();
         moved.port += 1;
         manager.execute(legacy(&moved)).await.unwrap();
-        assert!(account(&read()).is_none() && vault::get(&key).is_none());
+        assert!(account(&read()).is_none() && vault::get(&home, &key).is_none());
         manager.execute(save(&read(), json!(SECRET))).await.unwrap();
         let key = account(&read()).unwrap();
         manager
             .execute(json!({"action":"remove","owner":"alice","profileId":"fixture"}))
             .await
             .unwrap();
-        assert!(vault::get(&key).is_none());
+        assert!(vault::get(&home, &key).is_none());
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -318,7 +334,7 @@ mod tests {
         let set = Change::Set(Secret::new(SECRET.into()));
         set.revise(&mut old, None);
         let original = account(&old).unwrap();
-        vault::set(&original, SECRET).unwrap();
+        vault::set(&home, &original, SECRET).unwrap();
         let mut new = old.clone();
         let replace = Change::Set(Secret::new("replacement".into()));
         replace.revise(&mut new, Some(&old));
@@ -327,9 +343,44 @@ mod tests {
             .persist(home.clone(), old.id.clone(), vec![old], vec![new])
             .await
             .is_err());
-        assert!(vault::get(&original).is_some_and(|s| *s == SECRET));
-        assert!(vault::get(&staged).is_none());
-        vault::delete(&original).unwrap();
+        assert!(vault::get(&home, &original).is_some_and(|s| *s == SECRET));
+        assert!(vault::get(&home, &staged).is_none());
+        vault::delete(&home, &original).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn keychain_profile_can_be_reused_after_saving_password_again() {
+        let home = std::env::temp_dir().join(format!("kp-vault-legacy-{}", Uuid::new_v4()));
+        let mut old = profile();
+        old.revision = format!("p1.{}.{}", Uuid::new_v4(), Uuid::new_v4());
+        exports::write(&home, &home.join("profiles.json"), &vec![&old]).unwrap();
+        let manager = Manager::open(home.clone());
+        let list = json!({"action":"profiles","owner":"alice"});
+        let result = manager.execute(list.clone()).await.unwrap();
+        assert_eq!(result["profiles"][0]["revision"], old.revision);
+        assert_eq!(result["savedPasswordIds"], json!([]));
+        assert!(retired_keychain_password(&old));
+        assert!(Login::for_profile(&home, &old).is_err());
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+
+        let updated = manager
+            .execute(json!({"action":"save-with-password","owner":"alice","profile":old,"password":SECRET}))
+            .await
+            .unwrap();
+        let updated: Profile = serde_json::from_value(updated["profile"].clone()).unwrap();
+        assert!(updated.revision.starts_with("p2."));
+        assert!(!retired_keychain_password(&updated));
+        let reopened = Manager::open(home.clone());
+        assert_eq!(
+            reopened.execute(list).await.unwrap()["savedPasswordIds"],
+            json!(["fixture"])
+        );
+        let mut login = Some(Login::for_profile(&home, &updated).unwrap());
+        assert!(Login::answer(&mut login, PROMPT)
+            .await
+            .is_some_and(|s| *s == SECRET));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -274,11 +274,15 @@ pub(super) fn save_page(
             // A repeat of exactly the same partial history may have fresh
             // thumbnails. Keep the stored text and timestamp untouched. Never
             // reattach a new locator to a different or longer saved transcript.
-            if old["localState"] == "partial" && result["history"]["verifiedImageRange"] == true
+            if old["localState"] == "partial"
+                && result["history"]["verifiedImageRange"] == true
                 && old["messages"].as_array().is_some_and(|prior| {
-                    prior.len() == messages.len() && prior.iter().zip(messages).all(|(a,b)| {
-                        ["text","videoDuration","direction","sender","time","seq"].iter().all(|&k| a[k] == b[k])
-                    })
+                    prior.len() == messages.len()
+                        && prior.iter().zip(messages).all(|(a, b)| {
+                            ["text", "videoDuration", "direction", "sender", "time", "seq"]
+                                .iter()
+                                .all(|&k| a[k] == b[k])
+                        })
                 })
             {
                 result["localState"] = json!("partial");
@@ -323,7 +327,16 @@ fn store_verified_page(
         .iter()
         .map(|m| {
             let mut item = json!({});
-            for field in ["text", "videoDuration", "direction", "sender", "time", "seq", "avatarIndex", "gapBefore"] {
+            for field in [
+                "text",
+                "videoDuration",
+                "direction",
+                "sender",
+                "time",
+                "seq",
+                "avatarIndex",
+                "gapBefore",
+            ] {
                 if let Some(v) = m.get(field) {
                     item[field] = v.clone();
                 }
@@ -357,17 +370,23 @@ pub(super) fn new_bubbles<'a>(old: &[Value], visible: &'a [Value], fits: bool) -
     };
     for n in (1..=old.len().min(visible.len())).rev() {
         let tail = &old[old.len() - n..];
-        if tail.iter().all(|m| matches!(m["text"].as_str(), Some("[图片]" | "[动画表情]" | "[视频]"))) {
+        if tail
+            .iter()
+            .all(|m| matches!(m["text"].as_str(), Some("[图片]" | "[动画表情]" | "[视频]")))
+        {
             break;
         }
-        let mut matches = visible.windows(n).enumerate().filter(|(_, block)| {
-            tail.iter().zip(*block).all(|(a, b)| same(a, b))
-        });
+        let mut matches = visible
+            .windows(n)
+            .enumerate()
+            .filter(|(_, block)| tail.iter().zip(*block).all(|(a, b)| same(a, b)));
         if let Some((i, _)) = matches.next() {
             // Don't interpret a scroll back to an older duplicate as an arrival.
-            if matches.next().is_some() || old[..old.len()-1].windows(n).any(|block| {
-                tail.iter().zip(block).all(|(a, b)| same(a, b))
-            }) {
+            if matches.next().is_some()
+                || old[..old.len() - 1]
+                    .windows(n)
+                    .any(|block| tail.iter().zip(block).all(|(a, b)| same(a, b)))
+            {
                 break;
             }
             return &visible[i + n..];
@@ -386,11 +405,18 @@ pub(super) fn screen_updates(
     source: &Value,
 ) -> Vec<Value> {
     let added = new_bubbles(old, visible, source["fits"] == true);
-    if !added.is_empty() || visible.is_empty() || input["includeLatestPage"] != true
+    if !added.is_empty()
+        || visible.is_empty()
+        || input["includeLatestPage"] != true
         || source["latestVerified"] != true
-        || old.last().is_some_and(|m| visible.iter().any(|v| v["text"] == m["text"]))
+        || old
+            .last()
+            .is_some_and(|m| visible.iter().any(|v| v["text"] == m["text"]))
         || old.windows(visible.len()).any(|block| {
-            block.iter().zip(visible).all(|(a, b)| a["text"] == b["text"])
+            block
+                .iter()
+                .zip(visible)
+                .all(|(a, b)| a["text"] == b["text"])
         })
     {
         return added.to_vec();
@@ -413,8 +439,12 @@ pub(super) fn refresh(
     let name = input["recipient"].as_str().ok_or_else(changed)?;
     let target = chat(key, name);
     let mut record = page(db, scope, &target)?.ok_or_else(changed)?;
-    if record["recipient"] != name || record["localSavedAt"] != input["localSavedAt"]
-        || !matches!(record["localState"].as_str(), Some("saved" | "empty" | "partial"))
+    if record["recipient"] != name
+        || record["localSavedAt"] != input["localSavedAt"]
+        || !matches!(
+            record["localState"].as_str(),
+            Some("saved" | "empty" | "partial")
+        )
     {
         return Err(changed());
     }
@@ -430,7 +460,9 @@ pub(super) fn refresh(
         screen_updates(old, visible, input, source)
     };
     let mut result = json!({"verified":true,"recipient":name,"messages":added});
-    let Some(last) = added.last() else { return Ok(result) };
+    let Some(last) = added.last() else {
+        return Ok(result);
+    };
     let mut messages = old.clone();
     messages.extend_from_slice(&added);
     messages.drain(..messages.len().saturating_sub(100));
@@ -448,9 +480,20 @@ pub(super) fn refresh(
     result["localSavedAt"] = record["localSavedAt"].clone();
     result["localState"] = record["localState"].clone();
     if let Some(mut dir) = directory(db, scope)? {
-        if let Some(row) = dir.rows.iter_mut().find(|r| r["key"] == key && r["name"] == name) {
-            row["preview"] = json!(last["text"].as_str().ok_or_else(changed)?.chars().take(160).collect::<String>());
-            if last["time"].is_string() { row["time"] = last["time"].clone(); }
+        if let Some(row) = dir
+            .rows
+            .iter_mut()
+            .find(|r| r["key"] == key && r["name"] == name)
+        {
+            row["preview"] = json!(last["text"]
+                .as_str()
+                .ok_or_else(changed)?
+                .chars()
+                .take(160)
+                .collect::<String>());
+            if last["time"].is_string() {
+                row["time"] = last["time"].clone();
+            }
             save_rows(db, scope, &dir.rows, dir.saved, dir.complete)?;
         }
     }

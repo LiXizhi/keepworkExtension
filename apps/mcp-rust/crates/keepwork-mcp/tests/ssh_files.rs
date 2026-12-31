@@ -1,5 +1,5 @@
 //! Isolated restricted-stdio and loopback HTTP contracts. No private host files,
-//! SSH credentials, real SSH servers, user accounts or model calls are used.
+//! real SSH credentials, SSH servers, user accounts or model calls are used.
 use keepwork_mcp::http::{router, AppState};
 use keepwork_mcp::identity::Identity;
 use serde_json::{json, Value};
@@ -209,6 +209,59 @@ fn nonprivate_policy_and_foreign_forced_command_do_not_start_the_service() {
             .unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_ssh_password_files_are_private_from_workspace_endpoints() {
+    use axum::{body::Body, http::Request};
+
+    let f = Fixture::new();
+    let app = f.app();
+    let request = |method: &str, uri: &str, body: Body| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer fixture-token")
+            .header("Origin", "https://keepwork.com")
+            .body(body)
+            .unwrap()
+    };
+    let save = json!({"action":"save-with-password","owner":"alice","password":"fixture SSH password",
+        "profile":{"id":"fixture","name":"Host","owner":"alice","user":"reader","host":"example.invalid","port":22}});
+    let (status, result) = post(&app, save, "fixture-token").await;
+    assert_eq!(status, 200, "{result}");
+    let store = f.home.join("ssh-files-v1/.passwords");
+    assert!(store.join("vault.key").is_file());
+    std::os::unix::fs::symlink(&store, f.home.join("alias")).unwrap();
+    for (method, endpoint, root, path, status) in [
+        (
+            "GET",
+            "file",
+            &f.home,
+            "ssh-files-v1/.passwords/vault.key",
+            403,
+        ),
+        ("GET", "file", &f.home, "alias/vault.key", 403),
+        ("GET", "file", &store, "vault.key", 403),
+        ("PUT", "file", &store, "vault.key", 403),
+        ("DELETE", "dir", &f.home, "ssh-files-v1", 403),
+        ("GET", "file", &f.home, "shared/sub/notes.txt", 200),
+    ] {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("root", root.to_str().unwrap())
+            .append_pair("path", path)
+            .append_pair("links", "include")
+            .finish();
+        let uri = format!("/fs/{endpoint}?{query}");
+        let response = app
+            .clone()
+            .oneshot(request(method, &uri, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {uri}");
     }
 }
 
@@ -1065,6 +1118,8 @@ async fn direct_sessions_require_the_local_owner_and_current_profile_and_are_not
     for mut request in [
         json!({"action":"direct-terminal","owner":"alice","profileId":"fixture","revision":revision,"cols":80,"rows":24}),
         json!({"action":"direct-sftp","owner":"alice","profileId":"fixture","revision":revision,"operation":{"method":"connect"}}),
+        json!({"action":"direct-sftp","owner":"alice","profileId":"fixture","revision":revision,
+            "operation":{"method":"chat-connect","harness":"codebuddy","threadId":"4126cbe8-656e-4a94-89de-4967fb3ef8be","cwd":"/workspace"}}),
     ] {
         assert_eq!(post(&app, request.clone(), "wrong").await.0, 401);
         let (_, rpc) = send(

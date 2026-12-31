@@ -186,8 +186,14 @@ impl Roster {
             // Never discard a history boundary, a reminder or a search result.
             if raw["complete"] == true && raw["restored"] == true && raw["incremental"] != true {
                 self.rows.retain(|r| {
-                    !r.ambiguous || r.last_seq != 0 || r.history_cleared || r.unread != 0
-                        || r.mentioned || r.pending || r.gap || r.search_result
+                    !r.ambiguous
+                        || r.last_seq != 0
+                        || r.history_cleared
+                        || r.unread != 0
+                        || r.mentioned
+                        || r.pending
+                        || r.gap
+                        || r.search_result
                 });
             }
             ordered.append(&mut self.rows);

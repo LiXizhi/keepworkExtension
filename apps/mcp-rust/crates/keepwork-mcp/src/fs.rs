@@ -620,6 +620,33 @@ async fn read_put_body(req: Request, max_bytes: u64) -> Result<Vec<u8>, CoreErro
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn targets_private_directory(
+    query: &BTreeMap<String, String>,
+    private: &Path,
+    recursive_delete: bool,
+) -> bool {
+    fn resolve_existing_prefix(path: &Path) -> PathBuf {
+        for ancestor in path.ancestors() {
+            if let Ok(real) = fs::canonicalize(ancestor) {
+                return real.join(path.strip_prefix(ancestor).unwrap_or(Path::new("")));
+            }
+        }
+        path.to_owned()
+    }
+
+    let root = query.get("root").map_or("", |v| v.trim());
+    let rel = query.get("path").map_or("", |v| v.trim());
+    let Ok(requested) = paths::confine_lexical(root, rel) else {
+        return false;
+    };
+    let resolved = resolve_existing_prefix(&requested);
+    let private = resolve_existing_prefix(private);
+    requested.starts_with(&private)
+        || resolved.starts_with(&private)
+        || (recursive_delete && private.starts_with(&resolved))
+}
+
 /// Handles every `/fs*` path. Returns `Some` when the path belongs to this API.
 pub async fn route(
     req: Request,

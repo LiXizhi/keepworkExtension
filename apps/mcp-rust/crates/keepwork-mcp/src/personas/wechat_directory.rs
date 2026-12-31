@@ -3,11 +3,11 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(all(windows, not(target_vendor = "win7")))]
 struct HistoryImages {
     recipient: String,
     verified_row: String,
     keys: HashSet<String>,
-    #[cfg(all(windows, not(target_vendor = "win7")))]
     fetch_ticket: Option<(String, i64)>,
 }
 
@@ -24,18 +24,26 @@ fn valid_image_key(s: &str) -> bool {
 }
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
-fn checked_image_copies(input: &Value, value: Value, recipient: &str) -> Result<Value, PersonaError> {
+fn checked_image_copies(
+    input: &Value,
+    value: Value,
+    recipient: &str,
+) -> Result<Value, PersonaError> {
     let denied = || PersonaError::bad("未能核对微信大图，请重新刷新消息");
     let requested = input["imageKeys"].as_array().ok_or_else(denied)?;
     let copies = value["copies"].as_array().ok_or_else(denied)?;
-    if value["verified"] != true || value["recipient"] != recipient || copies.len() > requested.len() {
+    if value["verified"] != true
+        || value["recipient"] != recipient
+        || copies.len() > requested.len()
+    {
         return Err(denied());
     }
     let mut keys = HashSet::new();
     let mut verified = Vec::new();
     for copy in copies {
         let key = copy["key"].as_str().ok_or_else(denied)?;
-        if !requested.contains(&copy["key"]) || !keys.insert(key)
+        if !requested.contains(&copy["key"])
+            || !keys.insert(key)
             || !copy["url"].as_str().is_some_and(is_viewer_copy)
         {
             return Err(denied());
@@ -43,7 +51,10 @@ fn checked_image_copies(input: &Value, value: Value, recipient: &str) -> Result<
         verified.push(json!({"key":key,"url":copy["url"]}));
     }
     let mut result = json!({"verified":true,"recipient":recipient,"copies":verified});
-    if matches!(value["reason"].as_str(), Some("busy"|"interrupted"|"changed"|"timeout"|"unverified"|"limit")) {
+    if matches!(
+        value["reason"].as_str(),
+        Some("busy" | "interrupted" | "changed" | "timeout" | "unverified" | "limit")
+    ) {
         result["reason"] = value["reason"].clone();
     }
     Ok(result)
@@ -66,6 +77,7 @@ pub(super) struct Directory {
     receipts: HashMap<String, Value>,
     // Local display data belongs to this window grant, never to model snapshots.
     avatars: HashMap<String, (String, String)>,
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     history_images: HashMap<String, HistoryImages>,
     // In-memory hint only. Never an anchor for merging or a key for opening a photo.
     #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -87,6 +99,7 @@ impl Default for Directory {
             notice: None,
             receipts: HashMap::new(),
             avatars: HashMap::new(),
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             history_images: HashMap::new(),
             #[cfg(all(windows, not(target_vendor = "win7")))]
             sticker_view: None,
@@ -97,8 +110,11 @@ impl Default for Directory {
 impl Directory {
     #[cfg(all(windows, not(target_vendor = "win7")))]
     pub(super) fn restore(&mut self, rows: &[Value], complete: bool) -> Result<(), PersonaError> {
-        self.rows = rows.iter().map(|r| serde_json::from_value(r.clone()))
-            .collect::<Result<_,_>>().map_err(|_| PersonaError::bad("本机微信会话目录不可读取"))?;
+        self.rows = rows
+            .iter()
+            .map(|r| serde_json::from_value(r.clone()))
+            .collect::<Result<_, _>>()
+            .map_err(|_| PersonaError::bad("本机微信会话目录不可读取"))?;
         self.complete = complete;
         self.restored_only = true;
         Ok(())
@@ -242,15 +258,31 @@ impl PersonaWechat {
                         return Err(changed());
                     }
                     if input["scope"] == "message" {
-                        let index = input["messageIndex"].as_u64().and_then(|n|usize::try_from(n).ok())
+                        let index = input["messageIndex"]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
                             .ok_or_else(changed)?;
                         let saved = input["localSavedAt"].as_i64().ok_or_else(changed)?;
-                        return local::clear_message(db, &scope, key, name, index, saved, clear_preview);
+                        return local::clear_message(
+                            db,
+                            &scope,
+                            key,
+                            name,
+                            index,
+                            saved,
+                            clear_preview,
+                        );
                     }
                 }
-                local::clear(db, &scope, target.as_ref().map(|(_,_,key)| key.as_str()), None)
+                local::clear(
+                    db,
+                    &scope,
+                    target.as_ref().map(|(_, _, key)| key.as_str()),
+                    None,
+                )
             })?;
         }
+        #[cfg(all(windows, not(target_vendor = "win7")))]
         if let Some((_, _, key)) = &target {
             if input["scope"] == "conversation" {
                 b.directory.history_images.remove(key);
@@ -352,7 +384,8 @@ impl PersonaWechat {
             || binding.snapshot.expired
             || binding.snapshot.status != "已连接"
             || (fetch_target.is_none() && input["windowsImageOpenVersion"] != 1)
-            || (fetch_target.is_some() && (!binding.window.history || input["windowsImageFetchVersion"] != 1))
+            || (fetch_target.is_some()
+                && (!binding.window.history || input["windowsImageFetchVersion"] != 1))
             || input["draftSession"] != binding.draft_session
             || input.get("background").is_some()
             || wechat_native::uia_only()
@@ -360,7 +393,11 @@ impl PersonaWechat {
             return Err(denied());
         }
         let key = self.click_key.as_deref().ok_or_else(denied)?;
-        let click = if fetch_target == Some("refresh") { &input["imageFetchClick"] } else { &input["click"] };
+        let click = if fetch_target == Some("refresh") {
+            &input["imageFetchClick"]
+        } else {
+            &input["click"]
+        };
         let time = click["time"].as_i64().ok_or_else(denied)?;
         if time <= binding.last_submit_click || now_ms().abs_diff(time) > 15_000 {
             return Err(denied());
@@ -375,15 +412,23 @@ impl PersonaWechat {
             .filter(|s| s.len() == 88)
             .ok_or_else(denied)?;
         let signed = if let Some(target) = fetch_target {
-            let row = input["rowKey"].as_str()
+            let row = input["rowKey"]
+                .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
                 .ok_or_else(denied)?;
-            format!("wechat-fetch-images-v1\n{}\n{time}\n{}\n{}\n{name}\n{row}\n{target}",
-                binding.draft_session, binding.owner, binding.id)
+            format!(
+                "wechat-fetch-images-v1\n{}\n{time}\n{}\n{}\n{name}\n{row}\n{target}",
+                binding.draft_session, binding.owner, binding.id
+            )
         } else {
-            let image = input["imageKey"].as_str().filter(|s| valid_image_key(s)).ok_or_else(denied)?;
-            format!("wechat-open-image-v1\n{}\n{time}\n{}\n{}\n{name}\n{image}",
-                binding.draft_session, binding.owner, binding.id)
+            let image = input["imageKey"]
+                .as_str()
+                .filter(|s| valid_image_key(s))
+                .ok_or_else(denied)?;
+            format!(
+                "wechat-open-image-v1\n{}\n{time}\n{}\n{}\n{name}\n{image}",
+                binding.draft_session, binding.owner, binding.id
+            )
         };
         UnparsedPublicKey::new(&ED25519, key)
             .verify(
@@ -408,8 +453,10 @@ impl PersonaWechat {
             let mut state = self.lock();
             state.check_idle()?;
             let b = Self::authorized_window(&state, owner, id)?;
-            if input["directoryId"] != b.directory.id || input["windowsChatRefreshVersion"] != 1
-                || b.window.chat_read_version != Some(1) || !b.window.history
+            if input["directoryId"] != b.directory.id
+                || input["windowsChatRefreshVersion"] != 1
+                || b.window.chat_read_version != Some(1)
+                || !b.window.history
                 || b.directory.local_display != input["localHistoryId"].is_string()
             {
                 return Err(changed());
@@ -421,8 +468,10 @@ impl PersonaWechat {
             if input["includeLatestPage"] == true {
                 packet["includeLatestPage"] = json!(true);
             }
-            if b.window.image_preview && input["imagePreviewVersion"] == 1
-                && input["windowsChatMediaVersion"] == 1 && input["windowsAutoMediaVersion"] == 1
+            if b.window.image_preview
+                && input["imagePreviewVersion"] == 1
+                && input["windowsChatMediaVersion"] == 1
+                && input["windowsAutoMediaVersion"] == 1
             {
                 packet["includeImagePreviews"] = json!(true);
                 packet["includeChatMedia"] = json!(true);
@@ -439,33 +488,51 @@ impl PersonaWechat {
         let value = op.call(packet, CHANGED).await?;
         let mut state = self.lock();
         let b = Self::authorized_window(&state, owner, id)?;
-        if input["directoryId"] != b.directory.id || revision != b.directory.cache_revision
-            || value["verified"] != true || value["recipient"] != b.recipient_for(input)?
+        if input["directoryId"] != b.directory.id
+            || revision != b.directory.cache_revision
+            || value["verified"] != true
+            || value["recipient"] != b.recipient_for(input)?
             || !state.pending.as_ref().is_some_and(|p| p.cancel.is_some())
         {
             return Err(changed());
         }
-        let visible = value["messages"].as_array().filter(|rows| {
-            rows.len() <= 40 && rows.iter().all(|m| m["text"].is_string())
-        }).ok_or_else(changed)?;
+        let visible = value["messages"]
+            .as_array()
+            .filter(|rows| rows.len() <= 40 && rows.iter().all(|m| m["text"].is_string()))
+            .ok_or_else(changed)?;
         let mut result = if b.directory.local_display {
             let (store, scope) = self.checked_local(owner, id, input)?;
             store.transaction(|db| local::refresh(db, &scope, input, &value, false))?
         } else {
             // Without an offline grant, the short tail stays in this request.
             // It is only a comparison input, never sent to the native reader.
-            let old = input["tail"].as_array().filter(|r| r.len() <= 8).ok_or_else(changed)?;
+            let old = input["tail"]
+                .as_array()
+                .filter(|r| r.len() <= 8)
+                .ok_or_else(changed)?;
             json!({"verified":true,"recipient":input["recipient"],
                 "messages":local::screen_updates(old, visible, input, &value)})
         };
         let b = state.binding.as_mut().expect("checked window");
-        b.directory.sticker_view = value["stickerView"].as_str()
-            .filter(|s| s.len() == 44).map(str::to_owned);
+        b.directory.sticker_view = value["stickerView"]
+            .as_str()
+            .filter(|s| s.len() == 44)
+            .map(str::to_owned);
         if let Some(last) = result["messages"].as_array().and_then(|v| v.last()) {
             let mut rows = b.directory_rows().to_vec();
-            let row = rows.iter_mut().find(|r| input["rowKey"] == r.key).ok_or_else(changed)?;
-            row.preview = last["text"].as_str().unwrap_or_default().chars().take(160).collect();
-            if let Some(time) = last["time"].as_str() { row.time = time.to_owned(); }
+            let row = rows
+                .iter_mut()
+                .find(|r| input["rowKey"] == r.key)
+                .ok_or_else(changed)?;
+            row.preview = last["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect();
+            if let Some(time) = last["time"].as_str() {
+                row.time = time.to_owned();
+            }
             b.directory.rows = rows;
             b.directory.cache_revision = uuid::Uuid::new_v4();
             result["wechatCacheRevision"] = json!(b.directory.cache_revision.to_string());
@@ -483,15 +550,24 @@ impl PersonaWechat {
         // A user read or send may wait for one passive observation. Never
         // queue it behind another interactive operation.
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        let _manual = if action == "directory-follow" { None } else { Some(self.inbox_gate.read().await) };
+        let _manual = if action == "directory-follow" {
+            None
+        } else {
+            Some(self.inbox_gate.read().await)
+        };
         let follow = action == "directory-follow";
         // A click may wait for a short native observation. Do not replay
         // navigation later if a long-running operation owns the window.
         #[cfg(all(windows, not(target_vendor = "win7")))]
         let _selection = if follow {
-            Some(tokio::time::timeout(std::time::Duration::from_secs(5), self.inbox_gate.write())
-                .await.map_err(|_| PersonaError::bad("微信正在处理其他请求，请重新点选会话"))?)
-        } else { None };
+            Some(
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.inbox_gate.write())
+                    .await
+                    .map_err(|_| PersonaError::bad("微信正在处理其他请求，请重新点选会话"))?,
+            )
+        } else {
+            None
+        };
         let sync = action == "directory-sync";
         let send = action == "directory-send";
         let request_id = input["requestId"].as_str().unwrap_or_default();
@@ -525,7 +601,9 @@ impl PersonaWechat {
                 if input["confirmed"] != true {
                     return Err(PersonaError::bad("请先确认滚动已授权的微信会话列表"));
                 }
-                if !binding.directory.local_display { binding.directory.complete = false; }
+                if !binding.directory.local_display {
+                    binding.directory.complete = false;
+                }
                 packet["action"] = json!("directory");
                 if auto_media {
                     packet["includeDirectoryAvatars"] = json!(true);
@@ -533,35 +611,57 @@ impl PersonaWechat {
             } else {
                 recipient = binding.recipient_for(input)?;
                 #[cfg(all(windows, not(target_vendor = "win7")))]
-                let image_row = if matches!(action, "directory-open-image" | "directory-fetch-images")
-                    && auto_media && binding.window.history {
-                    binding.directory.history_images
-                        .get(input["rowKey"].as_str().unwrap_or_default())
-                        .filter(|entry| entry.recipient == recipient &&
-                            if action == "directory-fetch-images" {
-                                input["imageKeys"].as_array().is_some_and(|keys| {
-                                    let mut seen = HashSet::new();
-                                    (1..=6).contains(&keys.len()) && keys.iter().all(|k|
-                                        k.as_str().is_some_and(|s| valid_image_key(s) && seen.insert(s) && entry.keys.contains(s)))
-                                })
-                            } else {
-                                entry.keys.contains(input["imageKey"].as_str().unwrap_or_default())
+                let image_row =
+                    if matches!(action, "directory-open-image" | "directory-fetch-images")
+                        && auto_media
+                        && binding.window.history
+                    {
+                        binding
+                            .directory
+                            .history_images
+                            .get(input["rowKey"].as_str().unwrap_or_default())
+                            .filter(|entry| {
+                                entry.recipient == recipient
+                                    && if action == "directory-fetch-images" {
+                                        input["imageKeys"].as_array().is_some_and(|keys| {
+                                            let mut seen = HashSet::new();
+                                            (1..=6).contains(&keys.len())
+                                                && keys.iter().all(|k| {
+                                                    k.as_str().is_some_and(|s| {
+                                                        valid_image_key(s)
+                                                            && seen.insert(s)
+                                                            && entry.keys.contains(s)
+                                                    })
+                                                })
+                                        })
+                                    } else {
+                                        entry.keys.contains(
+                                            input["imageKey"].as_str().unwrap_or_default(),
+                                        )
+                                    }
                             })
-                        .map(|entry| entry.verified_row.clone())
-                } else {
-                    None
-                };
+                            .map(|entry| entry.verified_row.clone())
+                    } else {
+                        None
+                    };
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 if binding.directory.restored_only && image_row.is_none() {
                     // A saved name or row id alone must never target a send. Require
                     // the live viewport or a new scan; explicit reads are re-verified
                     // by Find-WxTargetRow and Assert-WxSelected in the native helper.
                     let live = binding.snapshot.rows.as_deref().unwrap_or_default();
-                    let matched = live.iter().any(|r| r.name == recipient && input["rowKey"] == r.key)
+                    let matched = live
+                        .iter()
+                        .any(|r| r.name == recipient && input["rowKey"] == r.key)
                         && live.iter().filter(|r| r.name == recipient).count() == 1;
-                    if !matched && (!matches!(action, "directory-read" | "directory-follow") ||
-                        !input["rowKey"].as_str().is_some_and(|k| k.contains('#')) || !binding.directory.complete) {
-                        return Err(PersonaError::bad("请先同步全部会话，核对当前微信中的联系人"));
+                    if !matched
+                        && (!matches!(action, "directory-read" | "directory-follow")
+                            || !input["rowKey"].as_str().is_some_and(|k| k.contains('#'))
+                            || !binding.directory.complete)
+                    {
+                        return Err(PersonaError::bad(
+                            "请先同步全部会话，核对当前微信中的联系人",
+                        ));
                     }
                 }
                 packet["recipient"] = json!(recipient);
@@ -582,15 +682,23 @@ impl PersonaWechat {
                             ));
                         }
                         packet["action"] = json!("read-chat");
-                        if follow && (!binding.window.history || input["draftSession"] != binding.draft_session
-                            || binding.directory.local_display != input["localHistoryId"].is_string()) {
+                        #[cfg(all(windows, not(target_vendor = "win7")))]
+                        if follow
+                            && (!binding.window.history
+                                || input["draftSession"] != binding.draft_session
+                                || binding.directory.local_display
+                                    != input["localHistoryId"].is_string())
+                        {
                             return Err(PersonaError::bad(CHANGED));
                         }
                         let key = input["rowKey"].as_str().unwrap_or_default();
                         if let Some(context) = binding.directory.read_context(key) {
                             packet["rowContext"] = json!(context);
                         }
-                        if !follow && binding.window.image_preview && input["imagePreviewVersion"] == 1 {
+                        if !follow
+                            && binding.window.image_preview
+                            && input["imagePreviewVersion"] == 1
+                        {
                             packet["includeImagePreviews"] = json!(true);
                             #[cfg(all(windows, not(target_vendor = "win7")))]
                             if input["windowsChatMediaVersion"] == 1 && !wechat_native::uia_only() {
@@ -606,7 +714,9 @@ impl PersonaWechat {
                                     // An expired click must not break ordinary chat reads.
                                     #[cfg(all(windows, not(target_vendor = "win7")))]
                                     if input.get("imageFetchClick").is_some() {
-                                        issue_ticket = self.authorize_image_click(binding, input, Some("refresh")).is_ok();
+                                        issue_ticket = self
+                                            .authorize_image_click(binding, input, Some("refresh"))
+                                            .is_ok();
                                     }
                                 }
                             }
@@ -631,16 +741,23 @@ impl PersonaWechat {
                     "directory-fetch-images" => {
                         let denied = || PersonaError::bad("请手动刷新消息或重新点击获取大图");
                         let row = image_row.ok_or_else(denied)?;
-                        if input["windowsImageFetchVersion"] != 1 || input["draftSession"] != binding.draft_session
-                            || self.click_key.is_none() || input.get("background").is_some()
+                        if input["windowsImageFetchVersion"] != 1
+                            || input["draftSession"] != binding.draft_session
+                            || self.click_key.is_none()
+                            || input.get("background").is_some()
                         {
                             return Err(denied());
                         }
                         if let Some(ticket) = input.get("imageFetchTicket") {
-                            let entry = binding.directory.history_images
-                                .get_mut(input["rowKey"].as_str().ok_or_else(denied)?).ok_or_else(denied)?;
-                            if input.get("click").is_some() || !entry.fetch_ticket.as_ref().is_some_and(
-                                |(token, until)| ticket.as_str() == Some(token.as_str()) && now_ms() <= *until)
+                            let entry = binding
+                                .directory
+                                .history_images
+                                .get_mut(input["rowKey"].as_str().ok_or_else(denied)?)
+                                .ok_or_else(denied)?;
+                            if input.get("click").is_some()
+                                || !entry.fetch_ticket.as_ref().is_some_and(|(token, until)| {
+                                    ticket.as_str() == Some(token.as_str()) && now_ms() <= *until
+                                })
                             {
                                 return Err(denied());
                             }
@@ -651,7 +768,9 @@ impl PersonaWechat {
                             }
                         } else {
                             let keys = input["imageKeys"].as_array().ok_or_else(denied)?;
-                            if keys.len() != 1 { return Err(denied()); }
+                            if keys.len() != 1 {
+                                return Err(denied());
+                            }
                             self.authorize_image_click(binding, input, keys[0].as_str())?;
                         }
                         packet["action"] = json!("fetch-images");
@@ -735,13 +854,18 @@ impl PersonaWechat {
             .call(packet, if send { UNKNOWN_SEND } else { CHANGED })
             .await;
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        if (sync || action == "directory-read") && input["windowsUnifiedConnectVersion"] == 1
-            && result.as_ref().is_ok_and(|v| v["uiaUnavailable"] == true && v["expired"] != true)
+        if (sync || action == "directory-read")
+            && input["windowsUnifiedConnectVersion"] == 1
+            && result
+                .as_ref()
+                .is_ok_and(|v| v["uiaUnavailable"] == true && v["expired"] != true)
         {
             let window = {
                 let state = self.lock();
                 let b = Self::authorized_window(&state, owner, id)?;
-                if input["directoryId"] != b.directory.id || !state.pending.as_ref().is_some_and(|p| p.cancel.is_some()) {
+                if input["directoryId"] != b.directory.id
+                    || !state.pending.as_ref().is_some_and(|p| p.cancel.is_some())
+                {
                     return Err(PersonaError::bad(CHANGED));
                 }
                 b.window.clone()
@@ -749,7 +873,8 @@ impl PersonaWechat {
             // UIA and OCR row keys are different. Never carry a recipient across modes.
             let mut view = self.activate_fallback(&mut op, owner, id, &window).await?;
             view["windowsReadMethodChanged"] = json!(true);
-            view["windowsNotice"] = json!("微信控件无法恢复，已切换到本机 OCR。请在新列表中重新选择会话。");
+            view["windowsNotice"] =
+                json!("微信控件无法恢复，已切换到本机 OCR。请在新列表中重新选择会话。");
             return Ok(view);
         }
         let mut state = self.lock();
@@ -796,7 +921,9 @@ impl PersonaWechat {
                 let mut saved = value["rows"].as_array().cloned().unwrap_or_default();
                 if !directory_photos {
                     for row in &mut saved {
-                        if let Some(r) = row.as_object_mut() { r.remove("avatarPreview"); }
+                        if let Some(r) = row.as_object_mut() {
+                            r.remove("avatarPreview");
+                        }
                     }
                 }
                 if local::save_directory(store.connection(), &scope, &saved, complete)? {
@@ -806,7 +933,7 @@ impl PersonaWechat {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("同步未完成。");
                     b.directory.notice = Some(format!("{reason}已保留上次完整的本机列表。"));
-                    let mut view = self.view_locked(&mut state,owner,id);
+                    let mut view = self.view_locked(&mut state, owner, id);
                     view["localRetained"] = json!(true);
                     return Ok(view);
                 }
@@ -816,6 +943,7 @@ impl PersonaWechat {
             if b.directory.complete || !directory_photos {
                 b.directory.avatars.clear();
             }
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             if b.directory.complete {
                 b.directory
                     .history_images
@@ -893,9 +1021,21 @@ impl PersonaWechat {
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 if b.directory.local_display {
                     // A disk error must not turn a verified send into a retryable send.
-                    if self.live_history(b, input).and_then(|(store, scope)|
-                        store.transaction(|db| local::sent(db, &scope, input["rowKey"].as_str().unwrap_or_default(),
-                            input["text"].as_str().unwrap_or_default(), None))).is_err() {
+                    if self
+                        .live_history(b, input)
+                        .and_then(|(store, scope)| {
+                            store.transaction(|db| {
+                                local::sent(
+                                    db,
+                                    &scope,
+                                    input["rowKey"].as_str().unwrap_or_default(),
+                                    input["text"].as_str().unwrap_or_default(),
+                                    None,
+                                )
+                            })
+                        })
+                        .is_err()
+                    {
                         receipt["notice"] = json!("已发送，但未能更新本机记录。");
                     }
                 }
@@ -942,16 +1082,30 @@ impl PersonaWechat {
         if follow || history {
             // The open conversation loses its unread badge. Give only a
             // configured target priority. Do not advance its reply cursor.
-            b.focused_group = b.auto_reply.groups.contains(&recipient).then(|| recipient.clone());
-            b.directory.focused_private = b.auto_reply.contacts.contains(&recipient).then(|| recipient.clone());
+            b.focused_group = b
+                .auto_reply
+                .groups
+                .contains(&recipient)
+                .then(|| recipient.clone());
+            b.directory.focused_private = b
+                .auto_reply
+                .contacts
+                .contains(&recipient)
+                .then(|| recipient.clone());
             if follow {
                 // The passive reader owns display updates and deduplication.
                 return Ok(json!({"verified":true,"recipient":recipient}));
             }
         }
-        let verified_row = value.as_object_mut().and_then(|v| v.remove("verifiedRowKey"));
+        let verified_row = value
+            .as_object_mut()
+            .and_then(|v| v.remove("verifiedRowKey"));
+        #[cfg(not(all(windows, not(target_vendor = "win7"))))]
+        drop(verified_row);
         let copy = value.as_object_mut().and_then(|v| v.remove("viewerCopy"));
-        value.as_object_mut().and_then(|v| v.remove("imageFetchTicket"));
+        value
+            .as_object_mut()
+            .and_then(|v| v.remove("imageFetchTicket"));
         #[cfg(all(windows, not(target_vendor = "win7")))]
         let complete = match value["history"]["reason"].as_str() {
             _ if value["history"]["unverifiedReason"].is_string() => false,
@@ -962,18 +1116,26 @@ impl PersonaWechat {
         // A failed join with an older viewport cannot invalidate pictures
         // already read from the verified suffix. It cannot make history complete.
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        let verified_range = issue_ticket && history_media && value["truncated"] == true
+        let verified_range = issue_ticket
+            && history_media
+            && value["truncated"] == true
             && value["history"]["reason"] == "unverified"
             && value["history"]["unverifiedReason"] == "gap"
             && value["history"]["verifiedImageRange"] == true
             && value["history"]["restored"].is_boolean()
-            && value["messages"].as_array().is_some_and(|rows| rows.iter().any(|row|
-                row["text"] == "[图片]" && row["imagePreview"].is_string()
-                && matches!(row["direction"].as_str(), Some("incoming" | "outgoing"))
-                && row["imageKey"].as_str().is_some_and(valid_image_key)));
+            && value["messages"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["text"] == "[图片]"
+                        && row["imagePreview"].is_string()
+                        && matches!(row["direction"].as_str(), Some("incoming" | "outgoing"))
+                        && row["imageKey"].as_str().is_some_and(valid_image_key)
+                })
+            });
         #[cfg(all(windows, not(target_vendor = "win7")))]
         if !verified_range {
-            if let Some(info) = value["history"].as_object_mut() { info.remove("verifiedImageRange"); }
+            if let Some(info) = value["history"].as_object_mut() {
+                info.remove("verifiedImageRange");
+            }
         }
         #[cfg(all(windows, not(target_vendor = "win7")))]
         if history && b.directory.local_display && input["windowsLocalHistoryVersion"] == 1 {
@@ -989,8 +1151,14 @@ impl PersonaWechat {
                 } else {
                     None
                 };
-                local::save_page(db, &scope, input["rowKey"].as_str().unwrap_or_default(),
-                    &recipient, &mut value, complete)?;
+                local::save_page(
+                    db,
+                    &scope,
+                    input["rowKey"].as_str().unwrap_or_default(),
+                    &recipient,
+                    &mut value,
+                    complete,
+                )?;
                 Ok(initial)
             })?;
             if let Some(rows) = initial_rows {
@@ -1002,7 +1170,6 @@ impl PersonaWechat {
             value["wechatCacheRevision"] = json!(b.directory.cache_revision.to_string());
         }
         if history_media && value["localRetained"] != true {
-            let key = input["rowKey"].as_str().unwrap_or_default();
             let mut duplicates = HashSet::new();
             let mut images = HashSet::new();
             for message in value["messages"]
@@ -1011,14 +1178,20 @@ impl PersonaWechat {
                 .flatten()
                 .filter(|m| m["text"] == "[图片]" && m["imagePreview"].is_string())
             {
-                let Some(key) = message["imageKey"].as_str().filter(|k| k.len() == 44) else { continue };
+                let Some(key) = message["imageKey"].as_str().filter(|k| k.len() == 44) else {
+                    continue;
+                };
                 let id = key.to_owned();
                 #[cfg(all(windows, not(target_vendor = "win7")))]
-                if verified_range && !matches!(message["direction"].as_str(), Some("incoming" | "outgoing")) {
+                if verified_range
+                    && !matches!(message["direction"].as_str(), Some("incoming" | "outgoing"))
+                {
                     duplicates.insert(id);
                     continue;
                 }
-                if !images.insert(id.clone()) { duplicates.insert(id); }
+                if !images.insert(id.clone()) {
+                    duplicates.insert(id);
+                }
             }
             images.retain(|id| !duplicates.contains(id));
             if let Some(copy) = copy.filter(|copy| {
@@ -1028,31 +1201,48 @@ impl PersonaWechat {
             }) {
                 value["viewerCopy"] = json!({"key":copy["key"],"url":copy["url"]});
             }
-            // Preserve the directory key for lookup. Accept Qt cell changes
-            // only if the native reader verified the same provider identity.
-            let verified_row = verified_row.as_ref().and_then(Value::as_str)
-                .filter(|actual| {
-                    let Some((_, provider)) = key.rsplit_once('#') else { return false };
-                    provider.len() == 64 && provider.bytes().all(|b| b.is_ascii_hexdigit())
-                        && actual.rsplit_once('#').is_some_and(|(prefix, id)| !prefix.is_empty() && id == provider)
-                }).unwrap_or(key);
             #[cfg(all(windows, not(target_vendor = "win7")))]
-            // "restored" describes the scroll offset, not chat identity. A
-            // complete scan can end a few pixels away from its starting point.
-            // Interrupted or cached reads never qualify. Native fetch verifies
-            // the selected row, title and image pixels again before each click.
-            let fetch_ticket = (issue_ticket && (complete || verified_range)
-                && value["history"]["restored"].is_boolean() && !images.is_empty())
+            {
+                let key = input["rowKey"].as_str().unwrap_or_default();
+                // Preserve the directory key for lookup. Accept Qt cell changes
+                // only if the native reader verified the same provider identity.
+                let verified_row = verified_row
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .filter(|actual| {
+                        let Some((_, provider)) = key.rsplit_once('#') else {
+                            return false;
+                        };
+                        provider.len() == 64
+                            && provider.bytes().all(|b| b.is_ascii_hexdigit())
+                            && actual
+                                .rsplit_once('#')
+                                .is_some_and(|(prefix, id)| !prefix.is_empty() && id == provider)
+                    })
+                    .unwrap_or(key);
+                // "restored" describes the scroll offset, not chat identity. A
+                // complete scan can end a few pixels away from its starting point.
+                // Interrupted or cached reads never qualify. Native fetch verifies
+                // the selected row, title and image pixels again before each click.
+                let fetch_ticket = (issue_ticket
+                    && (complete || verified_range)
+                    && value["history"]["restored"].is_boolean()
+                    && !images.is_empty())
                 .then(|| {
                     let token = uuid::Uuid::new_v4().to_string();
                     value["imageFetchTicket"] = json!(token);
                     (token, now_ms() + 60_000)
                 });
-            b.directory.history_images.insert(key.to_owned(), HistoryImages {
-                recipient, verified_row: verified_row.to_owned(), keys: images,
-                #[cfg(all(windows, not(target_vendor = "win7")))]
-                fetch_ticket,
-            });
+                b.directory.history_images.insert(
+                    key.to_owned(),
+                    HistoryImages {
+                        recipient,
+                        verified_row: verified_row.to_owned(),
+                        keys: images,
+                        fetch_ticket,
+                    },
+                );
+            }
         }
         Ok(value)
     }

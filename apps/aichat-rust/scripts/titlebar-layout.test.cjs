@@ -86,6 +86,19 @@ for (const [name, titlebarScript] of [
         const selectors = [...deviceSelectors, '.open-classroom',
             ...windowActions.map(action => `[data-window-action="${action}"]`)];
 
+        await page.keyboard.press('Tab');
+        for (const selector of selectors) {
+            const focus = await page.evaluate(selector => {
+                const button = window.testTitlebar.querySelector(selector);
+                button.focus();
+                const style = getComputedStyle(button);
+                return { visible: button.matches(':focus-visible'), outline: style.outlineStyle, fill: style.backgroundColor };
+            }, selector);
+            assert.ok(focus.visible, selector);
+            assert.equal(focus.outline, 'none', selector);
+            assert.notEqual(focus.fill, 'rgba(0, 0, 0, 0)', selector);
+        }
+
         for (const width of [1360, 851, 850, 640, 481, 480, 390, 213]) {
             await page.setViewportSize({ width, height: 700 });
             const bounds = await page.evaluate(buttons => buttons.map(selector =>

@@ -18,7 +18,7 @@ pub async fn route(state: &Arc<AppState>, origin: &str, req: Request) -> Respons
     } else {
         match axum::body::to_bytes(req.into_body(), 32768).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                // A browser abort during OS credential prompts must not leave
+                // A browser abort during a credential update must not leave
                 // a half-committed edit or skip invalidating old sessions.
                 Ok(body)
                     if matches!(

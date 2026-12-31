@@ -1,12 +1,21 @@
-use super::{error, identifier, now, CHUNK, COMMAND, FRAME, MAX_FILE, TTL};
+use super::{error, CHUNK, COMMAND};
+#[cfg(unix)]
+use super::{identifier, now, FRAME, MAX_FILE, TTL};
 use base64::Engine;
+#[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Policy {
@@ -14,6 +23,7 @@ struct Policy {
     expires_at: i64,
     roots: Vec<Grant>,
 }
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
@@ -21,6 +31,7 @@ struct Grant {
     name: String,
     path: PathBuf,
 }
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {

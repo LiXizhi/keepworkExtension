@@ -16,7 +16,9 @@ pub(super) fn available() -> bool {
         return false;
     };
     system.is_absolute()
-        && system.join("System32/Windows.AI.MachineLearning.dll").is_file()
+        && system
+            .join("System32/Windows.AI.MachineLearning.dll")
+            .is_file()
 }
 
 fn check_path(meta: &fs::Metadata) -> io::Result<()> {
@@ -41,7 +43,10 @@ fn install(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let temp = path.with_extension(uuid::Uuid::new_v4().to_string());
-    let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
     let result = file.write_all(bytes);
     drop(file);
     if let Err(err) = result.and_then(|_| fs::rename(&temp, path)) {

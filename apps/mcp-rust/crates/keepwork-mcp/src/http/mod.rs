@@ -680,6 +680,18 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, mut req: Request) -> R
             if let Some(denied) = authorize(&state, &headers, &query) {
                 return denied;
             }
+            // Workspace requests run as the same user that owns the vault files.
+            #[cfg(target_os = "macos")]
+            if crate::fs::targets_private_directory(
+                &query,
+                &state.ssh_files.password_store_path(),
+                method == Method::DELETE && path == "/fs/dir",
+            ) {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    &serde_json::json!({ "error": "private SSH credential directory" }),
+                );
+            }
             crate::fs::route(req, path, &query, &headers)
                 .await
                 .unwrap_or_else(|| {

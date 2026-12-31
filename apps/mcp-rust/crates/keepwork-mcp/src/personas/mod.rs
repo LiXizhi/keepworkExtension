@@ -24,20 +24,20 @@ mod util;
 mod view;
 mod vision;
 mod wechat;
-mod wecom;
 mod wechat_command;
 mod wechat_identity;
 mod wechat_native;
 mod wechat_tools;
 pub(crate) mod wechat_weather;
+mod wecom;
 
 pub(crate) use circles::{CircleReply, Circles};
 pub(crate) use http::auto_reply;
 pub use http::handle;
-#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
-pub use wechat::visual::run_visual_replies;
 pub use store::PersonaStore;
 pub use util::next_persona_run;
+#[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
+pub use wechat::visual::run_visual_replies;
 
 pub(crate) use local_tools::LocalToolEnv;
 #[cfg(test)]
@@ -109,8 +109,7 @@ pub async fn run_wechat_background_drafts(state: Arc<AppState>) {
             // availability, open panels and the auto-reply switch.
             let store = &state.personas;
             if let Some((owner, id)) = store.wechat.inbox_target() {
-                if store.contains_persona(&owner, &id)
-                    && store.wechat.poll_inbox(&owner, &id).await
+                if store.contains_persona(&owner, &id) && store.wechat.poll_inbox(&owner, &id).await
                 {
                     store.notify(&owner);
                 }

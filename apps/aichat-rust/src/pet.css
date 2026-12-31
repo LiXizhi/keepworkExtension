@@ -3,7 +3,6 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 button, textarea { font: inherit; }
 button { cursor: pointer; border: 0; border-radius: 9px; background: #e8f3ec; color: inherit; padding: 7px 10px; }
 button:hover { background: #d5e9dc; }
-button:focus-visible, textarea:focus-visible { outline: 2px solid #3b875b; outline-offset: 1px; }
 button:disabled { opacity: .5; cursor: default; }
 [hidden] { display: none !important; }
 #bumi-camera-preview {
@@ -46,7 +45,6 @@ button:disabled { opacity: .5; cursor: default; }
 }
 #bumi-camera-resize::before { content: ""; width: 4px; height: 16px; border-inline: 1px solid #f1f7f4; }
 #bumi-camera-resize:hover, #bumi-camera-resize:active { background: #486358; }
-#bumi-camera-resize:focus-visible { outline-offset: -3px; }
 #bumi-camera-preview[data-side="left"] #bumi-camera-resize {
   inset-inline: 0 auto;
   border-radius: 0 7px 7px 0;
@@ -103,7 +101,6 @@ header { display: flex; align-items: center; justify-content: flex-end; }
 #reply:not(.speech-control) { overflow-x: auto; scrollbar-width: none; }
 #reply::-webkit-scrollbar { display: none; }
 #reply.speech-control { user-select: none; }
-#reply:focus-visible { outline: 2px solid #3b875b; }
 #options { display: flex; flex-wrap: wrap; gap: 6px; max-height: 90px; overflow-y: auto; margin-top: 8px; }
 #options:empty { display: none; }
 #options button { text-align: left; max-width: 100%; }
@@ -179,7 +176,6 @@ body.dragging #art{filter:none}
   color: #40566c;
 }
 #panel .actions button:hover:enabled { border-color: #2563a8; color: #1d4f87; }
-#panel .actions button:focus-visible { outline-color: #2563a8; }
 #panel #bumi-camera-toggle { margin-inline-end: auto; }
 #panel #bumi-camera-toggle[aria-pressed="true"] { border-color: #2563a8; background: #dbeafe; color: #1d4f87; }
 #panel:not(.remote-voice-station) #call {
@@ -262,7 +258,6 @@ body.dragging #art{filter:none}
 }
 .window-control svg { display: block; width: 12px; height: 12px; }
 .window-control:hover { background: #d5e9dc; }
-.window-control:focus-visible { outline-offset: -2px; }
 
 #permission-bubble { min-height: 0; overflow-y: auto; background: #fff; color: #202838; border: 1px solid #becce0; border-radius: 16px; padding: 16px; box-shadow: 0 6px 24px #0003; pointer-events: auto; }
 #permission-bubble button { min-height: 36px; }

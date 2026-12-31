@@ -61,7 +61,10 @@ async fn active_chat_refresh_appends_once_without_scrolling_or_replacing_the_sna
     let view = synced(&f).await;
     assert_eq!(view["windowsChatRefreshVersion"], 1);
     f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
-    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let saved = f
+        .action(user_action(&view, "directory-read"))
+        .await
+        .unwrap();
     let mut poll = user_action(&view, "directory-refresh");
     poll["localSavedAt"] = saved["localSavedAt"].clone();
     let count = f.mock.lock().unwrap().calls.len();
@@ -90,7 +93,10 @@ async fn active_chat_refresh_appends_once_without_scrolling_or_replacing_the_sna
     screen["recipient"] = json!("会话2");
     f.mock.lock().unwrap().receipt = Some(screen);
     assert!(f.action(poll).await.is_err());
-    let page = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    let page = f
+        .action(user_action(&view, "read-local-history"))
+        .await
+        .unwrap();
     assert_eq!(page["messages"].as_array().unwrap().len(), 100);
     assert_eq!(page["messages"][0]["text"], "消息3");
     assert_eq!(page["messages"][98]["direction"], "outgoing");
@@ -100,7 +106,10 @@ async fn active_chat_refresh_appends_once_without_scrolling_or_replacing_the_sna
 
 #[test]
 fn chat_refresh_rejects_ambiguous_or_disjoint_history() {
-    let old = [json!({"text":"之前"}), json!({"text":"好","direction":"incoming"})];
+    let old = [
+        json!({"text":"之前"}),
+        json!({"text":"好","direction":"incoming"}),
+    ];
     for screen in [
         json!([{"text":"早先的消息"},{"text":"另一个时间段"}]),
         json!([{"text":"好"},{"text":"好"},{"text":"后续"}]),
@@ -115,11 +124,15 @@ fn chat_refresh_rejects_ambiguous_or_disjoint_history() {
     let anchor = json!({"text":"前文"});
     let mut screen = [anchor, sticker];
     screen[1]["imagePreview"] = json!("frame1");
-    assert_eq!(local::new_bubbles(&screen[..1], &screen, false), &screen[1..]);
+    assert_eq!(
+        local::new_bubbles(&screen[..1], &screen, false),
+        &screen[1..]
+    );
     let prior = screen.clone();
     screen[1]["imagePreview"] = json!("frame2");
     assert!(local::new_bubbles(&prior, &screen, false).is_empty());
-    assert!(local::new_bubbles(&[image.clone()], &[image, json!({"text":"后续"})], false).is_empty());
+    let later = [image.clone(), json!({"text":"后续"})];
+    assert!(local::new_bubbles(std::slice::from_ref(&image), &later, false).is_empty());
 }
 
 #[tokio::test]
@@ -154,9 +167,17 @@ async fn passive_sticker_frames_are_display_only_and_do_not_duplicate_the_bubble
     let f = Fixture::new();
     let view = synced(&f).await;
     f.mock.lock().unwrap().receipt = Some(bubbles(1, 3, "start"));
-    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let saved = f
+        .action(user_action(&view, "directory-read"))
+        .await
+        .unwrap();
     let mut poll = user_action(&view, "directory-refresh");
-    for key in ["windowsChatRefreshVersion", "imagePreviewVersion", "windowsChatMediaVersion", "windowsAutoMediaVersion"] {
+    for key in [
+        "windowsChatRefreshVersion",
+        "imagePreviewVersion",
+        "windowsChatMediaVersion",
+        "windowsAutoMediaVersion",
+    ] {
         poll[key] = json!(1);
     }
     poll["localSavedAt"] = saved["localSavedAt"].clone();
@@ -172,12 +193,29 @@ async fn passive_sticker_frames_are_display_only_and_do_not_duplicate_the_bubble
     screen["messages"][1]["imagePreview"] = json!("another frame");
     f.mock.lock().unwrap().receipt = Some(screen);
     assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([]));
-    assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["previousStickerView"], mark);
+    assert_eq!(
+        f.mock.lock().unwrap().calls.last().unwrap()["previousStickerView"],
+        mark
+    );
     poll["imagePreviewVersion"] = json!(0);
     f.action(poll).await.unwrap();
-    assert!(f.mock.lock().unwrap().calls.last().unwrap().get("previousStickerView").is_none());
-    let page = f.action(user_action(&view, "read-local-history")).await.unwrap();
-    assert_eq!(page["messages"][3], json!({"text":"[动画表情]","direction":"outgoing"}));
+    assert!(f
+        .mock
+        .lock()
+        .unwrap()
+        .calls
+        .last()
+        .unwrap()
+        .get("previousStickerView")
+        .is_none());
+    let page = f
+        .action(user_action(&view, "read-local-history"))
+        .await
+        .unwrap();
+    assert_eq!(
+        page["messages"][3],
+        json!({"text":"[动画表情]","direction":"outgoing"})
+    );
     assert!(!page.to_string().contains(&mark));
 }
 
@@ -186,7 +224,10 @@ async fn passive_refresh_shows_a_verified_latest_screen_after_a_gap_and_repairs_
     let f = Fixture::new();
     let view = synced(&f).await;
     f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
-    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let saved = f
+        .action(user_action(&view, "directory-read"))
+        .await
+        .unwrap();
     let mut poll = user_action(&view, "directory-refresh");
     poll["windowsChatRefreshVersion"] = json!(1);
     poll["localSavedAt"] = saved["localSavedAt"].clone();
@@ -208,16 +249,30 @@ async fn passive_refresh_shows_a_verified_latest_screen_after_a_gap_and_repairs_
     next["messages"][0]["direction"] = json!("outgoing");
     next["messages"][0]["time"] = json!("21:54");
     f.mock.lock().unwrap().receipt = Some(next);
-    assert_eq!(f.action(poll).await.unwrap()["messages"].as_array().unwrap().len(), 1);
-    let page = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    assert_eq!(
+        f.action(poll).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let page = f
+        .action(user_action(&view, "read-local-history"))
+        .await
+        .unwrap();
     assert_eq!(page["messages"][92]["text"], "消息100");
     assert_eq!(page["messages"][93]["gapBefore"], true);
     assert_eq!(page["messages"][99]["text"], "消息115");
     assert_eq!(page["localState"], "partial");
     assert!(!page.to_string().contains("never-cache"));
     f.mock.lock().unwrap().receipt = Some(bubbles(16, 100, "limit"));
-    f.action(user_action(&view, "directory-read")).await.unwrap();
-    let repaired = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    f.action(user_action(&view, "directory-read"))
+        .await
+        .unwrap();
+    let repaired = f
+        .action(user_action(&view, "read-local-history"))
+        .await
+        .unwrap();
     assert_eq!(repaired["localState"], "saved");
     assert!(!repaired.to_string().contains("gapBefore"));
 }
@@ -227,15 +282,35 @@ async fn chat_refresh_requires_history_and_keeps_nonpersistent_comparisons_out_o
     let f = Fixture::new();
     selected(&f);
     let mut connect = native_connect();
-    connect.as_object_mut().unwrap().remove("windowsLocalHistoryVersion");
-    f.mock.lock().unwrap().selection.as_object_mut().unwrap().remove("localHistoryAccount");
+    connect
+        .as_object_mut()
+        .unwrap()
+        .remove("windowsLocalHistoryVersion");
+    f.mock
+        .lock()
+        .unwrap()
+        .selection
+        .as_object_mut()
+        .unwrap()
+        .remove("localHistoryAccount");
     let view = f.action(connect.clone()).await.unwrap();
     let mut poll = json!({"action":"directory-refresh","directoryId":view["directoryId"],
         "windowsChatRefreshVersion":1,"recipient":"会话1","rowKey":"key1","tail":[{"text":"已有消息"}]});
     f.mock.lock().unwrap().receipt = Some(json!({"recipient":"会话1","verified":true,
         "messages":[{"text":"已有消息"},{"text":"新消息"}]}));
-    assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([{"text":"新消息"}]));
-    assert!(f.mock.lock().unwrap().calls.last().unwrap().get("tail").is_none());
+    assert_eq!(
+        f.action(poll.clone()).await.unwrap()["messages"],
+        json!([{"text":"新消息"}])
+    );
+    assert!(f
+        .mock
+        .lock()
+        .unwrap()
+        .calls
+        .last()
+        .unwrap()
+        .get("tail")
+        .is_none());
     f.mock.lock().unwrap().selection["history"] = json!(false);
     let restricted = f.action(connect).await.unwrap();
     assert!(restricted.get("windowsChatRefreshVersion").is_none());
@@ -257,28 +332,37 @@ async fn cached_selection_opens_once_without_overwriting_history_or_changing_rep
     let view = synced(&f).await;
     assert_eq!(view["windowsChatFollowVersion"], 1);
     f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
-    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let saved = f
+        .action(user_action(&view, "directory-read"))
+        .await
+        .unwrap();
     let click = follow(&view);
     let count = f.mock.lock().unwrap().calls.len();
     for (key, bad) in [
-        ("background", json!(true)), ("draftSession", json!("stale")),
-        ("rowKey", json!("key2")), ("windowsChatFollowVersion", json!(2)),
+        ("background", json!(true)),
+        ("draftSession", json!("stale")),
+        ("rowKey", json!("key2")),
+        ("windowsChatFollowVersion", json!(2)),
     ] {
         let mut invalid = click.clone();
         invalid[key] = bad;
         assert!(f.action(invalid).await.is_err());
     }
     assert_eq!(f.mock.lock().unwrap().calls.len(), count);
-    f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[{"text":"屏幕"}]}));
+    f.mock.lock().unwrap().receipt =
+        Some(json!({"verified":true,"recipient":"会话1","messages":[{"text":"屏幕"}]}));
     let result = f.action(click).await.unwrap();
-    assert_eq!(result,json!({"verified":true,"recipient":"会话1"}));
+    assert_eq!(result, json!({"verified":true,"recipient":"会话1"}));
     let last = f.mock.lock().unwrap().calls.last().unwrap().clone();
-    assert_eq!(last["action"],"read-chat");
+    assert_eq!(last["action"], "read-chat");
     assert!(last.get("includeHistory").is_none() && last.get("includeImagePreviews").is_none());
-    assert!(!f.service.paused("owner","persona","会话1"));
-    let after = f.action(user_action(&view, "read-local-history")).await.unwrap();
-    assert_eq!(after["localSavedAt"],saved["localSavedAt"]);
-    assert_eq!(after["messages"].as_array().unwrap().len(),100);
+    assert!(!f.service.paused("owner", "persona", "会话1"));
+    let after = f
+        .action(user_action(&view, "read-local-history"))
+        .await
+        .unwrap();
+    assert_eq!(after["localSavedAt"], saved["localSavedAt"]);
+    assert_eq!(after["messages"].as_array().unwrap().len(), 100);
 }
 
 #[tokio::test]
@@ -288,25 +372,41 @@ async fn private_reply_after_a_click_waits_for_refresh_and_never_replays_the_old
     let mut connect = native_connect();
     connect["sendGrantVersion"] = json!(1);
     let view = f.action(connect).await.unwrap();
-    let snapshot = |id: i32, text: &str, side: &str| json!({"verified":true,"recipient":"会话1",
-        "transcriptId":[id],"bubbleIds":[[id]],"directions":[side],"questions":[text]});
-    let screen = |s: &Value| json!({"verified":true,"opened":"会话1","rows":{"会话1":{
-        "preview":s["questions"][0],"unread":false}},"snapshot":s});
+    let snapshot = |id: i32, text: &str, side: &str| {
+        json!({"verified":true,"recipient":"会话1",
+        "transcriptId":[id],"bubbleIds":[[id]],"directions":[side],"questions":[text]})
+    };
+    let screen = |s: &Value| {
+        json!({"verified":true,"opened":"会话1","rows":{"会话1":{
+        "preview":s["questions"][0],"unread":false}},"snapshot":s})
+    };
     f.mock.lock().unwrap().private_state = Some(screen(&snapshot(1, "旧问题", "incoming")));
     f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["会话1"],"groups":[],
         "knowledge":["public"],"backgroundDrafts":true,"backgroundSend":true}})).await.unwrap();
-    f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[]}));
+    f.mock.lock().unwrap().receipt =
+        Some(json!({"verified":true,"recipient":"会话1","messages":[]}));
     f.action(follow(&view)).await.unwrap();
-    assert_eq!(f.service.focused_private("owner","persona").as_deref(),Some("会话1"));
-    let never = |_| async { panic!("a switch, duplicate or outgoing message cannot trigger a reply") };
+    assert_eq!(
+        f.service.focused_private("owner", "persona").as_deref(),
+        Some("会话1")
+    );
+    let never =
+        |_| async { panic!("a switch, duplicate or outgoing message cannot trigger a reply") };
     f.mock.lock().unwrap().private_state = Some(screen(&snapshot(2, "旧问题", "incoming")));
-    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
-    f.mock.lock().unwrap().receipt = Some(bubbles(1,100,"limit"));
-    let saved = f.action(user_action(&view,"directory-read")).await.unwrap();
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "会话1", || true, never)
+            .await
+    );
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
+    let saved = f
+        .action(user_action(&view, "directory-read"))
+        .await
+        .unwrap();
     let mut poll = user_action(&view, "directory-refresh");
     poll["localSavedAt"] = saved["localSavedAt"].clone();
     poll["windowsChatRefreshVersion"] = json!(1);
-    let live = snapshot(3,"新问题","incoming");
+    let live = snapshot(3, "新问题", "incoming");
     f.mock.lock().unwrap().private_state = Some(screen(&live));
     f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[
         {"text":"消息100"},{"text":"新问题","direction":"incoming"}]}));
@@ -314,15 +414,26 @@ async fn private_reply_after_a_click_waits_for_refresh_and_never_replays_the_old
     let (begin, ready) = tokio::sync::oneshot::channel();
     let (finish, sent) = tokio::sync::oneshot::channel();
     let service = &f.service;
-    let tick = service.background_tick("owner","persona","会话1",||true,|question|async move {
-        assert_eq!(question,"新问题");
-        begin.send(()).unwrap();
-        entered.await.unwrap();
-        assert!(service.draft_inputs("owner","persona","会话1",true).is_ok());
-        finish.send(()).unwrap();
-        Ok(json!({"status":"draft","text":"答复"}))
-    });
-    let refresh = async { ready.await.unwrap(); f.action(poll).await.unwrap() };
+    let tick = service.background_tick(
+        "owner",
+        "persona",
+        "会话1",
+        || true,
+        |question| async move {
+            assert_eq!(question, "新问题");
+            begin.send(()).unwrap();
+            entered.await.unwrap();
+            assert!(service
+                .draft_inputs("owner", "persona", "会话1", true)
+                .is_ok());
+            finish.send(()).unwrap();
+            Ok(json!({"status":"draft","text":"答复"}))
+        },
+    );
+    let refresh = async {
+        ready.await.unwrap();
+        f.action(poll).await.unwrap()
+    };
     let unlock = async {
         sent.await.unwrap();
         let mut m = f.mock.lock().unwrap();
@@ -330,15 +441,38 @@ async fn private_reply_after_a_click_waits_for_refresh_and_never_replays_the_old
         m.send_receipt = Some(json!({"verified":true,"recipient":"会话1","text":"答复"}));
         release.send(()).unwrap();
     };
-    let (handled, delta, _) = tokio::time::timeout(std::time::Duration::from_secs(8),
-        async {tokio::join!(tick,refresh,unlock)}).await.unwrap();
+    let (handled, delta, _) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(tick, refresh, unlock)
+    })
+    .await
+    .unwrap();
     assert!(handled);
-    assert_eq!(delta["messages"][0]["text"],"新问题");
-    assert_eq!(f.service.view("owner","persona")["backgroundDrafts"]["会话1"]["status"],"sent");
-    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
-    f.mock.lock().unwrap().private_state = Some(screen(&snapshot(4,"本人发送","outgoing")));
-    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
-    assert_eq!(f.mock.lock().unwrap().calls.iter().filter(|p| p["action"]=="send").count(),1);
+    assert_eq!(delta["messages"][0]["text"], "新问题");
+    assert_eq!(
+        f.service.view("owner", "persona")["backgroundDrafts"]["会话1"]["status"],
+        "sent"
+    );
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "会话1", || true, never)
+            .await
+    );
+    f.mock.lock().unwrap().private_state = Some(screen(&snapshot(4, "本人发送", "outgoing")));
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "会话1", || true, never)
+            .await
+    );
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|p| p["action"] == "send")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -350,28 +484,64 @@ async fn followed_group_is_checked_for_new_mentions_without_an_unread_badge() {
     let view = f.action(connect).await.unwrap();
     f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":[],"groups":["会话1"],
         "groupNicknames":{"会话1":"我的昵称"},"backgroundDrafts":true,"backgroundSend":true,"knowledge":["public"]}})).await.unwrap();
-    f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[]}));
+    f.mock.lock().unwrap().receipt =
+        Some(json!({"verified":true,"recipient":"会话1","messages":[]}));
     f.action(follow(&view)).await.unwrap();
-    assert_eq!(f.service.focused_group("owner","persona").as_deref(),Some("会话1"));
+    assert_eq!(
+        f.service.focused_group("owner", "persona").as_deref(),
+        Some("会话1")
+    );
     let never = |_| async { panic!("ordinary or already handled group message") };
     let mut chat = json!({"verified":true,"recipient":"会话1","isGroup":true,"transcriptId":[8],
         "latestSender":"小林","bubbleIds":[[1]],"directions":["incoming"],"questions":["普通群聊"]});
-    f.mock.lock().unwrap().group_notice = Some(json!({"verified":true,"recipient":"会话1","groupOpen":true}));
+    f.mock.lock().unwrap().group_notice =
+        Some(json!({"verified":true,"recipient":"会话1","groupOpen":true}));
     f.mock.lock().unwrap().receipt = Some(chat.clone());
-    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "会话1", || true, never)
+            .await
+    );
     let question = "@我的昵称\u{2005}新问题";
-    chat["bubbleIds"] = json!([[1],[2]]);
-    chat["directions"] = json!(["incoming","incoming"]);
-    chat["questions"] = json!(["普通群聊",question]);
+    chat["bubbleIds"] = json!([[1], [2]]);
+    chat["directions"] = json!(["incoming", "incoming"]);
+    chat["questions"] = json!(["普通群聊", question]);
     f.mock.lock().unwrap().receipt = Some(chat);
-    f.mock.lock().unwrap().send_receipt = Some(json!({"verified":true,"recipient":"会话1","text":"@小林 答复"}));
-    assert!(f.service.background_tick("owner","persona","会话1",||true,|q|async move {
-        assert_eq!(q,question);
-        Ok(json!({"status":"draft","text":"答复"}))
-    }).await);
-    assert_eq!(f.service.view("owner","persona")["backgroundDrafts"]["会话1"]["status"],"sent");
-    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
-    assert_eq!(f.mock.lock().unwrap().calls.iter().filter(|p| p["action"]=="send").count(),1);
+    f.mock.lock().unwrap().send_receipt =
+        Some(json!({"verified":true,"recipient":"会话1","text":"@小林 答复"}));
+    assert!(
+        f.service
+            .background_tick(
+                "owner",
+                "persona",
+                "会话1",
+                || true,
+                |q| async move {
+                    assert_eq!(q, question);
+                    Ok(json!({"status":"draft","text":"答复"}))
+                }
+            )
+            .await
+    );
+    assert_eq!(
+        f.service.view("owner", "persona")["backgroundDrafts"]["会话1"]["status"],
+        "sent"
+    );
+    assert!(
+        !f.service
+            .background_tick("owner", "persona", "会话1", || true, never)
+            .await
+    );
+    assert_eq!(
+        f.mock
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|p| p["action"] == "send")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -448,15 +618,22 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
     let view = synced(&f).await;
     let session = view["draftSession"].as_str().unwrap();
     let mut read = user_action(&view, "directory-read");
-    for flag in ["imagePreviewVersion","windowsChatMediaVersion","windowsAutoMediaVersion",
-                 "windowsImageCacheVersion","windowsImageFetchVersion"] {
+    for flag in [
+        "imagePreviewVersion",
+        "windowsChatMediaVersion",
+        "windowsAutoMediaVersion",
+        "windowsImageCacheVersion",
+        "windowsImageFetchVersion",
+    ] {
         read[flag] = json!(1);
     }
     read["draftSession"] = json!(session);
     let stamp = now_ms();
     let click = |n: i64| {
         let time = stamp + n;
-        let payload = format!("wechat-fetch-images-v1\n{session}\n{time}\nowner\npersona\n会话1\nkey1\nrefresh");
+        let payload = format!(
+            "wechat-fetch-images-v1\n{session}\n{time}\nowner\npersona\n会话1\nkey1\nrefresh"
+        );
         json!({"time":time,"signature":STANDARD.encode(signing.sign(payload.as_bytes()).as_ref())})
     };
     let mut live = bubbles(1, 86, "unverified");
@@ -468,28 +645,38 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
     for n in 0..2 {
         read["imageFetchClick"] = click(n);
         let page = f.action(read.clone()).await.unwrap();
-        assert_eq!(page["localState"],"partial");
-        assert_eq!(page["messages"].as_array().unwrap().len(),86);
+        assert_eq!(page["localState"], "partial");
+        assert_eq!(page["messages"].as_array().unwrap().len(), 86);
         assert!(page["imageFetchTicket"].is_string());
-        assert_eq!(page["history"]["unverifiedReason"],"gap");
+        assert_eq!(page["history"]["unverifiedReason"], "gap");
     }
-    let cached = f.action(user_action(&view,"read-local-history")).await.unwrap();
+    let cached = f
+        .action(user_action(&view, "read-local-history"))
+        .await
+        .unwrap();
     assert!(cached["imageFetchTicket"].is_null() && !cached.to_string().contains("imageKey"));
-    for (n, (field, value)) in [("reason",json!("interrupted")), ("reason",json!("timeout")),
-        ("unverifiedReason",json!("bottom")), ("verifiedImageRange",json!(false))].into_iter().enumerate() {
+    for (n, (field, value)) in [
+        ("reason", json!("interrupted")),
+        ("reason", json!("timeout")),
+        ("unverifiedReason", json!("bottom")),
+        ("verifiedImageRange", json!(false)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut unsafe_page = live.clone();
         unsafe_page["history"][field] = value;
         f.mock.lock().unwrap().receipt = Some(unsafe_page);
-        read["imageFetchClick"] = click(2+n as i64);
+        read["imageFetchClick"] = click(2 + n as i64);
         assert!(f.action(read.clone()).await.unwrap()["imageFetchTicket"].is_null());
     }
-    f.mock.lock().unwrap().receipt = Some(bubbles(1,100,"limit"));
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
     f.action(read.clone()).await.unwrap();
     f.mock.lock().unwrap().receipt = Some(live);
     read["imageFetchClick"] = click(8);
     let retained = f.action(read).await.unwrap();
-    assert_eq!(retained["localRetained"],true);
-    assert_eq!(retained["messages"].as_array().unwrap().len(),100);
+    assert_eq!(retained["localRetained"], true);
+    assert_eq!(retained["messages"].as_array().unwrap().len(), 100);
     assert!(retained["imageFetchTicket"].is_null());
 }
 
@@ -515,7 +702,10 @@ async fn native_local_history_restart_and_explicit_refresh() {
     assert_eq!(retained["localRetained"], true);
     let notice = retained["directoryNotice"].as_str().unwrap();
     assert!(notice.contains("无法继续滚动") && notice.contains("已保留"));
-    assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["action"], "directory");
+    assert_eq!(
+        f.mock.lock().unwrap().calls.last().unwrap()["action"],
+        "directory"
+    );
     assert_eq!(retained["directoryRows"].as_array().unwrap().len(), 65);
     assert_eq!(
         retained["localHistory"]["savedAt"],

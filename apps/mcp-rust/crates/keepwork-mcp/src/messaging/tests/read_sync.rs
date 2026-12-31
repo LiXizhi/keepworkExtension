@@ -218,10 +218,9 @@ async fn read_position_failure_does_not_undo_independent_local_ack_or_read_other
             )
             .await;
         assert_eq!(fixture.service.lock().inbox["binding"].to_json(), before);
-        assert!(fixture.service.lock().inbox["binding"]
+        assert!(!fixture.service.lock().inbox["binding"]
             .read
-            .get("different")
-            .is_none());
+            .contains_key("different"));
     }
 }
 

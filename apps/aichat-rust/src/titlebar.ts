@@ -84,12 +84,8 @@ button{
   cursor: pointer;
   -webkit-app-region:no-drag;
 }
-button:hover,button[aria-expanded="true"]{
+button:hover,button:focus-visible,button[aria-expanded="true"]{
   background:var(--chrome-hover,#e2e6ef);
-}
-button:focus-visible{
-  outline:2px solid #395cda;
-  outline-offset:-2px;
 }
 .title{
   font-weight:600;

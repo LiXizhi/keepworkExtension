@@ -2,6 +2,7 @@
 
 use super::*;
 use super::{store::*, util::*};
+use axum::http::HeaderValue;
 #[path = "auto_reply.rs"]
 pub(crate) mod auto_reply;
 
@@ -85,7 +86,9 @@ pub(crate) async fn handle_inner(
         }
         ("GET", Some(id), Some("wecom-cli")) => {
             store.require(&store.lock(), &owner, id)?;
-            Ok(ok_json(&store.wecom.action(store, &owner, id, &Value::Null).await?))
+            Ok(ok_json(
+                &store.wecom.action(store, &owner, id, &Value::Null).await?,
+            ))
         }
         ("GET", Some(id), Some("wechat")) => {
             store.read(&owner, id, i64::MAX)?;
@@ -132,15 +135,41 @@ pub(crate) async fn handle_inner(
                 .map(|view| ok_json(&view))
                 .map_err(|error| error.into_persona_error())
         }
+        ("POST", Some(id), Some("inbox-file-preview")) => {
+            store.require(&store.lock(), &owner, id)?;
+            let (mime, bytes) = state
+                .messaging
+                .inbox_file_preview(
+                    &owner,
+                    id,
+                    input["binding"].as_str().unwrap_or(""),
+                    input["conversation"].as_str().unwrap_or(""),
+                    input["messageId"].as_str().unwrap_or(""),
+                )
+                .await
+                .map_err(|error| error.into_persona_error())?;
+            let mut response = Response::new(Body::from(bytes));
+            let headers = response.headers_mut();
+            headers.insert("content-type", HeaderValue::from_static(mime));
+            headers.insert("cache-control", HeaderValue::from_static("no-store"));
+            headers.insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
+            Ok(response)
+        }
         #[cfg(target_os = "macos")]
         ("POST", Some(id), Some("wechat-screenshot")) => {
             store.require(&store.lock(), &owner, id)?;
             if input["version"] != 1 || !wechat_native::available() {
                 return Err(PersonaError::unsupported("当前助手不支持本机截图识别"));
             }
-            let png = input["png"].as_str().filter(|s| !s.is_empty() && s.len() <= 7_000_000)
+            let png = input["png"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 7_000_000)
                 .ok_or_else(|| PersonaError::bad("请选择较小的聊天截图。"))?;
-            let result = wechat_native::request(json!({"action":"recognize-screenshot","png":png})).await?;
+            let result =
+                wechat_native::request(json!({"action":"recognize-screenshot","png":png})).await?;
             store.require(&store.lock(), &owner, id)?;
             Ok(ok_json(&result))
         }
@@ -403,9 +432,10 @@ async fn post_action_inner(
         "wechat" => {
             #[cfg(windows)]
             if input["action"] == "request-local-unbind" {
-                let (view, previous) = store.wechat.request_local_unbind(owner, id, || {
-                    store.contains_persona(owner, id)
-                }).await?;
+                let (view, previous) = store
+                    .wechat
+                    .request_local_unbind(owner, id, || store.contains_persona(owner, id))
+                    .await?;
                 store.notify(&previous);
                 if previous != owner {
                     store.notify(owner);
@@ -424,9 +454,11 @@ async fn post_action_inner(
                 .wechat
                 .request(owner, id, input, || store.contains_persona(owner, id))
                 .await?;
-            if input["action"] == "directory-mark-read" || (input["action"] != "read-local-history" && !input["action"]
-                .as_str()
-                .is_some_and(|a| a.starts_with("directory-")))
+            if input["action"] == "directory-mark-read"
+                || (input["action"] != "read-local-history"
+                    && !input["action"]
+                        .as_str()
+                        .is_some_and(|a| a.starts_with("directory-")))
             {
                 store.notify(owner);
             }

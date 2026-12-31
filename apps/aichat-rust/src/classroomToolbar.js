@@ -14,7 +14,6 @@ export function mountClassroomToolbar({ host, right, shadow, invoke, bluetoothSu
       width: 16px; height: 16px; fill: none; stroke: currentColor;
       stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
     }
-    .classroom-tools button:focus-visible { outline: 2px solid #395cda; outline-offset: -2px; }
     .classroom-tools [data-device] svg { opacity: .62; }
     .classroom-tools [data-locked] svg { opacity: .62; }
     .classroom-tools [data-state="connected"] svg { color: #25834f; opacity: 1; }

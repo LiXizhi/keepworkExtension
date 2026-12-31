@@ -1,5 +1,6 @@
 export interface DesktopCapabilities {
   markdownExportVersion?: 1;
+  readonly videoSaveVersion?: 1;
   readonly browserSurfaceVersion?: 1;
   readonly browserSurfaceViewportVersion?: 1;
   readonly browserSurfaceScaleVersion?: 1;
@@ -225,6 +226,7 @@ export interface AIChatDesktopBridge {
   roots(): Promise<RootGrant[]>;
   pickFolder(): Promise<RootGrant | null>;
   saveMarkdownExport?(fileName: string, base64url: string): Promise<boolean>;
+  saveVideo?(fileName: string, bytes: ArrayBuffer): Promise<boolean>;
   defaultBrainFolder(prepare?: boolean, location?: "desktop"): Promise<BrainFolderResult>;
   revokeFolder(rootId: string): Promise<boolean>;
   file(op: string, args?: Record<string, unknown>): Promise<unknown>;

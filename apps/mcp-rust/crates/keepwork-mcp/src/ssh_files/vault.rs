@@ -1,43 +1,29 @@
-//! OS credential store for direct SSH logins. Account names are opaque and
+//! Local credential store for direct SSH logins. Account names are opaque and
 //! target-bound. Never pass passwords to a command line, log or config file.
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
 use zeroize::Zeroizing;
 
 pub(super) const SUPPORTED: bool = cfg!(any(target_os = "macos", windows, test));
+pub(super) const FORMAT: &str = if cfg!(target_os = "macos") {
+    "p2"
+} else {
+    "p1"
+};
 pub(super) const UNAVAILABLE: &str = "ssh-password-unavailable";
 pub(super) const UNSUPPORTED: &str = "ssh-password-unsupported";
 pub(super) type Secret = Zeroizing<String>;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(super) use memory::{delete, get, set};
-#[cfg(not(test))]
+#[cfg(target_os = "macos")]
+pub(super) use native::store_path;
+#[cfg(any(target_os = "macos", not(test)))]
 pub(super) use native::{delete, get, set};
 
 #[cfg(target_os = "macos")]
-mod native {
-    use super::*;
-    use security_framework::passwords::{
-        delete_generic_password, get_generic_password, set_generic_password,
-    };
-
-    const SERVICE: &str = "Keepwork SSH";
-
-    pub(crate) fn set(key: &str, password: &str) -> Result<(), String> {
-        set_generic_password(SERVICE, key, password.as_bytes()).map_err(|_| UNAVAILABLE.into())
-    }
-
-    pub(crate) fn get(key: &str) -> Option<Secret> {
-        let data = Zeroizing::new(get_generic_password(SERVICE, key).ok()?);
-        Some(Secret::new(std::str::from_utf8(&data).ok()?.into()))
-    }
-
-    pub(crate) fn delete(key: &str) -> Result<(), String> {
-        match delete_generic_password(SERVICE, key) {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == -25300 => Ok(()), // errSecItemNotFound
-            Err(_) => Err(UNAVAILABLE.into()),
-        }
-    }
-}
+#[path = "vault_file.rs"]
+mod native;
 
 #[cfg(windows)]
 mod native {
@@ -56,7 +42,7 @@ mod native {
             .collect()
     }
 
-    pub(crate) fn set(key: &str, password: &str) -> Result<(), String> {
+    pub(crate) fn set(_: &Path, key: &str, password: &str) -> Result<(), String> {
         let mut name = target(key);
         let mut user: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
         let mut data = Zeroizing::new(password.encode_utf16().collect::<Vec<_>>());
@@ -77,7 +63,7 @@ mod native {
         Ok(())
     }
 
-    pub(crate) fn get(key: &str) -> Option<Secret> {
+    pub(crate) fn get(_: &Path, key: &str) -> Option<Secret> {
         let mut found = std::ptr::null_mut();
         // CredReadW owns the result and nested buffers until CredFree.
         unsafe {
@@ -108,7 +94,7 @@ mod native {
         }
     }
 
-    pub(crate) fn delete(key: &str) -> Result<(), String> {
+    pub(crate) fn delete(_: &Path, key: &str) -> Result<(), String> {
         let name = target(key);
         unsafe {
             if CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) == 0
@@ -124,50 +110,51 @@ mod native {
 #[cfg(not(any(target_os = "macos", windows, test)))]
 mod native {
     use super::*;
-    pub(crate) fn set(_: &str, _: &str) -> Result<(), String> {
+    pub(crate) fn set(_: &Path, _: &str, _: &str) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
-    pub(crate) fn get(_: &str) -> Option<Secret> {
+    pub(crate) fn get(_: &Path, _: &str) -> Option<Secret> {
         None
     }
-    pub(crate) fn delete(_: &str) -> Result<(), String> {
+    pub(crate) fn delete(_: &Path, _: &str) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod memory {
     use super::*;
     use std::{collections::BTreeMap, sync::Mutex};
     static ITEMS: Mutex<BTreeMap<String, Secret>> = Mutex::new(BTreeMap::new());
 
-    pub(crate) fn set(key: &str, password: &str) -> Result<(), String> {
+    pub(crate) fn set(_: &Path, key: &str, password: &str) -> Result<(), String> {
         ITEMS
             .lock()
             .unwrap()
             .insert(key.into(), Secret::new(password.into()));
         Ok(())
     }
-    pub(crate) fn get(key: &str) -> Option<Secret> {
+    pub(crate) fn get(_: &Path, key: &str) -> Option<Secret> {
         ITEMS.lock().unwrap().get(key).cloned()
     }
-    pub(crate) fn delete(key: &str) -> Result<(), String> {
+    pub(crate) fn delete(_: &Path, key: &str) -> Result<(), String> {
         ITEMS.lock().unwrap().remove(key);
         Ok(())
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(all(test, windows))]
 #[test]
 #[ignore = "uses a disposable, randomly named system credential"]
 fn native_credential_roundtrip() {
     let key = format!("fixture-{}", uuid::Uuid::new_v4());
     let value = format!(" 测试 {} ", uuid::Uuid::new_v4());
-    assert!(native::get(&key).is_none());
-    native::set(&key, &value).unwrap();
-    let read = native::get(&key);
-    native::delete(&key).unwrap();
+    let home = Path::new("");
+    assert!(native::get(home, &key).is_none());
+    native::set(home, &key, &value).unwrap();
+    let read = native::get(home, &key);
+    native::delete(home, &key).unwrap();
     assert!(read.is_some_and(|s| *s == value));
-    assert!(native::get(&key).is_none());
-    native::delete(&key).unwrap();
+    assert!(native::get(home, &key).is_none());
+    native::delete(home, &key).unwrap();
 }

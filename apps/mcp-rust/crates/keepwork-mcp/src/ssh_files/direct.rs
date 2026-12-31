@@ -1,6 +1,7 @@
 //! Direct sessions belong to the local user only. Never expose these actions
 //! through the restricted team/relay RPC.
 use super::askpass::Questions;
+use super::chat::{Chat, Harness, Target};
 use super::client::{account, arguments, ssh_binary, Profile, Transport};
 use super::password::Login;
 use super::sftp::Sftp;
@@ -79,6 +80,14 @@ enum Direct {
 )]
 enum Operation {
     Connect,
+    ChatConnect {
+        harness: Harness,
+        thread_id: String,
+        cwd: String,
+    },
+    ChatSend {
+        text: String,
+    },
     Answer {
         prompt_id: String,
         answer: String,
@@ -100,6 +109,12 @@ enum Operation {
         data: String,
     },
     Close,
+}
+
+impl Operation {
+    fn opens_channel(&self) -> bool {
+        matches!(self, Self::Connect | Self::ChatConnect { .. })
+    }
 }
 
 // Server-supplied keyboard-interactive prompts can mimic password prompts.
@@ -175,7 +190,7 @@ pub(super) async fn dispatch(state: &AppState, origin: &str, body: Value) -> Res
         direct,
         Direct::Terminal { .. }
             | Direct::Sftp {
-                operation: Operation::Connect,
+                operation: Operation::Connect | Operation::ChatConnect { .. },
                 ..
             }
     ) && !profile.identity_file.is_empty()
@@ -214,10 +229,13 @@ pub(super) async fn dispatch(state: &AppState, origin: &str, body: Value) -> Res
             }
             #[cfg(any(not(any(target_vendor = "win7", feature = "win7-compat")), windows))]
             {
+                let use_saved_password =
+                    use_saved_password && !super::password::retired_keychain_password(&profile);
                 let login = if use_saved_password {
                     let helper = std::env::current_exe().map_err(|_| LOGIN_FAILED)?;
+                    let login = Login::for_profile(&manager.home, &profile)?;
                     Some(
-                        super::TerminalLogin::start(&helper, Login::for_profile(&profile)?)
+                        super::TerminalLogin::start(&helper, login)
                             .await
                             .map_err(|_| LOGIN_FAILED)?,
                     )
@@ -269,18 +287,44 @@ pub(super) async fn dispatch(state: &AppState, origin: &str, body: Value) -> Res
             use_saved_password,
             ..
         } => {
-            let launch = if matches!(operation, Operation::Connect) {
+            let launch = if operation.opens_channel() {
+                let use_saved_password =
+                    use_saved_password && !super::password::retired_keychain_password(&profile);
                 let mut command = Command::new(binary);
+                let chat = match &operation {
+                    Operation::ChatConnect {
+                        harness,
+                        thread_id,
+                        cwd,
+                    } => {
+                        let target = Target {
+                            harness: *harness,
+                            thread_id: thread_id.clone(),
+                            cwd: cwd.clone(),
+                        };
+                        target.validate()?;
+                        Some(target)
+                    }
+                    _ => None,
+                };
                 command.args(direct_arguments(
                     &profile,
-                    Transport::Sftp,
+                    if chat.is_some() {
+                        Transport::Chat
+                    } else {
+                        Transport::Sftp
+                    },
                     use_saved_password,
                 ));
+                if let Some(target) = &chat {
+                    command.arg(target.command());
+                }
                 Some(SftpLaunch {
                     command,
+                    chat,
                     helper: std::env::current_exe().map_err(|_| LOGIN_FAILED)?,
                     login: use_saved_password
-                        .then(|| Login::for_profile(&profile))
+                        .then(|| Login::for_profile(&manager.home, &profile))
                         .transpose()?,
                 })
             } else if use_saved_password {
@@ -305,6 +349,7 @@ struct Slot {
     owner: String,
     profile: String,
     revision: String,
+    chat_thread: Option<String>,
     send: mpsc::Sender<Message>,
     // Removing a profile or closing a dialog also cancels in-flight I/O.
     _cancel: oneshot::Sender<()>,
@@ -314,6 +359,7 @@ type Message = (Operation, Reply);
 
 struct SftpLaunch {
     command: Command,
+    chat: Option<Target>,
     helper: std::path::PathBuf,
     login: Option<Login>,
 }
@@ -336,7 +382,7 @@ impl Sessions {
         {
             let mut slots = self.0.lock().unwrap();
             slots.retain(|_, s| !s.send.is_closed());
-            if matches!(operation, Operation::Connect) {
+            if operation.opens_channel() {
                 if id.is_some() {
                     return Err(INVALID.into());
                 }
@@ -347,6 +393,16 @@ impl Sessions {
                 let (tx, mut rx) = mpsc::channel(1);
                 let (cancel, stop) = oneshot::channel();
                 let launch = launch.ok_or(INVALID)?;
+                let chat_thread = launch.chat.as_ref().map(|target| target.thread_id.clone());
+                if chat_thread.as_ref().is_some_and(|thread| {
+                    slots.values().any(|slot| {
+                        slot.owner == p.owner
+                            && slot.profile == p.id
+                            && slot.chat_thread.as_ref() == Some(thread)
+                    })
+                }) {
+                    return Err("session-busy".into());
+                }
                 tokio::spawn(async move {
                     tokio::select! {
                         biased;
@@ -361,6 +417,7 @@ impl Sessions {
                         profile: p.id.clone(),
                         owner: p.owner.clone(),
                         revision: p.revision.clone(),
+                        chat_thread,
                         send: tx,
                         _cancel: cancel,
                     },
@@ -376,6 +433,9 @@ impl Sessions {
                             && s.revision == p.revision
                     })
                     .ok_or(LOST)?;
+                if matches!(operation, Operation::ChatSend { .. }) && slot.chat_thread.is_none() {
+                    return Err(INVALID.into());
+                }
                 if matches!(operation, Operation::Close) {
                     slots.remove(&session_id);
                     return Ok(json!({}));
@@ -392,7 +452,7 @@ impl Sessions {
 async fn session(launch: SftpLaunch, rx: &mut mpsc::Receiver<Message>, first: Reply) {
     let mut reply = Some(first);
     let opened = login(launch, rx, &mut reply).await;
-    let (mut sftp, _child) = match opened {
+    let (channel, mut child) = match opened {
         Ok(value) => value,
         Err(e) => {
             if let Some(send) = reply {
@@ -401,10 +461,37 @@ async fn session(launch: SftpLaunch, rx: &mut mpsc::Receiver<Message>, first: Re
             return;
         }
     };
+    let mut sftp = match channel {
+        Channel::Chat(chat) => {
+            if reply
+                .take()
+                .unwrap()
+                .send(Ok(json!({"ready":true})))
+                .is_err()
+            {
+                return;
+            }
+            if let Ok(Some((op, send))) = timeout(Duration::from_secs(30), rx.recv()).await {
+                let response = match op {
+                    Operation::ChatSend { text } => {
+                        timeout(Duration::from_secs(180), chat.send(&mut child, text))
+                            .await
+                            .unwrap_or_else(|_| Err("outcome-unknown".into()))
+                    }
+                    _ => Err(INVALID.into()),
+                };
+                let _ = send.send(response);
+            }
+            return;
+        }
+        Channel::Sftp(sftp) => sftp,
+    };
     if reply
         .take()
         .unwrap()
-        .send(Ok(json!({"home":sftp.home(),"readWindowVersion":1})))
+        .send(Ok(
+            json!({"home":sftp.home(),"readWindowVersion":1,"chatVersion":1}),
+        ))
         .is_err()
     {
         return;
@@ -424,13 +511,19 @@ async fn session(launch: SftpLaunch, rx: &mut mpsc::Receiver<Message>, first: Re
     }
 }
 
+enum Channel {
+    Sftp(Sftp),
+    Chat(Chat),
+}
+
 async fn login(
     launch: SftpLaunch,
     rx: &mut mpsc::Receiver<Message>,
     reply: &mut Option<Reply>,
-) -> Result<(Sftp, tokio::process::Child)> {
+) -> Result<(Channel, tokio::process::Child)> {
     let SftpLaunch {
         mut command,
+        chat,
         helper,
         mut login,
     } = launch;
@@ -445,14 +538,23 @@ async fn login(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| LOGIN_FAILED)?;
-    let ready = Sftp::connect(
-        child.stdin.take().ok_or(LOST)?,
-        child.stdout.take().ok_or(LOST)?,
-    );
+    let input = child.stdin.take().ok_or(LOST)?;
+    let output = child.stdout.take().ok_or(LOST)?;
+    let ready = async {
+        match chat {
+            Some(target) => Chat::connect(target, input, output)
+                .await
+                .map(Channel::Chat),
+            None => Sftp::connect(input, output)
+                .await
+                .map(Channel::Sftp)
+                .map_err(|_| LOGIN_FAILED.into()),
+        }
+    };
     tokio::pin!(ready);
     loop {
         let prompt = tokio::select! {
-            result = &mut ready => return Ok((result.map_err(|_| LOGIN_FAILED)?, child)),
+            result = &mut ready => return Ok((result?, child)),
             question = questions.next(&mut login) => question.map_err(|_| LOGIN_FAILED)?,
             _ = tokio::time::sleep(Duration::from_secs(20)) => return Err(TIMEOUT.into()),
         };
@@ -693,6 +795,7 @@ mod tests {
                         Operation::Connect,
                         Some(SftpLaunch {
                             command,
+                            chat: None,
                             helper: self.helper.clone(),
                             login,
                         }),
@@ -724,7 +827,7 @@ mod tests {
                     .await
                     .unwrap();
                 f.profile = serde_json::from_value(result["profile"].clone()).unwrap();
-                let login = || Login::for_profile(&f.profile).unwrap();
+                let login = || Login::for_profile(&manager.home, &f.profile).unwrap();
                 let sftp = f.sftp("known_hosts", false, Some(login())).await.unwrap();
                 let sid = sftp["sessionId"].as_str().unwrap();
                 if wrong {

@@ -19,6 +19,7 @@ test("window.aichatDesktop v1 bridge and shared custom titlebar contracts are pr
     assert.match(src, /Object\.freeze/);
     for (const cap of [
       "files: true",
+      "videoSaveVersion: 1",
       "terminal: true",
       "defaultBrainFolder: true",
       "gitSetup: true",
@@ -36,6 +37,7 @@ test("window.aichatDesktop v1 bridge and shared custom titlebar contracts are pr
       "installGit",
       "roots",
       "pickFolder",
+      "saveVideo",
       "defaultBrainFolder",
       "revokeFolder",
       "file",
@@ -57,6 +59,25 @@ test("window.aichatDesktop v1 bridge and shared custom titlebar contracts are pr
     assert.ok(src.includes("height:34px") || src.includes("height: 34px"));
     assert.ok(src.includes("calc(100vh - 34px) !important"));
   }
+});
+
+test("the desktop video save bridge preserves binary data, Unicode names and cancellation", async () => {
+  const { renderer } = require("./helpers/desktop-renderer.cjs");
+  const { window } = renderer("rust-init-script", "darwin");
+  const bytes = Uint8Array.of(0, 1, 128, 255).buffer;
+  const name = "演示 + 1.MP4";
+  let saves = 0;
+  window.__TAURI_INTERNALS__.invoke = async (command, payload, options) => {
+    assert.equal(command, "desktop_save_video");
+    assert.equal(payload, bytes);
+    assert.equal(options.headers["x-video-size"], "4");
+    assert.equal(Buffer.from(options.headers["x-video-name"], "base64").toString(), name);
+    saves++;
+    return false;
+  };
+  assert.equal(window.aichatDesktop.capabilities.videoSaveVersion, 1);
+  assert.equal(await window.aichatDesktop.saveVideo(name, bytes), false);
+  assert.equal(saves, 1);
 });
 
 test("desktop menu protocol matches aichat-desktop page/host command routing", () => {

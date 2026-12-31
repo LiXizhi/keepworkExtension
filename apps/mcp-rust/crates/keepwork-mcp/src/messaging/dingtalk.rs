@@ -1016,14 +1016,21 @@ pub(crate) async fn dingtalk_send(
             result => result?,
         };
         if parts.len() == 1 {
-            let (task, mut remote, _) = super::image_reply::receipt_ids(
-                &receipt, &target.conversation, false, 0, false,
-            );
+            let (task, mut remote, _) =
+                super::image_reply::receipt_ids(&receipt, &target.conversation, false, 0, false);
             if !auto_reply && remote.is_none() {
-                if let Some(task) = task.filter(|t| !t.starts_with('-') && super::dingtalk_quote::valid_id(t)) {
+                if let Some(task) =
+                    task.filter(|t| !t.starts_with('-') && super::dingtalk_quote::valid_id(t))
+                {
                     remote = super::image_reply::task_message_id(
-                        root, profile, &task, &target.conversation, target.kind == "direct",
-                    ).await.map(|(id, _)| id);
+                        root,
+                        profile,
+                        &task,
+                        &target.conversation,
+                        target.kind == "direct",
+                    )
+                    .await
+                    .map(|(id, _)| id);
                 }
             }
             return Ok(remote.filter(|id| id != &target.id));
