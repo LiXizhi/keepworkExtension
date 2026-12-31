@@ -1245,8 +1245,21 @@ function Read-WxOpenChat($packet) {
         if ($last -cmatch '\A([^\r\n]+)\r?\n引用 [^\r\n]{1,128} 的消息 : \S') {
             $last=$Matches[1].Trim()
         }
-        if ($last -and ($row.preview -ceq $last -or
-                $row.preview.EndsWith(': '+$last,[StringComparison]::Ordinal))) {
+        $matchesPreview=$row.preview -ceq $last -or $row.preview.EndsWith(': '+$last,[StringComparison]::Ordinal)
+        # Qt elides long text in the session list, including URLs cut mid-escape.
+        # Only use a long, unique prefix for display. Keep the complete bubble.
+        if (!$matchesPreview -and $page.rows[-1].kind -ceq 'mmui::ChatTextItemView' -and
+            $row.preview.EndsWith('…',[StringComparison]::Ordinal)) {
+            $prefix=$row.preview.Substring(0,$row.preview.Length-1)
+            $sep=$prefix.IndexOf(': ',[StringComparison]::Ordinal)
+            if ($sep -gt 0 -and $sep -le 128 -and !$last.StartsWith($prefix,[StringComparison]::Ordinal)) {
+                $prefix=$prefix.Substring($sep+2)
+            }
+            $matchesPreview=$prefix.Length -ge 128 -and $last.Length -gt $prefix.Length -and
+                $last.StartsWith($prefix,[StringComparison]::Ordinal) -and
+                @($messages | Where-Object { $_.text.Trim().StartsWith($prefix,[StringComparison]::Ordinal) }).Count -eq 1
+        }
+        if ($last -and $matchesPreview) {
             $current=Get-WxOpenRow $packet $target
             if ($current -and $current.key -ceq $row.key -and $current.preview -ceq $row.preview -and
                 $current.time -ceq $row.time) {

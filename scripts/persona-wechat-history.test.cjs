@@ -49,6 +49,18 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
         assert.equal(cases.changedPeek, 'chat-changed');
         assert.equal(cases.deniedPeek, 'chat-permission');
     });
+    await t.test('a truncated session preview must uniquely match the complete last bubble', () => {
+        for (const peek of [cases.longGroupPeek, cases.longDirectPeek]) {
+            assert.equal(peek.latestVerified, true);
+            assert.equal(peek.latestTime, '21:37');
+            assert.equal(peek.messages.at(-1).text, 'https://example.invalid/path?q='+'a'.repeat(230));
+        }
+        for (const peek of [cases.missingEllipsisPeek, cases.shortPrefixPeek,
+            cases.mismatchedPrefixPeek, cases.repeatedPrefixPeek]) {
+            assert.equal(peek.latestVerified, undefined);
+            assert.equal(peek.latestTime, undefined);
+        }
+    });
     function messages(row, reason, visibleCount) {
         assert.equal(row.error, null, JSON.stringify(row));
         assert.equal(row.value.verified, true);
