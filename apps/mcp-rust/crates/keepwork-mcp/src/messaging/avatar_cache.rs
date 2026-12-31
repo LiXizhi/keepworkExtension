@@ -27,12 +27,14 @@ fn valid_key(key: &str) -> bool {
 fn directory(home: &Path, create: bool) -> Option<std::path::PathBuf> {
     let path = home.join(DIRECTORY);
     if create && !path.exists() {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         if let Err(error) = builder.create(&path) {
             if error.kind() != std::io::ErrorKind::AlreadyExists {
                 return None;

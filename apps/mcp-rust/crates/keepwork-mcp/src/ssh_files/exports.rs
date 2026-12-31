@@ -1,11 +1,21 @@
 //! Owner-created, per-key OpenSSH forced-command policies. No sshd configuration
 //! or authorized_keys is modified automatically.
-use super::{error, identifier, now};
+use super::error;
+#[cfg(unix)]
+use super::{identifier, now};
+#[cfg(any(unix, test))]
 use base64::Engine;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use serde::Deserialize;
+use serde::Serialize;
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
+#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Export {
@@ -17,9 +27,11 @@ struct Export {
     expires_at: i64,
     public_key: String,
 }
+#[cfg(any(unix, test))]
 fn quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
+#[cfg(any(unix, test))]
 pub(super) fn public_key(raw: &str) -> Result<String, String> {
     if raw.len() > 512 || raw.chars().any(char::is_control) {
         return Err(error());
@@ -72,10 +84,12 @@ pub(super) fn write(home: &Path, path: &Path, value: &impl Serialize) -> Result<
     }
     Ok(())
 }
+#[cfg(unix)]
 fn metadata_path(home: &Path, id: &str) -> Result<PathBuf, String> {
     uuid::Uuid::parse_str(id).map_err(|_| error())?;
     Ok(home.join(format!("export-{id}.meta.json")))
 }
+#[cfg(unix)]
 fn load(home: &Path, id: &str, owner: &str) -> Result<Export, String> {
     let path = metadata_path(home, id)?;
     let info = std::fs::symlink_metadata(&path).map_err(|_| error())?;
@@ -89,6 +103,7 @@ fn load(home: &Path, id: &str, owner: &str) -> Result<Export, String> {
     }
     Ok(export)
 }
+#[cfg(unix)]
 fn view(home: &Path, export: &Export) -> Result<Value, String> {
     let binary = std::env::current_exe().map_err(|_| error())?;
     let policy = home.join(format!("export-{}.json", export.id));
@@ -107,7 +122,7 @@ pub(super) fn execute(home: &Path, owner: &str, body: &Value) -> Result<Value, S
     #[cfg(not(unix))]
     {
         let _ = (home, owner, body);
-        return Err("ssh-file-export-requires-posix".into());
+        Err("ssh-file-export-requires-posix".into())
     }
     #[cfg(unix)]
     {

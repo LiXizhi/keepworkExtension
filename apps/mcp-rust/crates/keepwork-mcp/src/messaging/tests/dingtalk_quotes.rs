@@ -154,45 +154,46 @@ fn ding_persona_signatures_preserve_identity_and_ignore_echoes() {
 async fn ding_delayed_owner_messages_keep_each_direct_contact() {
     let f = LifecycleFixture::new();
     let svc = &f.service;
-    let mut inner = svc.lock();
-    let run = inner.runs.get_mut("binding").unwrap();
-    run.self_id = "me".into();
-    run.since = now_ms();
-    run.binding.agent_owner = Some("owner".into());
-    run.binding.agent_id = Some("default-persona".into());
-    for key in ["cid-a", "cid-b", "cid-c"] {
-        let mut peer = message("peer", key, "hello", "direct");
-        peer.sender = format!("peer-{key}");
-        peer.time -= 20_000;
-        let mut row = peer.to_row("in", Some("synced"));
-        row["senderName"] = json!(peer.sender);
-        inner
-            .inbox
-            .entry("binding".into())
-            .or_default()
-            .messages
-            .push(row);
-        let mut own = message(key, key, "same preview", "direct");
-        own.sender = "me".into();
-        own.time -= 10_000;
-        inbox::decide_incoming(&mut inner, "binding", &own, false, false);
-        let cached = inner
-            .inbox
-            .get_mut("binding")
-            .unwrap()
-            .messages
-            .last_mut()
-            .unwrap();
-        assert_eq!(cached["direction"], "out");
-        // Simulate an existing inbox written by the older listener.
-        cached["direction"] = json!("in");
-        cached["senderName"] = json!("owner");
+    {
+        let mut inner = svc.lock();
+        let run = inner.runs.get_mut("binding").unwrap();
+        run.self_id = "me".into();
+        run.since = now_ms();
+        run.binding.agent_owner = Some("owner".into());
+        run.binding.agent_id = Some("default-persona".into());
+        for key in ["cid-a", "cid-b", "cid-c"] {
+            let mut peer = message("peer", key, "hello", "direct");
+            peer.sender = format!("peer-{key}");
+            peer.time -= 20_000;
+            let mut row = peer.to_row("in", Some("synced"));
+            row["senderName"] = json!(peer.sender);
+            inner
+                .inbox
+                .entry("binding".into())
+                .or_default()
+                .messages
+                .push(row);
+            let mut own = message(key, key, "same preview", "direct");
+            own.sender = "me".into();
+            own.time -= 10_000;
+            inbox::decide_incoming(&mut inner, "binding", &own, false, false);
+            let cached = inner
+                .inbox
+                .get_mut("binding")
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap();
+            assert_eq!(cached["direction"], "out");
+            // Simulate an existing inbox written by the older listener.
+            cached["direction"] = json!("in");
+            cached["senderName"] = json!("owner");
+        }
+        svc.repair_ding_direct(&mut inner, "binding", "me");
+        svc.repair_ding_direct(&mut inner, "binding", "me");
+        assert_eq!(inner.inbox["binding"].messages.len(), 6);
+        assert!(inner.runs["binding"].queues.is_empty());
     }
-    svc.repair_ding_direct(&mut inner, "binding", "me");
-    svc.repair_ding_direct(&mut inner, "binding", "me");
-    assert_eq!(inner.inbox["binding"].messages.len(), 6);
-    assert!(inner.runs["binding"].queues.is_empty());
-    drop(inner);
     let view = svc
         .inbox_view("owner", "default-persona", "binding", "", i64::MAX)
         .await

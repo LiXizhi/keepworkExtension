@@ -227,7 +227,7 @@ impl MessagingService {
             .map(|(_, remote)| remote)
             .map_err(|failure| {
                 external_denied = failure.external_draft.is_some();
-                failure.error
+                *failure.error
             })
         } else {
             dingtalk_send(&root, &profile, &message, request_id, text, false, ai_tag).await

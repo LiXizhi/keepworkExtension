@@ -210,7 +210,8 @@ impl PersonaWechat {
         // Reopening a conversation can give every existing bubble a new
         // runtime id. Do not answer the same private tail again on a click.
         let reopened_tail = b.directory.focused_private.as_deref() == Some(name)
-            && !fresh && previous.is_some_and(|old| {
+            && !fresh
+            && previous.is_some_and(|old| {
                 old.transcript_id != s.transcript_id && old.questions.last() == s.questions.last()
             });
         // The list control can be rebuilt while this chat stays open, so a new

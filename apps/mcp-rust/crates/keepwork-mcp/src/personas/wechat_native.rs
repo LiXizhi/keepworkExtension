@@ -29,9 +29,11 @@ pub(super) fn available() -> bool {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAILABLE.get_or_init(windows::probe)
     }
-    #[cfg(target_os="macos")]
-    { mac::available() }
-    #[cfg(not(any(windows,target_os="macos")))]
+    #[cfg(target_os = "macos")]
+    {
+        mac::available()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
@@ -41,7 +43,10 @@ fn uses_ocr(input: &Value) -> bool {
     input["window"]["ocrInboxVersion"] == 1
         || input["offerOcrInbox"] == true
         || (input["action"] == "select" && input["offerLocalHistory"] == true)
-        || matches!(input["action"].as_str(), Some("ocr-identify" | "ocr-search" | "ocr-fallback"))
+        || matches!(
+            input["action"].as_str(),
+            Some("ocr-identify" | "ocr-search" | "ocr-fallback")
+        )
 }
 
 pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
@@ -52,15 +57,17 @@ pub(super) async fn request(input: Value) -> Result<Value, PersonaError> {
     if available() {
         return windows::request(input).await;
     }
-    #[cfg(target_os="macos")]
-    if available() { return mac::request(input).await; }
+    #[cfg(target_os = "macos")]
+    if available() {
+        return mac::request(input).await;
+    }
     Err(PersonaError::unsupported(
         "本机未提供可用的 Windows PowerShell 5.1 和微信窗口组件",
     ))
 }
 
-#[cfg(target_os="macos")]
-#[path="wechat_macos.rs"]
+#[cfg(target_os = "macos")]
+#[path = "wechat_macos.rs"]
 mod mac;
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -201,8 +208,11 @@ try {
     }
 
     fn uia_read_allowed(input: &Value) -> bool {
-        !uses_ocr(input) && matches!(input["action"].as_str(),
-            Some("select" | "read" | "directory" | "read-chat" | "observe-window"))
+        !uses_ocr(input)
+            && matches!(
+                input["action"].as_str(),
+                Some("select" | "read" | "directory" | "read-chat" | "observe-window")
+            )
     }
 
     pub(super) async fn request(mut input: Value) -> Result<Value, PersonaError> {
@@ -216,7 +226,9 @@ try {
         }
         if input["uiaOnly"] == true {
             if !uia_read_allowed(&input) {
-                return Err(PersonaError::unsupported("微信 UIA 只读诊断中，未执行此操作"));
+                return Err(PersonaError::unsupported(
+                    "微信 UIA 只读诊断中，未执行此操作",
+                ));
             }
             if input["action"] == "select" {
                 for key in ["offerSessionSend", "offerTargetDraft", "offerImagePreview"] {
@@ -370,7 +382,11 @@ try {
             "read" | "verify-row" | "open-image" => 18,
             "directory" if input["window"]["unified"] == true => 165,
             "directory" => 125,
-            "read-chat" if bundled && input["includeHistory"] == true && input["background"] != true => 200,
+            "read-chat"
+                if bundled && input["includeHistory"] == true && input["background"] != true =>
+            {
+                200
+            }
             "read-chat" if bundled || input["rowKey"].is_string() => 125,
             "read-chat" => 25,
             "observe-window" | "wake-window" | "open-group-chat" | "restore-group-chat"
@@ -387,7 +403,11 @@ try {
         } else {
             WINDOW_FAILED
         };
-        let script = if action == "confirm-local-unbind" { CONFIRM_UNBIND } else { SCRIPT };
+        let script = if action == "confirm-local-unbind" {
+            CONFIRM_UNBIND
+        } else {
+            SCRIPT
+        };
         let ocr = if bundled {
             // Only the helper chooses the script and model; never deserialize
             // either from a request field supplied by the client.
@@ -458,13 +478,26 @@ try {
         fn uia_diagnostic_never_downgrades_an_ocr_grant_or_dispatches_a_write() {
             for action in ["select", "read", "directory", "read-chat"] {
                 assert!(uia_read_allowed(&json!({"action":action})));
-                assert!(!uia_read_allowed(&json!({"action":action,"window":{"ocrInboxVersion":1}})));
+                assert!(!uia_read_allowed(
+                    &json!({"action":action,"window":{"ocrInboxVersion":1}})
+                ));
             }
-            for action in ["send", "fill-draft", "submit-target-text", "read-visual-chat", "ocr-identify", "other"] {
+            for action in [
+                "send",
+                "fill-draft",
+                "submit-target-text",
+                "read-visual-chat",
+                "ocr-identify",
+                "other",
+            ] {
                 assert!(!uia_read_allowed(&json!({"action":action})));
             }
-            assert!(!uia_read_allowed(&json!({"action":"select","offerOcrInbox":true})));
-            assert!(!uia_read_allowed(&json!({"action":"select","offerLocalHistory":true})));
+            assert!(!uia_read_allowed(
+                &json!({"action":"select","offerOcrInbox":true})
+            ));
+            assert!(!uia_read_allowed(
+                &json!({"action":"select","offerLocalHistory":true})
+            ));
         }
 
         #[test]
@@ -479,10 +512,16 @@ try {
             ] {
                 assert!(uses_ocr(&input));
             }
-            assert!(!uses_ocr(&json!({"action":"read-chat","window":{"chatReadVersion":1}})));
+            assert!(!uses_ocr(
+                &json!({"action":"read-chat","window":{"chatReadVersion":1}})
+            ));
             assert!(!uses_ocr(&json!({"action":"select","offerOcrInbox":false})));
-            assert!(!uses_ocr(&json!({"action":"select","offerLocalHistory":false})));
-            assert!(!uses_ocr(&json!({"action":"read","window":{"localHistoryAccount":"fixture"}})));
+            assert!(!uses_ocr(
+                &json!({"action":"select","offerLocalHistory":false})
+            ));
+            assert!(!uses_ocr(
+                &json!({"action":"read","window":{"localHistoryAccount":"fixture"}})
+            ));
         }
 
         #[cfg(not(any(target_vendor = "win7", feature = "win7-compat")))]
@@ -519,11 +558,15 @@ try {
       lastY=$words[-1].BoundingRect.Y; certainty=$words[-1].Confidence} | ConvertTo-Json -Compress
 } finally { $bitmap.Dispose() }
 "#;
-            let packet = json!({"script":script,"request":{},"ocr":{"script":ocr::SCRIPT,"path":path}});
+            let packet =
+                json!({"script":script,"request":{},"ocr":{"script":ocr::SCRIPT,"path":path}});
             let result = exchange(serde_json::to_vec(&packet).unwrap(), MAX_OUTPUT).await;
             std::fs::remove_dir_all(&base).unwrap();
             let response: Value = serde_json::from_slice(&result.unwrap()).unwrap();
-            assert_eq!(response["lines"], json!(["小明 10:36", "明天上午9点开会", "科技研发群", "微信消息"]));
+            assert_eq!(
+                response["lines"],
+                json!(["小明 10:36", "明天上午9点开会", "科技研发群", "微信消息"])
+            );
             assert!(response["firstX"].as_f64().unwrap() < 30.0);
             assert!(response["clockX"].as_f64().unwrap() > 520.0);
             assert!(response["lastY"].as_f64().unwrap() > 170.0);
@@ -534,13 +577,22 @@ try {
         async fn local_unbind_dialog_only_accepts_the_native_yes_result() {
             // Replace the interactive COM dialog, keeping the real PowerShell transport.
             for answer in [6, 7, -1] {
-                let script = CONFIRM_UNBIND.lines().map(|line| {
-                    if line.starts_with("$answer=") { format!("$answer={answer}") }
-                    else { line.to_owned() }
-                }).collect::<Vec<_>>().join("\n");
+                let script = CONFIRM_UNBIND
+                    .lines()
+                    .map(|line| {
+                        if line.starts_with("$answer=") {
+                            format!("$answer={answer}")
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 assert!(!script.contains(".Popup("));
                 let packet = json!({"script":script,"request":{"approved":true}});
-                let output = exchange(serde_json::to_vec(&packet).unwrap(), MAX_OUTPUT).await.unwrap();
+                let output = exchange(serde_json::to_vec(&packet).unwrap(), MAX_OUTPUT)
+                    .await
+                    .unwrap();
                 let response: Value = serde_json::from_slice(&output).unwrap();
                 assert_eq!(response["value"]["approved"], answer == 6);
             }

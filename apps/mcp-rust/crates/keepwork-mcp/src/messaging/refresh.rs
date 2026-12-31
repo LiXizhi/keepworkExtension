@@ -457,9 +457,11 @@ impl MessagingService {
             super::image_reply::coalesce_image_echoes(messages);
         }
         let stored = inner.inbox.get(id);
-        let (added, enriched) = merge_history(messages, rows.into_iter().filter(|row| {
-            !stored.is_some_and(|b| b.removed_row(row))
-        }));
+        let (added, enriched) = merge_history(
+            messages,
+            rows.into_iter()
+                .filter(|row| !stored.is_some_and(|b| b.removed_row(row))),
+        );
         if !account_wide && added == 0 && !enriched {
             return Ok(0);
         }

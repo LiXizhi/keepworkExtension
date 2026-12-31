@@ -475,16 +475,20 @@ impl Inbox {
     fn refresh_saved_chat(&mut self, input: &Value) -> Result<Value, PersonaError> {
         let index = self.index(input)?;
         let row = &self.roster.rows[index];
-        if input["windowsChatRefreshVersion"] != 1 || input["windowsLocalHistoryVersion"] != 1
-            || !input["localHistoryId"].is_string() || input["lastSeq"] != row.last_seq
-            || row.pending || row.gap || row.history_cleared
+        if input["windowsChatRefreshVersion"] != 1
+            || input["windowsLocalHistoryVersion"] != 1
+            || !input["localHistoryId"].is_string()
+            || input["lastSeq"] != row.last_seq
+            || row.pending
+            || row.gap
+            || row.history_cleared
         {
             return Err(changed());
         }
         let page = self.page(index, 100)?;
-        let mut result = self.db.transaction(|db| {
-            local::refresh(db, &self.grant.scope, input, &page, true)
-        })?;
+        let mut result = self
+            .db
+            .transaction(|db| local::refresh(db, &self.grant.scope, input, &page, true))?;
         if result["lastSeq"] == row.last_seq {
             self.displayed = Some((row.key.clone(), row.last_seq));
             result["wechatCacheRevision"] = json!(self.revision);
@@ -777,7 +781,11 @@ impl PersonaWechat {
             let mut state = self.lock();
             if action == "directory-refresh" {
                 let (_, scope) = self.checked_local(owner, id, input)?;
-                if !state.inbox.as_ref().is_some_and(|b| b.saved_scope() == scope) {
+                if !state
+                    .inbox
+                    .as_ref()
+                    .is_some_and(|b| b.saved_scope() == scope)
+                {
                     return Err(changed());
                 }
             }

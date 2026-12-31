@@ -42,8 +42,7 @@ async fn backend_approval_timeout_cancels_original_prompt_and_expires_the_result
             .await
     });
     let event = receiver.recv().await.unwrap().unwrap();
-    let event: Value =
-        serde_json::from_str(event.split("data: ").nth(1).unwrap().trim()).unwrap();
+    let event: Value = serde_json::from_str(event.split("data: ").nth(1).unwrap().trim()).unwrap();
     assert!(task.await.unwrap().unwrap_err().contains("expired"));
     let cancel = receiver.recv().await.unwrap().unwrap();
     assert!(cancel.starts_with("event: cancel\n"));
@@ -74,8 +73,7 @@ async fn backend_approval_holds_original_file_change_and_invalidates_stale_conse
         "policy",
         "native-cancel",
     ] {
-        let directory =
-            std::env::temp_dir().join(format!("kp-context-gate-{}", Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("kp-context-gate-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let root = directory.canonicalize().unwrap();
         std::fs::write(root.join("file.txt"), "original").unwrap();
@@ -102,8 +100,7 @@ async fn backend_approval_holds_original_file_change_and_invalidates_stale_conse
                 &json!({"operation":"read","path":"file.txt"}),
             )
             .await;
-        let capability = manager.bindings.lock().unwrap()
-            [&("owner".into(), "conversation".into())]
+        let capability = manager.bindings.lock().unwrap()[&("owner".into(), "conversation".into())]
             .capability
             .clone();
         let cloned = Arc::clone(&manager);
@@ -187,8 +184,7 @@ fn context_credentials_and_capabilities_stay_private_and_scoped() {
     assert!(!snapshot.contains("private-git-token"));
     assert!(!snapshot.contains(a["env"][0]["value"].as_str().unwrap()));
     assert_eq!(
-        manager.snapshot("owner-a", "conversation")["workspace"]["spaces"][0]
-            ["backendAvailable"],
+        manager.snapshot("owner-a", "conversation")["workspace"]["spaces"][0]["backendAvailable"],
         false
     );
     assert!(manager.context("unknown-owner", "conversation").is_err());
@@ -214,8 +210,7 @@ async fn page_tool_round_trip_rejects_other_owners_and_stale_generations() {
     let response = manager.stream("owner-a", "conversation", &query()).unwrap();
     let mut stream = response.into_body().into_data_stream();
     assert!(
-        String::from_utf8_lossy(&stream.next().await.unwrap().unwrap())
-            .contains("event: ready")
+        String::from_utf8_lossy(&stream.next().await.unwrap().unwrap()).contains("event: ready")
     );
     let running = Arc::clone(&manager);
     let task = tokio::spawn(async move {
@@ -292,8 +287,7 @@ async fn tool_stream_disconnect_preserves_unknown_mutation_outcomes_without_repl
     let response = manager.stream("owner", "conversation", &query()).unwrap();
     let mut stream = response.into_body().into_data_stream();
     assert!(
-        String::from_utf8_lossy(&stream.next().await.unwrap().unwrap())
-            .contains("event: ready")
+        String::from_utf8_lossy(&stream.next().await.unwrap().unwrap()).contains("event: ready")
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(20), stream.next())
@@ -329,8 +323,7 @@ async fn plan_filters_mutating_tools_and_invalid_calls_never_dispatch() {
 
 #[test]
 fn explicit_readonly_approvals_block_background_writes_and_unknown_web_tools() {
-    let directory =
-        std::env::temp_dir().join(format!("kp-context-approval-{}", Uuid::new_v4()));
+    let directory = std::env::temp_dir().join(format!("kp-context-approval-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
     let root = directory.canonicalize().unwrap();
     std::fs::write(root.join("file.txt"), "original").unwrap();
@@ -462,8 +455,7 @@ fn local_workspace_enforces_grants_read_before_write_and_mode_policy() {
     assert!(!root.join("new.txt").exists());
     #[cfg(unix)]
     {
-        let outside =
-            std::env::temp_dir().join(format!("kp-context-outside-{}", Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("kp-context-outside-{}", Uuid::new_v4()));
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "private").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();

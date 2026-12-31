@@ -237,7 +237,13 @@ async fn macos_ssh_password_files_are_private_from_workspace_endpoints() {
     assert!(store.join("vault.key").is_file());
     std::os::unix::fs::symlink(&store, f.home.join("alias")).unwrap();
     for (method, endpoint, root, path, status) in [
-        ("GET", "file", &f.home, "ssh-files-v1/.passwords/vault.key", 403),
+        (
+            "GET",
+            "file",
+            &f.home,
+            "ssh-files-v1/.passwords/vault.key",
+            403,
+        ),
         ("GET", "file", &f.home, "alias/vault.key", 403),
         ("GET", "file", &store, "vault.key", 403),
         ("PUT", "file", &store, "vault.key", 403),

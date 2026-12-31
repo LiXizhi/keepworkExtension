@@ -675,7 +675,7 @@ impl MessagingService {
             let delivery = if channel == "feishu" {
                 match feishu_send(&root, &profile, &message, &receipt_id, &text, feishu_sender).await {
                     Ok((body, remote)) => Ok((body, remote)),
-                    Err(DeliveryFailure { error, external_draft: None }) => Err(error),
+                    Err(DeliveryFailure { error, external_draft: None }) => Err(*error),
                     Err(DeliveryFailure { error, external_draft: Some(draft) }) => {
                         let mut inner = self.lock();
                         let Some(run) = inner.runs.get_mut(binding_id) else { return };

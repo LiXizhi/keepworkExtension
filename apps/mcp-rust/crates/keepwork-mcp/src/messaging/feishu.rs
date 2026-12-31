@@ -323,13 +323,16 @@ pub(super) const FEISHU_DENIED: &str = "Feishu permission denied (230027)";
 
 // Keep the signed draft local to the delivery path, never in a CLI error/log.
 pub(super) struct DeliveryFailure {
-    pub error: MessageError,
+    pub error: Box<MessageError>,
     pub external_draft: Option<String>,
 }
 
 impl From<MessageError> for DeliveryFailure {
     fn from(error: MessageError) -> Self {
-        Self { error, external_draft: None }
+        Self {
+            error: Box::new(error),
+            external_draft: None,
+        }
     }
 }
 
@@ -366,15 +369,13 @@ pub(super) async fn feishu_send(
             "--format".into(),
             "json".into(),
         ];
-        let receipt = lark_call(&args, root)
-            .await
-            .and_then(|value| {
-                if value["ok"] == false || !value["error"].is_null() {
-                    Err(classify_cli_error(&value.to_string(), "", true))
-                } else {
-                    Ok(value)
-                }
-            });
+        let receipt = lark_call(&args, root).await.and_then(|value| {
+            if value["ok"] == false || !value["error"].is_null() {
+                Err(classify_cli_error(&value.to_string(), "", true))
+            } else {
+                Ok(value)
+            }
+        });
         let receipt = match receipt {
             Ok(value) => value,
             Err(error) => {
@@ -382,10 +383,7 @@ pub(super) async fn feishu_send(
                 // sent. A timeout, parse error or partial delivery is not retryable.
                 let rejected = matches!(
                     error.message.as_str(),
-                    FEISHU_DENIED
-                        | FEISHU_NOT_CONFIGURED
-                        | FEISHU_RATE_LIMIT
-                        | FEISHU_MONTH_LIMIT
+                    FEISHU_DENIED | FEISHU_NOT_CONFIGURED | FEISHU_RATE_LIMIT | FEISHU_MONTH_LIMIT
                 );
                 let mut failure = MessageError::bad(error.message);
                 if index > 0 || !rejected {
@@ -404,7 +402,7 @@ pub(super) async fn feishu_send(
                         Ok(Ok(chat)) if chat["external"] == true
                     );
                 return Err(DeliveryFailure {
-                    error: failure,
+                    error: Box::new(failure),
                     external_draft: external.then_some(text),
                 });
             }
@@ -423,7 +421,8 @@ pub(super) async fn feishu_send(
             return Err(MessageError {
                 code: Some("DELIVERY_UNKNOWN"),
                 ..MessageError::bad("未收到有效的飞书发送回执，请先核对原会话。")
-            }.into());
+            }
+            .into());
         }
         if parts.len() == 1 {
             remote_id = receipt["data"]["message_id"].as_str().map(str::to_owned);
@@ -596,12 +595,16 @@ pub(crate) async fn feishu_group_name(
     profile: &str,
     group: &str,
 ) -> Result<String, MessageError> {
-    feishu_group_metadata(root, profile, group).await?.0
+    feishu_group_metadata(root, profile, group)
+        .await?
+        .0
         .ok_or_else(|| MessageError::bad("Group name unavailable"))
 }
 
 pub(super) async fn feishu_group_metadata(
-    root: &str, profile: &str, group: &str,
+    root: &str,
+    profile: &str,
+    group: &str,
 ) -> Result<(Option<String>, bool), MessageError> {
     feishu_identity_checked(root, profile).await?;
     let chat = feishu_chat_info(root, profile, group).await?;
@@ -628,7 +631,8 @@ async fn feishu_chat_info(root: &str, profile: &str, group: &str) -> Result<Valu
     .await
     .map_err(|error| MessageError::bad(error.message))?;
     let chat = feishu_page(&result);
-    if result["ok"] == false || !result["error"].is_null()
+    if result["ok"] == false
+        || !result["error"].is_null()
         || chat.get("chat_id").is_some_and(|id| id != group)
         || chat["chat_mode"] == "p2p"
     {

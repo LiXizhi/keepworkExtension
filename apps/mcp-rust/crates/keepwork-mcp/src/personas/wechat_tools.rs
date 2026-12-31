@@ -386,7 +386,11 @@ impl Turn {
         };
         let operation = async {
             match self.action {
-                Action::Read => service.read_for_turn(&spec.owner, &spec.id, &recipient, &spec.text).await,
+                Action::Read => {
+                    service
+                        .read_for_turn(&spec.owner, &spec.id, &recipient, &spec.text)
+                        .await
+                }
                 // Only independently parsed, exact owner input can exercise a session send grant.
                 Action::Send => {
                     service

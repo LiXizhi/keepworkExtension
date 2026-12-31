@@ -8,6 +8,11 @@ use super::pet_audio_host::{
 use super::platform::open_in_system_browser;
 use super::sender::{verify_main_sender, verify_pet_sender};
 use super::state::{AppCore, PetBackRoute};
+#[path = "pet_appearance.rs"]
+mod pet_appearance;
+use pet_appearance::set_pet_appearance;
+#[cfg(any(target_os = "macos", windows))]
+pub(super) use pet_appearance::track_bumi_pet;
 #[path = "pet_monitors.rs"]
 mod monitors;
 #[path = "pet_pointer.rs"]
@@ -41,47 +46,6 @@ pub(super) fn broadcast_pet_state(app: &AppHandle, core: &AppCore) {
         sync_reply_keys(app, &snap);
     }
     let _ = app.emit("aichat-desktop:pet-state", &snap);
-}
-
-#[cfg(any(target_os = "macos", windows))]
-pub(super) fn track_bumi_pet(
-    app: &AppHandle,
-    link: &crate::remote_voice::buttons::directions::BumiLink,
-) {
-    let pet = Arc::clone(&app.state::<Arc<AppCore>>().pet);
-    pet.attach_bumi(link);
-    refresh_bumi_pet(app);
-    let app = app.clone();
-    let link = link.clone();
-    tauri::async_runtime::spawn(async move {
-        if pet.wait_for_bumi_disconnect(&link).await {
-            refresh_bumi_pet(&app);
-        }
-    });
-}
-
-#[cfg(any(target_os = "macos", windows))]
-fn refresh_bumi_pet(app: &AppHandle) {
-    // Resolve the latest appearance at delivery time, including rapid reconnects.
-    let handle = app.clone();
-    let _ = super::main_window::run_on_window_thread(app, move || {
-        let core = handle.state::<Arc<AppCore>>();
-        broadcast_pet_appearance(&handle, &core.pet.snapshot());
-    });
-}
-
-fn set_pet_appearance(app: &AppHandle, appearance: &str) {
-    let core = app.state::<Arc<AppCore>>();
-    broadcast_pet_appearance(app, &core.pet.set_appearance(appearance));
-}
-
-fn broadcast_pet_appearance(app: &AppHandle, snapshot: &Value) {
-    let _ = app.emit("aichat-desktop:pet-state", snapshot);
-    broadcast_to_main(
-        app,
-        "pet-appearance",
-        &snapshot["preferences"]["appearance"],
-    );
 }
 
 fn drag_snapshot(pet: &crate::pet::PetController) -> Value {

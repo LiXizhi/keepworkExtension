@@ -155,7 +155,8 @@ impl InboxStore {
     pub(crate) fn from_json(value: &Value) -> InboxStore {
         InboxStore {
             messages: value["messages"].as_array().cloned().unwrap_or_default(),
-            message_actions: serde_json::from_value(value["messageActions"].clone()).unwrap_or_default(),
+            message_actions: serde_json::from_value(value["messageActions"].clone())
+                .unwrap_or_default(),
             paused: value["paused"]
                 .as_array()
                 .map(|rows| {

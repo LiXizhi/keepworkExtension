@@ -17,6 +17,10 @@ fn failed(value: &Value) -> bool {
 }
 
 impl MessagingService {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing inbox request API"
+    )]
     pub async fn inbox_action_request(
         &self,
         owner: &str,

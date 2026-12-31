@@ -229,12 +229,12 @@ async fn start_failures_classify_occupied_and_invalid_identities_without_live_cl
         ),
         (
             "listener-subscription-failure",
-            json!({"identity":{"corp_id":"corp","user_id":"user"}}),
+            json!({"identity":{"corp_id":"corp","user_id":"user","open_dingtalk_id":"oid"}}),
             "error",
         ),
         (
             "listener-transient-failure",
-            json!({"identity":{"corp_id":"corp","user_id":"user"}}),
+            json!({"identity":{"corp_id":"corp","user_id":"user","open_dingtalk_id":"oid"}}),
             "reconnecting",
         ),
         (
