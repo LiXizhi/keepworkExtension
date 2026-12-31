@@ -112,6 +112,7 @@ pub(super) enum Transport {
     Restricted,
     Terminal,
     Sftp,
+    Chat,
 }
 
 pub(super) fn arguments(profile: &Profile, mode: Transport) -> Vec<String> {
@@ -182,7 +183,7 @@ pub(super) fn arguments(profile: &Profile, mode: Transport) -> Vec<String> {
     match mode {
         Transport::Restricted => args.push(COMMAND.into()),
         Transport::Sftp => args.push("sftp".into()),
-        Transport::Terminal => {}
+        Transport::Terminal | Transport::Chat => {}
     }
     args
 }
@@ -333,6 +334,11 @@ pub struct Manager {
     transfers: Mutex<BTreeMap<String, Transfer>>,
 }
 impl Manager {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn password_store_path(&self) -> PathBuf {
+        vault::store_path(&self.home)
+    }
+
     pub fn open(home: PathBuf) -> Self {
         let profiles = read_profiles(&home.join("profiles.json"));
         Self {

@@ -10,13 +10,16 @@
 2. 如果希望本机记住密码，在「SSH 账号密码（选填）」填入远端系统账号的密码，点「保存主机」。可在高级设置中指定私钥路径，留空时使用 OpenSSH 默认密钥或 SSH Agent。展开主机探测会话，或点主机旁的「终端」「文件」时才会连接。
 3. 首次连接时，请通过可信渠道向管理员核对主机指纹后再确认。已记录的指纹发生变化时，连接会被拒绝。终端和 SFTP 均可使用保存的密码。连接时手动输入的密码、私钥口令只用于本次登录。
 
-macOS 使用钥匙串，Windows 使用当前用户在本机的凭据管理器。编辑时密码框始终为空。保留原地址、端口和用户名时，密码留空可保留原值，输入新密码可更新，勾选「清除已保存的密码」可移除。点「保存主机」后生效。修改地址、端口或用户名会移除原密码。断开连接不清除密码，移除主机会一并清除密码。
+macOS 将 SSH 密码加密写入本机文件，Windows 使用当前用户在本机的凭据管理器。升级后，原先使用 macOS 钥匙串的主机可以直接手动登录，也可以编辑主机，重新输入一次 SSH 账号密码并保存，启用文件存储。
+
+编辑时密码框始终为空。保留原地址、端口和用户名时，密码留空可保留原值，输入新密码可更新，勾选「清除已保存的密码」可移除。点「保存主机」后生效。修改地址、端口或用户名会移除原密码。断开连接不清除密码，移除主机会一并清除密码。
 
 凭据库无法访问时，保存会提示失败。登录时如果没有读到凭据或密码错误，可以按 OpenSSH 提示手动输入。需要交互式多因素认证的服务器请留空或清除保存的密码，按提示登录。旧版本或不支持凭据库的平台仍可手动登录。
 
 | 入口 | 远端需要提供 | 可执行的操作 |
 | --- | --- | --- |
-| 主机名或「探测 SSH 会话」 | SFTP v3 子系统 | 只读探测 CLI 日志。远端已登录同一 Keepwork 账号并在线时，可以打开对应设备的完整会话目录。 |
+| 主机名或「探测 SSH 会话」 | SFTP v3 子系统 | 探测当前 SSH 登录用户的 CLI 日志，在主聊天区查看。 |
+| SSH 会话中的「发送」 | SSH exec，使用远端原生 CLI | POSIX 主机上续聊支持的 Codex、Claude Code、CodeBuddy 与 WorkBuddy 文字会话。 |
 | 终端 | 交互式 SSH 登录和 PTY | 以该系统账号执行命令。命令可能修改或删除文件，断开连接无法撤销已执行的操作。 |
 | 文件 | SFTP v3 子系统 | 从账号主目录开始，向上可到 SFTP 的 `/`。按远端权限浏览、预览、下载或上传新文件。单文件上限 8 MiB，上传不覆盖同名文件。 |
 
@@ -96,21 +99,24 @@ Rust `/health` 在系统 OpenSSH 可用时以 `sshFilesApi: "readonly-v1"` 声�
 
 - `sshTerminal: true` 时可用 `direct-terminal` 携带 `cols`、`rows` 在 PTY 直接启动系统 SSH。后续输入、输出、调整窗口和关闭使用同一 Origin 的 `/terminal/sessions/:id` 接口。登录失败不会启动本地命令行。
 - `direct-sftp` 以 `operation.method` 指定 `connect`、`answer`、`list`、`read`、`upload` 或 `close`。SSH 使用标准 SFTP v3 子系统。OpenSSH 通过临时的回环 SSH_ASKPASS 助手获取本次指纹确认或登录口令。确认必须匹配当前会话和问题编号。密码不会写入命令行、环境变量或配置文件。
-- 会话绑定 Origin、机主、配置和修订号。最多四个 SFTP 会话，登录提示等待两分钟，连接后空闲五分钟自动关闭。目录最多列出 4096 项，跳过符号链接和特殊文件。上传按最多 16 KiB 的原始字节分块，收齐后独占创建文件。传输中断可能留下部分新文件，请检查远端后再操作。
+- 会话绑定 Origin、机主、配置和修订号。SFTP 与直连聊天共用四个连接槽位。登录提示等待两分钟，SFTP 空闲五分钟自动关闭。目录最多列出 4096 项，跳过符号链接和特殊文件。上传按最多 16 KiB 的原始字节分块，收齐后独占创建文件。传输中断可能留下部分新文件，请检查远端后再操作。
 
 ### 会话探测
 
 展开主机时，AIChat 使用机主独立的直连 SFTP 会话。确认登录后的响应可选返回 `readWindowVersion: 1`。仅在此时发送 `operation: {method: "read-window", path, tail}`。返回的 `data` 为 Base64，`truncated` 说明是否截断。文件开头最多 65,536 字节，尾部最多 2,000,000 字节。该操作沿用直连的机主、Origin、配置修订号和文件类型检查。普通 `read` 的 8 MiB 上限不变。目录项有修改时间时，`modifiedAt` 为 Unix 毫秒。旧客户端可忽略新增字段。旧服务仍可通过普通读取查看上限内的历史。
 
-Rust MCP 每次启动生成一个随机 `instanceId`，写入 `~/.keepwork-mcp/instance.json` 并在 `/admin/status` 返回。AIChat 在本机比对 SFTP 读出的标识和同账号在线设备经私有房间返回的标识。只有唯一匹配时自动显示该设备的目录，也可以手动选择本账号设备。标识只用于显示匹配，不能授权或取代登录。团队成员不能请求标识。匹配过程不转发 SSH 地址、口令、路径或日志。使用账号目录时，仍由设备校验原有的每次会话请求。
+登录响应可选声明 `chatVersion: 1`。用户发送时，`direct-sftp` 的 `chat-connect` 为固定的 CLI 平台、原生 UUID 和 POSIX 工作目录建立独立 SSH exec 会话，沿用主机指纹、凭据库和 `answer` 登录流程。服务端仅接受一次 `chat-send` 文字提交，上限 16,000 个 UTF-8 字节，运行上限三分钟。路径、会话 ID 和文字从标准输入传递。服务端根据 CLI 返回的原生 ID 验证回复。CodeBuddy 和 Claude Code 使用无内置工具及仅显式 MCP 配置的无头模式，Codex 使用只读沙箱。断开、超时或无法确认结果时，客户端保留草稿并提示先刷新原会话。旧客户端可忽略该字段，此能力也不对团队 RPC 开放。
 
-仅使用 SSH 时，AIChat 分页读取系统账号主目录下的 Codex、Claude Code、CodeBuddy、WorkBuddy、Copilot CLI 标准日志。只显示文字，不执行日志内容，不启动远端 CLI。收起主机时释放探测连接，不关闭其他窗口。
+Keepwork 设备的会话目录可在「本账号的会话」中按设备打开。为兼容旧客户端，Rust MCP 仍将启动时生成的 `instanceId` 写入 `~/.keepwork-mcp/instance.json`，并在 `/admin/status` 返回。旧版 `ssh-session-source` 仅对已验证的同账号设备提供此标识。
+
+AIChat 分页读取当前 SSH 登录用户主目录下的 Codex、Claude Code、CodeBuddy、WorkBuddy、Copilot CLI 标准日志。探测和查看历史只读取日志文字。收起主机时释放探测连接，活动的终端和文件窗口可以继续使用。
 
 ### 本机保存 SSH 账号密码
 
 - 支持时，`profiles` 在 `sshDirectApi: "openssh-v1"` 之外返回 `sshPasswordApi: "system-v1"` 和当前机主的 `savedPasswordIds`。列表只说明哪些配置关联了凭据，读取列表不会打开凭据库。没有取回明文的接口。客户端在加载列表时固定本机服务地址与配对信息。两者发生变化时必须重新打开连接管理。
 - `save-with-password` 只接受 `action`、`owner`、`profile`、`password` 四个字段。字符串表示设置或更新密码，长度为 1 至 1024 个 UTF-8 字节，保留首尾空格，拒绝换行、回车和 NUL。`null` 表示清除。普通 `save` 沿用原来的请求格式。结果不确定时，重新读取列表核对，不自动重试。
-- `profiles.json` 保持原有字段。关联凭据时，修订号含两个随机标识，分别用于凭据查找和编辑冲突检测。凭据查找还绑定机主、配置 ID、主机、端口和远端用户。旧版服务改写修订号后不会再自动使用该凭据。旧版服务无法清理系统凭据库，建议降级前先清除密码。
+- `profiles.json` 保持原有字段。关联凭据时，修订号含两个随机标识，分别用于凭据查找和编辑冲突检测。凭据查找还绑定机主、配置 ID、主机、端口和远端用户。macOS 文件存储使用 `p2` 修订号前缀，旧服务可以读取主机配置并手动登录。新版 macOS 将原钥匙串的 `p1` 条目视为需要手动登录，旧条目留在系统钥匙串内。
+- macOS 使用 AES-256-GCM，密文和随机生成的密钥保存在 MCP 数据目录的 `ssh-files-v1/.passwords/`，目录权限为 `0700`，文件权限为 `0600`。工作区 `/fs/*` 拒绝访问凭据文件或其目录。同时取得密钥文件和密文的进程可以读取密码，完整备份应按凭据处理。
 - 只有协商成功且配置已关联密码时，`direct-terminal` 和 `direct-sftp` 的首次 `connect` 请求才带顶层 `useSavedPassword: true`。这类连接仅允许 OpenSSH 公钥和密码认证，避免将密码用于服务器自定义的交互提示。SSH_ASKPASS 只为匹配当前账号和主机的密码问题自动回答一次。不会扫描终端输出或往 PTY 输入密码。旧版只读 RPC 和团队共享不使用这些凭据。
 - 终端的 `/output` 可额外返回 `sshPrompt`，含 `promptId`、`prompt` 和 `confirm`。通过 `direct-terminal-answer` 提交机主、配置 ID、修订号、`sessionId`、`promptId` 和 `answer`。指纹确认只接受用户明确提交的 `yes`。关闭终端时撤销待答问题。
 
@@ -135,7 +141,7 @@ cargo test --manifest-path apps/mcp-rust/crates/keepwork-mcp/Cargo.toml --test s
 
 设置下述测试环境变量后，可用 `cargo test --manifest-path apps/mcp-rust/Cargo.toml --lib ssh_files -- --include-ignored --skip native_credential_roundtrip` 一起运行标准 SSH 和旧协议测试。直连夹具 `tests/fixtures/direct_ssh.py` 使用临时主机密钥、口令和文件，验证 PTY 交互、指纹确认及变更拒绝、密码自动登录、手动重试、SFTP 读写、历史预览的归属检查和同名文件保护。本地 OpenSSH 子系统测试另验证大于 8 MiB 的日志可分段预览，普通下载仍拒绝超限文件。回显服务不执行命令。
 
-常规测试使用内存凭据库。macOS 和 Windows 可单独运行 `cargo test --manifest-path apps/mcp-rust/Cargo.toml --lib ssh_files::vault::native_credential_roundtrip -- --ignored`，该测试创建、读取并清理一条随机命名的临时系统凭据。
+macOS 常规测试使用临时目录中的真实加密文件，验证重开配置、权限、密文完整性、凭据归属和旧配置重新保存。其他平台的常规测试使用内存凭据库。Windows 可单独运行 `cargo test --manifest-path apps/mcp-rust/Cargo.toml --lib ssh_files::vault::native_credential_roundtrip -- --ignored`，该测试创建、读取并清理一条随机命名的临时系统凭据。
 
 加密 SSH 线缆测试为显式 opt-in，避免默认测试依赖 Python：先在临时 venv 安装 Paramiko，并编译本地 keepwork-mcp，再设置 `KEEPWORK_SSH_TEST_PYTHON`、`KEEPWORK_SSH_TEST_BINARY`，运行上面的 lib 测试加 `real_ssh_broker -- --ignored`。测试专用构造器只覆盖 synthetic known_hosts 路径，生产配置没有跳过验证的入口。夹具仅监听 `127.0.0.1`，生成临时主机/访问密钥，真实 OpenSSH 连接实际 Rust stdio 服务；验证未登记主机密钥、错误访问密钥、目录过滤、句柄归属和读取中撤销。不是跨机器生产部署验收。
 

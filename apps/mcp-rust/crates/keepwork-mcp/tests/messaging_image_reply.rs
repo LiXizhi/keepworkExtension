@@ -35,11 +35,33 @@ const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMGQAAAAASUVORK5CYII=";
 
 const FAKE_DWS: &str = r#"#!/usr/bin/env python3
-import json, os, pathlib, shutil, stat, sys, time
+import base64, json, os, pathlib, shutil, stat, sys, time
 root = pathlib.Path.cwd()
 args = sys.argv[1:]
 def arg(flag):
     return args[args.index(flag)+1] if flag in args else None
+preview = pathlib.Path(__file__).parent / '.fixture-preview'
+if preview.exists() and args[:2] == ['event', 'status']:
+    assert arg('--profile') == 'fixture-corp:fixture-user'
+    print(json.dumps({'identity': {'corp_id': 'fixture-corp', 'user_id': 'fixture-user', 'open_dingtalk_id': 'fixture-self'}}))
+    raise SystemExit(0)
+if preview.exists() and args[:2] == ['chat', '+messages-mget']:
+    fixture = json.loads(preview.read_text())
+    assert arg('--profile') == 'fixture-corp:fixture-user'
+    assert arg('--msg-ids') == 'incoming-file'
+    assert '--download-resources' in args
+    out = pathlib.Path(arg('--output-dir')) / 'fixture.mp4'
+    out.parent.mkdir()
+    contents = base64.b64decode(fixture['bytes'])
+    out.write_bytes(contents)
+    with open(preview.with_suffix('.received'), 'a') as log: log.write(str(root) + '\n')
+    print(json.dumps({'complete': True, 'messages': [{'messageType': 'file', 'senderId': 'group-peer',
+        'messageId': 'incoming-file', 'conversationId': fixture['conversation'],
+        'resourceRefs': [{'type': 'fileId', 'resourceId': 'drive-fixture',
+            'download': {'ready': True, 'arguments': {'type': 'fileId', 'resource-id': 'drive-fixture'}}}]}],
+        'resourceDownloads': {'ok': True, 'downloads': [{'resourceType': 'fileId', 'messageId': '',
+        'resourceId': 'drive-fixture', 'sizeBytes': len(contents), 'localPath': str(out)}]}}))
+    raise SystemExit(0)
 if args[:3] == ['chat', 'message', 'query-send-status']:
     with open(root / '.fixture-task-calls', 'a') as log: log.write(json.dumps(args) + '\n')
     result = root / '.fixture-task-result'
@@ -296,6 +318,86 @@ async fn http(
     let body = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"raw":String::from_utf8_lossy(&bytes)}));
     (status, body)
+}
+
+#[tokio::test]
+async fn legacy_dingtalk_file_preview_returns_scoped_media_bytes_and_cleans_up() {
+    let _env = CLI_ENV.lock().await;
+    let f = Fixture::new();
+    f.service.close().await;
+    let origin = "http://127.0.0.1:64533";
+    let bindings_path = f.home.join("messaging-v1/bindings.json");
+    let mut bindings: Value =
+        serde_json::from_slice(&std::fs::read(&bindings_path).unwrap()).unwrap();
+    let owner_hash = format!("{:x}", Sha256::digest(format!("{origin}\0{OWNER}")));
+    let ding = bindings
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|binding| binding["id"] == BINDING)
+        .unwrap();
+    ding["agentOwner"] = json!(owner_hash);
+    std::fs::write(bindings_path, bindings.to_string()).unwrap();
+    let mut ledger = f.ledger();
+    ledger[BINDING]["messages"].as_array_mut().unwrap().push(json!({
+        "id":"incoming-file","conversation":GROUP,"sender":"group-peer","direction":"in","kind":"group",
+        "text":"[文件] 演示.mp4 fileId: drive-fixture","time":1794448800002_i64
+    }));
+    std::fs::write(f.home.join("messaging-v1/inbox.json"), ledger.to_string()).unwrap();
+    let media = b"\0\0\0\x18ftypisom\0\0\0\0isommp42\0\0\0\x08free";
+    let fixture = json!({"bytes":STANDARD.encode(media),"conversation":GROUP});
+    std::fs::write(f.home.join(".fixture-preview"), fixture.to_string()).unwrap();
+    let state = f.http_state().await;
+    let (_, view) = http(
+        &state,
+        "GET",
+        "/agents/personas/default-persona",
+        OWNER,
+        None,
+    )
+    .await;
+    assert!(view["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|binding| { binding["id"] == BINDING && binding["inboxFilePreviewVersion"] == 1 }));
+    let route = "/agents/personas/default-persona/inbox-file-preview";
+    let payload = json!({"binding":BINDING,"conversation":GROUP,"messageId":"incoming-file"});
+    let request = |owner: &str, origin: &str, input: &Value| {
+        Request::builder()
+            .method("POST")
+            .uri(route)
+            .header("Origin", origin)
+            .header("X-Agent-Owner", owner)
+            .header("Content-Type", "application/json")
+            .body(Body::from(input.to_string()))
+            .unwrap()
+    };
+    let app = router(Arc::clone(&state));
+    let mut wrong_conversation = payload.clone();
+    wrong_conversation["conversation"] = json!(DIRECT);
+    for rejected in [
+        request(OTHER_OWNER, origin, &payload),
+        request(OWNER, "https://example.invalid", &payload),
+        request(OWNER, origin, &wrong_conversation),
+    ] {
+        let response = app.clone().oneshot(rejected).await.unwrap();
+        assert!(!response.status().is_success());
+    }
+    assert!(!f.home.join(".fixture-preview.received").exists());
+    let response = app.oneshot(request(OWNER, origin, &payload)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "video/mp4");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.as_ref(), media);
+    let received = std::fs::read_to_string(f.home.join(".fixture-preview.received")).unwrap();
+    assert_eq!(received.lines().count(), 1);
+    assert!(!Path::new(received.trim()).exists());
+    assert_eq!(f.ledger()[BINDING]["read"], ledger[BINDING]["read"]);
+    f.assert_clean();
+    f.finish(&state.messaging).await;
 }
 
 #[tokio::test]

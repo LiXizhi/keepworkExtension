@@ -1,6 +1,7 @@
 //! Local OpenSSH sessions and the separate legacy read-only sharing service.
 //! Independent of local `/fs` grants and of chat write permissions.
 mod askpass;
+mod chat;
 mod client;
 mod config_hosts;
 #[cfg(unix)]

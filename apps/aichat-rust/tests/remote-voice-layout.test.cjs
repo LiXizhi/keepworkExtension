@@ -102,6 +102,7 @@ test('remote voice actions fit the initial viewport at the native default and mi
         const original = await card.innerText();
         const voiceKey = page.locator('.remote-hotspot[data-key="voice"]');
         await voiceKey.focus();
+        assert.equal(await voiceKey.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
         assert.notEqual(await card.innerText(), original, 'focusing a key reveals its instructions');
         await voiceKey.blur();
         assert.equal(await card.innerText(), original, 'leaving the key restores pairing instructions');
@@ -271,6 +272,7 @@ test('diagram demo intercepts mouse and keyboard actions until exit', browserOpt
   assert.equal(await background(voice), releasedVoice);
 
   await voice.focus();
+  assert.equal(await voice.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
   for (const key of ['Enter', 'Space']) {
     const before = await background(voice);
     await page.keyboard.down(key);

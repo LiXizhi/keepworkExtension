@@ -85,6 +85,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
   const capabilities: DesktopCapabilities = Object.freeze({
     files: true,
     markdownExportVersion: 1,
+    videoSaveVersion: 1,
     terminal: true,
     defaultBrainFolder: true,
     desktopBrainFolderVersion: 1,
@@ -283,6 +284,12 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     },
     saveMarkdownExport(fileName: string, data: string): Promise<boolean> {
       return invoke("desktop_save_markdown_export", { fileName, data });
+    },
+    saveVideo(fileName: string, bytes: ArrayBuffer): Promise<boolean> {
+      return invoke("desktop_save_video", bytes, { headers: {
+        "x-video-name": btoa(String.fromCharCode(...new TextEncoder().encode(fileName))),
+        "x-video-size": String(bytes.byteLength),
+      } });
     },
     defaultBrainFolder(prepare = false, location?: "desktop"): Promise<BrainFolderResult> {
       return invoke<BrainFolderResult>("desktop_default_brain_folder", {

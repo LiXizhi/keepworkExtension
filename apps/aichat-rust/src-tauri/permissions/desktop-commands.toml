@@ -36,6 +36,7 @@ commands.allow = [
   "desktop_roots",
   "desktop_pick_folder",
   "desktop_save_markdown_export",
+  "desktop_save_video",
   "desktop_default_brain_folder",
   "desktop_revoke_folder",
   "desktop_file",

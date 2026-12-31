@@ -546,6 +546,7 @@ impl MessagingService {
                 view["inboxReadVersion"] = json!(1);
                 view["inboxReadPositionVersion"] = json!(1);
                 view["inboxImageVersion"] = json!(1);
+                view["inboxFilePreviewVersion"] = json!(1);
                 view["inboxRefreshVersion"] = json!(1);
                 view["inboxConversationRefreshVersion"] = json!(1);
                 view["inboxOlderVersion"] = json!(1);

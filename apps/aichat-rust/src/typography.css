@@ -12,3 +12,12 @@
   font-size: var(--desktop-text-body);
   line-height: var(--desktop-leading-body);
 }
+
+/* Local desktop windows do not load the workbench's base stylesheet. */
+@media not (forced-colors: active) {
+  :focus { outline: none; }
+  :root :is(button, select, summary, a[href], [role="button"]):focus-visible {
+    --focus-tint: color-mix(in srgb, currentColor 13%, transparent);
+    background-image: linear-gradient(var(--focus-tint), var(--focus-tint));
+  }
+}

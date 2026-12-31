@@ -120,9 +120,9 @@ pub fn build_main_window_init_script_with_launch_capability(
     event.preventDefault();
   }}, true);
 
-  const invoke = (cmd, args = {{}}) => {{
+  const invoke = (cmd, args = {{}}, options) => {{
     if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {{
-      return window.__TAURI_INTERNALS__.invoke(cmd, args);
+      return window.__TAURI_INTERNALS__.invoke(cmd, args, options);
     }}
     return Promise.reject(new Error("Tauri IPC is unavailable in this context"));
   }};
@@ -234,6 +234,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   const capabilities = Object.freeze({{
     files: true,
     markdownExportVersion: 1,
+    videoSaveVersion: 1,
     terminal: true,
     defaultBrainFolder: true,
     desktopBrainFolderVersion: 1,
@@ -391,6 +392,10 @@ pub fn build_main_window_init_script_with_launch_capability(
       roots: () => invoke("desktop_roots"),
       pickFolder: () => invoke("desktop_pick_folder"),
       saveMarkdownExport: (fileName, data) => invoke("desktop_save_markdown_export", {{ fileName, data }}),
+      saveVideo: (fileName, bytes) => invoke("desktop_save_video", bytes, {{ headers: {{
+        "x-video-name": btoa(String.fromCharCode(...new TextEncoder().encode(fileName))),
+        "x-video-size": String(bytes.byteLength),
+      }} }}),
       defaultBrainFolder: (prepare = false, location) => invoke("desktop_default_brain_folder", {{ prepare: !!prepare, ...(location === undefined ? {{}} : {{ location }}) }}),
       revokeFolder: (rootId) => invoke("desktop_revoke_folder", {{ rootId: String(rootId || "") }}),
       file: (op, args = {{}}) => invoke("desktop_file", {{ op: String(op || ""), args: args || {{}} }}),
@@ -484,7 +489,7 @@ pub fn build_main_window_init_script_with_launch_capability(
         cursor: pointer;
         -webkit-app-region: no-drag;
       }}
-      button:hover, button[aria-expanded="true"] {{ background: var(--chrome-hover, #e2e6ef); }}
+      button:hover, button:focus-visible, button[aria-expanded="true"] {{ background: var(--chrome-hover, #e2e6ef); }}
       .title {{ font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
       @media (max-width: 850px) {{
         :host {{ column-gap: 8px; }}

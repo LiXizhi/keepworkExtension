@@ -1,4 +1,4 @@
-//! Read an existing inbox row's native images. The caller never supplies a
+//! Read an existing inbox row's images or media attachment. The caller never supplies a
 //! media ID, file path, profile or URL. Downloads live only for this lookup.
 use super::dingtalk::{
     belongs_to_organization, dingtalk_call_checked, dingtalk_identity_matches, dingtalk_status,
@@ -14,10 +14,59 @@ use std::sync::LazyLock;
 static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 static MARKER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\[图片(?:消息)?\]\(mediaId=(@[^()\s]{1,512})\)").unwrap());
+static FILE_MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\[文件\]\s+([^\r\n]+?)\s+fileId:\s*([a-zA-Z0-9_-]{1,128})(?:\s+注意[：:]\s*如需下载使用\s*dws\s+drive\s+download\s*命令下载)?\s*$").unwrap()
+});
 const TOTAL: usize = 8 * 1024 * 1024;
+const MAX_VIDEO: usize = 64 * 1024 * 1024;
 
 fn invalid() -> MessageError {
     MessageError::bad("无法确认钉钉图片来源或下载不完整，请刷新会话后重试")
+}
+
+fn invalid_file() -> MessageError {
+    MessageError::bad("无法验证钉钉附件或下载不完整，请在钉钉中打开原文件")
+}
+
+fn file_preview(text: &str) -> Option<(&str, &'static str)> {
+    let captures = FILE_MARKER.captures(text)?;
+    let name = captures.get(1)?.as_str();
+    let mime = match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        _ => return None,
+    };
+    Some((captures.get(2)?.as_str(), mime))
+}
+
+fn mp4(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 16 || box_size > bytes.len() || box_size % 4 != 0 {
+        return false;
+    }
+    [&bytes[8..12]]
+        .into_iter()
+        .chain(bytes[16..box_size].chunks_exact(4))
+        .any(|brand| {
+            matches!(
+                brand,
+                b"isom"
+                    | b"iso2"
+                    | b"iso5"
+                    | b"iso6"
+                    | b"mp41"
+                    | b"mp42"
+                    | b"avc1"
+                    | b"M4V "
+                    | b"dash"
+            )
+        })
 }
 
 struct DownloadDir(PathBuf);
@@ -40,6 +89,22 @@ impl DownloadDir {
     }
 
     fn read(&self, entry: &Value, total: &mut usize) -> Result<Value, MessageError> {
+        let bytes = self.read_bytes(entry, MAX_IMAGE.min(TOTAL - *total), invalid, || {
+            MessageError::bad("钉钉单张图片不能超过 5 MiB，合计不能超过 8 MiB")
+        })?;
+        let mime = raster_type(&bytes)
+            .ok_or_else(|| MessageError::unsupported("不支持此图片格式或文件已损坏"))?;
+        *total += bytes.len();
+        Ok(json!({"mimeType":mime,"data":STANDARD.encode(bytes)}))
+    }
+
+    fn read_bytes(
+        &self,
+        entry: &Value,
+        max: usize,
+        invalid: fn() -> MessageError,
+        too_large: fn() -> MessageError,
+    ) -> Result<Vec<u8>, MessageError> {
         // Only a single file below the exact --output-dir is admissible, even
         // if DWS returns an unexpected absolute path, junction or symlink.
         let local = entry["localPath"]
@@ -78,10 +143,8 @@ impl DownloadDir {
         {
             return Err(invalid());
         }
-        if metadata.len() > MAX_IMAGE as u64 || *total + metadata.len() as usize > TOTAL {
-            return Err(MessageError::bad(
-                "钉钉单张图片不能超过 5 MiB，合计不能超过 8 MiB",
-            ));
+        if metadata.len() > max as u64 {
+            return Err(too_large());
         }
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         fs::File::open(path)
@@ -90,10 +153,7 @@ impl DownloadDir {
         if bytes.len() as u64 != metadata.len() {
             return Err(invalid());
         }
-        let mime = raster_type(&bytes)
-            .ok_or_else(|| MessageError::unsupported("不支持此图片格式或文件已损坏"))?;
-        *total += bytes.len();
-        Ok(json!({"mimeType":mime,"data":STANDARD.encode(bytes)}))
+        Ok(bytes)
     }
 }
 impl Drop for DownloadDir {
@@ -110,9 +170,10 @@ struct Target {
     sender: String,
     peer_alias: bool,
     resources: Vec<String>,
+    file_mime: Option<&'static str>,
 }
 
-fn remote_image_row(row: &Value) -> bool {
+fn remote_media_row(row: &Value) -> bool {
     row["direction"] == "in"
         || (row["direction"] == "out"
             && !row["image"].is_object()
@@ -121,13 +182,26 @@ fn remote_image_row(row: &Value) -> bool {
 }
 
 impl Target {
-    fn images(
+    fn downloads<'a>(
         &self,
-        dir: &DownloadDir,
         conversation: &str,
         message_id: &str,
-        result: &Value,
-    ) -> Result<Value, MessageError> {
+        result: &'a Value,
+    ) -> Result<Vec<&'a Value>, MessageError> {
+        let (resource_type, kinds, invalid): (_, &[_], fn() -> MessageError) =
+            if self.file_mime.is_some() {
+                (
+                    "fileId",
+                    &["file", "video", "shortvideo", "image", "picture", "photo"],
+                    invalid_file,
+                )
+            } else {
+                (
+                    "mediaId",
+                    &["image", "richtext", "picture", "photo"],
+                    self::invalid,
+                )
+            };
         let [row] = result["messages"]
             .as_array()
             .ok_or_else(invalid)?
@@ -142,10 +216,7 @@ impl Target {
             .or_else(|| row["msgType"].as_str())
             .unwrap_or_default();
         if result["complete"] != true
-            || !matches!(
-                kind.to_ascii_lowercase().as_str(),
-                "image" | "richtext" | "picture" | "photo"
-            )
+            || !kinds.contains(&kind.to_ascii_lowercase().as_str())
             || result["hasMore"] == true
             || result["success"] == false
             || result["partial"] == true
@@ -171,39 +242,89 @@ impl Target {
         if downloads.len() != self.resources.iter().collect::<HashSet<_>>().len() {
             return Err(invalid());
         }
+        self.resources
+            .iter()
+            .map(|resource| {
+                if !refs
+                    .iter()
+                    .any(|r| r["type"] == resource_type && r["resourceId"] == resource.as_str())
+                {
+                    return Err(invalid());
+                }
+                // DWS downloads drive files by fileId alone and can emit an empty
+                // receipt ID. The single scoped message above must still reference
+                // this exact fileId.
+                let mut entries = downloads.iter().filter(|entry| {
+                    entry["resourceType"] == resource_type
+                        && entry["resourceId"] == resource.as_str()
+                        && (entry["messageId"] == message_id
+                            || (resource_type == "fileId" && entry["messageId"] == ""))
+                });
+                let entry = entries.next().ok_or_else(invalid)?;
+                if entries.next().is_some() {
+                    return Err(invalid());
+                }
+                Ok(entry)
+            })
+            .collect()
+    }
+
+    fn images(
+        &self,
+        dir: &DownloadDir,
+        conversation: &str,
+        message_id: &str,
+        result: &Value,
+    ) -> Result<Value, MessageError> {
         let mut total = 0;
-        let mut images = Vec::new();
-        for resource in &self.resources {
-            if !refs
-                .iter()
-                .any(|r| r["type"] == "mediaId" && r["resourceId"] == resource.as_str())
-            {
-                return Err(invalid());
-            }
-            let mut entries = downloads.iter().filter(|entry| {
-                entry["resourceType"] == "mediaId"
-                    && entry["resourceId"] == resource.as_str()
-                    && entry["messageId"] == message_id
-            });
-            let entry = entries.next().ok_or_else(invalid)?;
-            if entries.next().is_some() {
-                return Err(invalid());
-            }
-            images.push(dir.read(entry, &mut total)?);
-        }
+        let images = self
+            .downloads(conversation, message_id, result)?
+            .into_iter()
+            .map(|entry| dir.read(entry, &mut total))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(json!({"messageId":message_id,"images":images}))
+    }
+
+    fn file(
+        &self,
+        dir: &DownloadDir,
+        conversation: &str,
+        message_id: &str,
+        result: &Value,
+    ) -> Result<(&'static str, Vec<u8>), MessageError> {
+        let mime = self.file_mime.ok_or_else(invalid_file)?;
+        let [entry] = self.downloads(conversation, message_id, result)?[..] else {
+            return Err(invalid_file());
+        };
+        let video = mime == "video/mp4";
+        let bytes = dir.read_bytes(
+            entry,
+            if video { MAX_VIDEO } else { MAX_IMAGE },
+            invalid_file,
+            || MessageError::unsupported("附件超过预览大小上限，请在钉钉中打开原文件"),
+        )?;
+        if !(if video {
+            mp4(&bytes)
+        } else {
+            raster_type(&bytes) == Some(mime)
+        }) {
+            return Err(MessageError::unsupported("附件格式不支持预览或文件已损坏"));
+        }
+        Ok((mime, bytes))
     }
 }
 
 impl MessagingService {
-    fn image_target(
+    fn media_target(
         &self,
         owner: &str,
         agent_id: &str,
         id: &str,
         conversation: &str,
         message_id: &str,
+        file: bool,
     ) -> Result<Target, MessageError> {
+        let invalid = if file { invalid_file } else { invalid };
         if !valid_id(message_id) || message_id.starts_with('-') || conversation.is_empty() {
             return Err(invalid());
         }
@@ -215,7 +336,10 @@ impl MessagingService {
             return Err(MessageError::bad("渠道不属于此分身"));
         }
         let feishu = binding.channel == "feishu";
-        if binding.channel != "dingtalk" && (!feishu || agent_id != "default-persona") {
+        if binding.channel != "dingtalk" && (file || !feishu || agent_id != "default-persona") {
+            if file {
+                return Err(MessageError::unsupported("当前渠道不支持钉钉附件预览"));
+            }
             return Err(MessageError::unsupported("当前渠道不支持读取钉钉图片"));
         }
         let row = inner
@@ -225,7 +349,7 @@ impl MessagingService {
                 inbox.messages.iter().find(|row| {
                     row["conversation"] == conversation
                         && row["id"] == message_id
-                        && remote_image_row(row)
+                        && remote_media_row(row)
                 })
             })
             .ok_or_else(invalid)?;
@@ -244,7 +368,15 @@ impl MessagingService {
             .as_str()
             .filter(|s| valid_id(s) && !s.starts_with('-'))
             .ok_or_else(invalid)?;
-        let resources: Vec<_> = if feishu {
+        let text = row["text"].as_str().unwrap_or_default();
+        let file_preview = if file {
+            Some(file_preview(text).ok_or_else(invalid_file)?)
+        } else {
+            None
+        };
+        let resources: Vec<_> = if let Some((id, _)) = file_preview {
+            vec![id.to_owned()]
+        } else if feishu {
             if !message_id.starts_with("om_")
                 || !conversation.starts_with("oc_")
                 || !matches!(row["feishuType"].as_str(), Some("image" | "post"))
@@ -264,7 +396,7 @@ impl MessagingService {
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             MARKER
-                .captures_iter(row["text"].as_str().unwrap_or(""))
+                .captures_iter(text)
                 .take(5)
                 .map(|c| c[1].to_string())
                 .collect()
@@ -280,6 +412,7 @@ impl MessagingService {
             peer_alias: direct
                 && super::refresh::is_peer_alias(&inner.inbox[id].messages, conversation),
             resources,
+            file_mime: file_preview.map(|(_, mime)| mime),
         })
     }
 
@@ -291,7 +424,7 @@ impl MessagingService {
         conversation: &str,
         message_id: &str,
     ) -> Result<Value, MessageError> {
-        let resolve = || self.image_target(owner, agent_id, id, conversation, message_id);
+        let resolve = || self.media_target(owner, agent_id, id, conversation, message_id, false);
         let target = resolve()?;
         let check = || {
             if resolve()? == target {
@@ -347,42 +480,80 @@ impl MessagingService {
             check()?;
             return Ok(json!({"messageId":message_id,"images":images}));
         }
-        let status = dingtalk_status(cwd, &target.profile).await?;
-        if status["success"] == false || !dingtalk_identity_matches(&status, &target.profile) {
-            return Err(MessageError::bad("钉钉登录账号与渠道不一致，请重新连接"));
-        }
-        check()?;
-        let remote = super::refresh::remote_conversation(
-            cwd,
-            &target.profile,
-            conversation,
-            target.peer_alias,
-        )
-        .await?;
-        check()?;
-        let result = dingtalk_call_checked(
-            cwd,
-            &[
-                "chat".into(),
-                "+messages-mget".into(),
-                "--msg-ids".into(),
-                message_id.into(),
-                "--no-reactions".into(),
-                "--download-resources".into(),
-                "--output-dir".into(),
-                "images".into(),
-                "--profile".into(),
-                target.profile.clone(),
-                "-f".into(),
-                "json".into(),
-            ],
-        )
-        .await?;
-        check()?;
+        let (remote, result) =
+            ding_download(cwd, &target, conversation, message_id, &check).await?;
         let images = target.images(&dir, &remote, message_id, &result)?;
         check()?;
         Ok(images)
     }
+
+    pub(crate) async fn inbox_file_preview(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        id: &str,
+        conversation: &str,
+        message_id: &str,
+    ) -> Result<(&'static str, Vec<u8>), MessageError> {
+        let resolve = || self.media_target(owner, agent_id, id, conversation, message_id, true);
+        let target = resolve()?;
+        let check = || {
+            if resolve()? == target {
+                Ok(())
+            } else {
+                Err(invalid_file())
+            }
+        };
+        let _permit = DOWNLOADS
+            .try_acquire()
+            .map_err(|_| MessageError::bad("附件预览繁忙，请重试"))?;
+        check()?;
+        let dir = DownloadDir::create()?;
+        let cwd = dir.0.to_str().ok_or_else(invalid_file)?;
+        let (remote, result) =
+            ding_download(cwd, &target, conversation, message_id, &check).await?;
+        let file = target.file(&dir, &remote, message_id, &result)?;
+        check()?;
+        Ok(file)
+    }
+}
+
+async fn ding_download(
+    cwd: &str,
+    target: &Target,
+    conversation: &str,
+    message_id: &str,
+    check: impl Fn() -> Result<(), MessageError>,
+) -> Result<(String, Value), MessageError> {
+    let status = dingtalk_status(cwd, &target.profile).await?;
+    if status["success"] == false || !dingtalk_identity_matches(&status, &target.profile) {
+        return Err(MessageError::bad("钉钉登录账号与渠道不一致，请重新连接"));
+    }
+    check()?;
+    let remote =
+        super::refresh::remote_conversation(cwd, &target.profile, conversation, target.peer_alias)
+            .await?;
+    check()?;
+    let result = dingtalk_call_checked(
+        cwd,
+        &[
+            "chat".into(),
+            "+messages-mget".into(),
+            "--msg-ids".into(),
+            message_id.into(),
+            "--no-reactions".into(),
+            "--download-resources".into(),
+            "--output-dir".into(),
+            "images".into(),
+            "--profile".into(),
+            target.profile.clone(),
+            "-f".into(),
+            "json".into(),
+        ],
+    )
+    .await?;
+    check()?;
+    Ok((remote, result))
 }
 
 #[cfg(test)]
@@ -408,6 +579,7 @@ mod tests {
             sender: "peer".into(),
             peer_alias: false,
             resources,
+            file_mime: None,
         };
         let data = json!({
             "complete":true, "hasMore":false, "failedCount":0,
@@ -423,14 +595,14 @@ mod tests {
     fn outgoing_previews_require_a_remote_row_not_an_owner_composed_message() {
         let mut row =
             json!({"direction":"out","state":"sent","text":"[图片消息](mediaId=@fixture_1)"});
-        assert!(!remote_image_row(&row));
+        assert!(!remote_media_row(&row));
         row["remoteEvent"] = json!(true);
-        assert!(remote_image_row(&row));
+        assert!(remote_media_row(&row));
         row["remoteEvent"] = json!(false);
         row["state"] = json!("synced");
-        assert!(remote_image_row(&row));
+        assert!(remote_media_row(&row));
         row["image"] = json!({"name":"local.png"});
-        assert!(!remote_image_row(&row));
+        assert!(!remote_media_row(&row));
     }
 
     #[test]
@@ -462,6 +634,7 @@ mod tests {
             ("/messages/0/resourceRefs/0/resourceId", json!("@unrelated")),
             ("/resourceDownloads/ok", json!(false)),
             ("/resourceDownloads/downloads/0/messageId", json!("wrong")),
+            ("/resourceDownloads/downloads/0/messageId", json!("")),
             (
                 "/resourceDownloads/downloads/0/resourceType",
                 json!("fileId"),
@@ -498,5 +671,95 @@ mod tests {
         data["resourceDownloads"]["downloads"][0]["sizeBytes"] = json!(MAX_IMAGE + 1);
         let error = target.images(&dir, "group", "msg", &data).unwrap_err();
         assert!(error.message.contains("5 MiB"));
+    }
+
+    #[test]
+    fn empty_file_receipt_id_requires_the_exact_scoped_file_reference() {
+        let (_dir, mut target, mut data) = fixture();
+        target.resources = vec!["drive-file".into()];
+        target.file_mime = Some("video/mp4");
+        data["messages"][0]["messageType"] = json!("file");
+        data["messages"][0]["resourceRefs"] = json!([{"type":"fileId","resourceId":"drive-file"}]);
+        let receipt = json!({"resourceType":"fileId","resourceId":"drive-file","messageId":""});
+        data["resourceDownloads"]["partial"] = json!(false);
+        data["resourceDownloads"]["downloads"] = json!([receipt]);
+        assert!(target.downloads("group", "msg", &data).is_ok());
+        for (pointer, forged) in [
+            ("/messages/0/messageId", json!("other")),
+            ("/messages/0/conversationId", json!("other")),
+            ("/messages/0/senderId", json!("other")),
+            ("/messages/0/resourceRefs/0/type", json!("mediaId")),
+            ("/messages/0/resourceRefs/0/resourceId", json!("other")),
+            ("/resourceDownloads/partial", json!(true)),
+            ("/resourceDownloads/downloads", json!([receipt, receipt])),
+            ("/resourceDownloads/downloads/0/resourceId", json!("other")),
+            ("/resourceDownloads/downloads/0/messageId", json!("other")),
+            ("/resourceDownloads/downloads/0/messageId", json!(null)),
+        ] {
+            let mut result = data.clone();
+            *result.pointer_mut(pointer).unwrap() = forged;
+            assert!(
+                target.downloads("group", "msg", &result).is_err(),
+                "{pointer}"
+            );
+        }
+        data["resourceDownloads"]["downloads"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("messageId");
+        assert!(target.downloads("group", "msg", &data).is_err());
+    }
+
+    #[test]
+    fn file_preview_checks_legacy_marker_scope_receipt_and_actual_type() {
+        assert_eq!(
+            file_preview(
+                "[文件] 演示.MP4 fileId: fixture-1 注意：如需下载使用dws drive download命令下载"
+            ),
+            Some(("fixture-1", "video/mp4"))
+        );
+        for text in [
+            "[文件] demo.mp4 fileId: ../file",
+            "[文件] demo.svg fileId: file",
+            "[文件] demo.mp4 fileId: file\n注入正文",
+        ] {
+            assert!(file_preview(text).is_none());
+        }
+        let (dir, mut target, mut result) = fixture();
+        target.resources = vec!["fixture-1".into()];
+        target.file_mime = Some("image/png");
+        result["messages"][0]["messageType"] = json!("file");
+        result["messages"][0]["resourceRefs"][0] =
+            json!({"type":"fileId","resourceId":"fixture-1"});
+        let entry = "/resourceDownloads/downloads/0";
+        result.pointer_mut(entry).unwrap()["resourceType"] = json!("fileId");
+        result.pointer_mut(entry).unwrap()["resourceId"] = json!("fixture-1");
+        assert_eq!(
+            target.file(&dir, "group", "msg", &result).unwrap(),
+            ("image/png", STANDARD.decode(PNG).unwrap())
+        );
+        assert!(target.file(&dir, "other-group", "msg", &result).is_err());
+        assert!(target.file(&dir, "group", "other-msg", &result).is_err());
+        assert!(target.images(&dir, "group", "other-msg", &result).is_err());
+
+        target.file_mime = Some("video/mp4");
+        assert!(target.file(&dir, "group", "msg", &result).is_err());
+        let mp4_header = b"\0\0\0\x18ftypisom\0\0\0\0isommp42\0\0\0\x08free";
+        let path = dir.0.join("images/fixture.png");
+        fs::write(&path, mp4_header).unwrap();
+        result.pointer_mut(entry).unwrap()["sizeBytes"] = json!(mp4_header.len());
+        assert_eq!(
+            target.file(&dir, "group", "msg", &result).unwrap(),
+            ("video/mp4", mp4_header.to_vec())
+        );
+        fs::File::create(path)
+            .unwrap()
+            .set_len(MAX_VIDEO as u64 + 1)
+            .unwrap();
+        result.pointer_mut(entry).unwrap()["sizeBytes"] = json!(MAX_VIDEO + 1);
+        assert_eq!(
+            target.file(&dir, "group", "msg", &result).unwrap_err().code,
+            Some("UNSUPPORTED_FEATURE")
+        );
     }
 }

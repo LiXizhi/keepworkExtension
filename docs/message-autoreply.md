@@ -143,6 +143,17 @@ through the existing inbox-images route. Only the service sees resource keys.
 It checks the bound user and scoped message, downloads to a private temporary
 directory and validates raster bytes. This does not queue a reply.
 
+Rust DingTalk bindings with `inboxFilePreviewVersion: 1` accept
+`POST /agents/personas/:id/inbox-file-preview` with `{binding, conversation, messageId}`.
+The local helper checks the bound account and the file reference on the exact scoped
+message before returning media bytes with `Cache-Control: no-store`. DWS can leave
+the download receipt's `messageId` empty for a drive file. Only a matching `fileId`
+on that verified message and its unique download permits an empty string. Conflicting
+IDs are rejected, and image `mediaId` receipts still require the message ID. PNG, JPEG, GIF
+and WebP previews are limited to 5 MiB and MP4 previews to 64 MiB. The inbox requests
+attachments on click, retains the original DingTalk link, and shows the link alone
+with older helpers. A preview neither sends a reply nor updates read state.
+
 With `inboxMessageActionsVersion: 1`, the persona route `POST /agents/personas/:id/inbox-message`
 accepts `{binding, channel, conversation, messageId, time, direction, action, confirmed:true}`.
 Confirm each action separately. `delete` removes only the local record. `recall`

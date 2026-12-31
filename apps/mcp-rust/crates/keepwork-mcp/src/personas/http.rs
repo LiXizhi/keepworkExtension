@@ -2,6 +2,7 @@
 
 use super::*;
 use super::{store::*, util::*};
+use axum::http::HeaderValue;
 #[path = "auto_reply.rs"]
 pub(crate) mod auto_reply;
 
@@ -131,6 +132,26 @@ pub(crate) async fn handle_inner(
                 .await
                 .map(|view| ok_json(&view))
                 .map_err(|error| error.into_persona_error())
+        }
+        ("POST", Some(id), Some("inbox-file-preview")) => {
+            store.require(&store.lock(), &owner, id)?;
+            let (mime, bytes) = state
+                .messaging
+                .inbox_file_preview(
+                    &owner,
+                    id,
+                    input["binding"].as_str().unwrap_or(""),
+                    input["conversation"].as_str().unwrap_or(""),
+                    input["messageId"].as_str().unwrap_or(""),
+                )
+                .await
+                .map_err(|error| error.into_persona_error())?;
+            let mut response = Response::new(Body::from(bytes));
+            let headers = response.headers_mut();
+            headers.insert("content-type", HeaderValue::from_static(mime));
+            headers.insert("cache-control", HeaderValue::from_static("no-store"));
+            headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+            Ok(response)
         }
         #[cfg(target_os = "macos")]
         ("POST", Some(id), Some("wechat-screenshot")) => {

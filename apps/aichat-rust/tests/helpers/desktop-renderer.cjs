@@ -203,7 +203,7 @@ function renderer(implementation, platform = "darwin", subframe = false, menuErr
   window.__TAURI_INTERNALS__ = { invoke };
   window.postMessage = message => messages.push(message);
   const context = {
-    window, document, Element, HTMLElement: Element, URL, URLSearchParams,
+    window, document, Element, HTMLElement: Element, URL, URLSearchParams, TextEncoder, btoa,
     crypto: config.crypto,
     exports: {}, require: () => ({ invoke, mountDesktopMenus: context.mountDesktopMenus, mountDesktopTheme: context.mountDesktopTheme, mountClassroomToolbar: context.mountClassroomToolbar }),
     MutationObserver: class {
