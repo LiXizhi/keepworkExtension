@@ -64,6 +64,10 @@ $list | Add-Member ScriptMethod FindAll {
             AutomationId='chat_bubble_item_view';BoundingRectangle=[Windows.Rect]::new(10,$y,300,60)}}
         $item | Add-Member ScriptMethod GetRuntimeId {return $this.id}
         if ($y -eq 80) {$item.Current.ClassName='mmui::ChatImageItemView'}
+        if ($y -eq 200 -and $script:video) {
+            $item.Current.ClassName='mmui::ChatBubbleReferItemView'
+            $item.Current.Name='视频 0:20'
+        }
         if ($y -eq 140 -and [WxWindow]::frames) {
             $item.Current.ClassName='mmui::ChatBubbleReferItemView'
             $item.Current.Name='动画表情'
@@ -86,6 +90,18 @@ if ($result.messages[1].imagePreview) {throw 'visible-only packet should not exp
 $packet.includeHistoryMedia=$true; $packet.includeHistory=$true; $packet.window.history=$true
 $photo=(Get-WxHistoryPage $packet $list).rows[1].message
 if ($photo.imagePreview -cne 'jpeg' -or $photo.imageKey -cne (Get-WechatNoticeKey 'image-preview' 'incoming' 'jpeg')) {throw 'missing history thumbnail'}
+$script:video=$true
+$movie=(Get-WxHistoryPage $packet $list -sampleStickers).rows[3].message
+if ($movie.text -cne '[视频]' -or $movie.videoDuration -cne '0:20' -or $movie.direction -cne 'outgoing' -or
+    $movie.imagePreview -cne 'jpeg' -or $movie.ContainsKey('imageKey')) {throw 'invalid video poster'}
+$packet.action='peek-chat'
+$peekVideo=Read-WxOpenChat $packet
+if ($peekVideo.messages[3].imagePreview -cne 'jpeg' -or $peekVideo.stickerView) {throw 'invalid video refresh'}
+$packet.window.imagePreview=$false
+$hiddenVideo=(Get-WxHistoryPage $packet $list).rows[3].message
+if ($hiddenVideo.videoDuration -cne '0:20' -or $hiddenVideo.imagePreview) {throw 'video grant'}
+$packet.window.imagePreview=$true
+$script:video=$false
 function New-StickerFrame($color) {
     $bitmap=[Drawing.Bitmap]::new(132,132)
     $g=[Drawing.Graphics]::FromImage($bitmap)

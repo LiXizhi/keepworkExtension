@@ -1,8 +1,8 @@
 use super::*;
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // The desktop sandbox can open %TEMP% but forbids even attribute-only
         // handles on its profile ancestor. Exercise the same full path checks
         // as the picker in a workspace scratch directory instead.
@@ -14,11 +14,11 @@ impl Temp {
         Self(path)
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(super) fn folder(&self) -> PathBuf {
         self.0.join("photos")
     }
 
-    fn store(&self) -> PathBuf {
+    pub(super) fn store(&self) -> PathBuf {
         grant_path(&self.0, "https://fixture.invalid", "a")
     }
 
@@ -30,7 +30,7 @@ impl Temp {
         self.select("pick")
     }
 
-    fn select(&self, op: &str) -> Value {
+    pub(super) fn select(&self, op: &str) -> Value {
         execute(
             &self.store(),
             op,

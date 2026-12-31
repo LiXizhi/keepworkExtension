@@ -8,7 +8,7 @@ type WindowPreview = { key?:string; name: string; preview: string; time: string;
 export type WechatWindowSnapshot = { status: string; notice?: string; expired?: boolean; rows?: WindowPreview[] };
 export type WechatChatSnapshot = {
     verified: true; recipient: string; truncated?: boolean;
-    messages: {text: string; time?: string; sender?: string; direction?: 'incoming' | 'outgoing'; imagePreview?: string}[];
+    messages: {text: string; time?: string; sender?: string; direction?: 'incoming' | 'outgoing'; imagePreview?: string; videoDuration?: string}[];
     history?: {version:2; maxMessages:100; screens:number; visibleCount:number; restored:boolean;
         unverifiedReason?:'gap'|'stationary'|'bottom'|'empty'|'scroll';
         reason:'start'|'limit'|'interrupted'|'unverified'|'timeout'|'size'};

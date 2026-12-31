@@ -1426,7 +1426,7 @@ foreach($mode in 'incoming','outgoing','clipped','wrong-side','empty','hidpi') {
 test('chat media deduplicates verified avatars and opens only an unchanged unique image in the selected conversation',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript}=require('../src/core/wechatWindowScript.ts');
-    const names=['Get-WechatNoticeKey','Test-WxSticker','Get-WxHistoryPage','Add-WxChatAvatars','Find-WxChatImage','Seek-WxChatImage','Open-WxChatImage',
+    const names=['Get-WechatNoticeKey','Test-WxSticker','Get-WxVideoDuration','Get-WxHistoryPage','Add-WxChatAvatars','Find-WxChatImage','Seek-WxChatImage','Open-WxChatImage',
         'Read-WxOpenChat','Add-WxStickerMotion','Test-WxStickerSlot','ConvertTo-WxStickerGif',
         'Find-WxTargetRow','Assert-WxTarget','Read-ChatWindow'];
     const functions=names.map(name=>{
@@ -1464,7 +1464,7 @@ test('image fetch verifies fresh viewers, keeps verified copies and stops on use
 test('native chat read requires separate consent and returns stable visible text and image markers from a single matching chat',
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript} = require('../src/core/wechatWindowScript.ts');
-    const functions = ['Read-Row','Get-ChatRecipient','Find-ChatTranscript','Test-WxSticker','Get-ChatBubbles','Read-ChatWindow','Add-ChatImagePreviews',
+    const functions = ['Read-Row','Get-ChatRecipient','Find-ChatTranscript','Test-WxSticker','Get-WxVideoDuration','Get-ChatBubbles','Read-ChatWindow','Add-ChatImagePreviews',
         'Find-WxTargetRow','Assert-WxTarget','Invoke-WindowChat','Restore-WxReadWindow','Assert-WechatKeyboardIdle','Enter-SendWindow','Open-WechatTrayWindow'];
     const selected = functions.map(name => {
         const match = wechatWindowScript.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'));
@@ -1492,6 +1492,12 @@ test('native chat read requires separate consent and returns stable visible text
     assert.deepEqual(cases['sticker-denied'].value?.messages,[{text:'动画表情'},sticker]);
     assert.equal(cases['sticker-denied'].captures,0);
     assert.equal(cases['sticker-recycled'].error,'chat-changed');
+    const video={text:'[视频]',direction:'incoming',videoDuration:'0:20'};
+    assert.deepEqual(cases['video-ok'].value?.messages,[{text:'视频 0:20'},
+        {...video,imagePreview:'data:image/jpeg;base64,/9j/fixture'}]);
+    assert.deepEqual(cases['video-denied'].value?.messages,[{text:'视频 0:20'},video]);
+    assert.equal(cases['video-denied'].captures,0);
+    assert.equal(cases['video-recycled'].error,'chat-changed');
     assert.deepEqual(cases.directions.value?.messages,[
         {text:'第一条',direction:'outgoing'}, {text:'第二条',direction:'incoming'}, {text:'[图片]'}
     ],JSON.stringify(cases.directions));

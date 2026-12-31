@@ -218,8 +218,8 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
             }
             if ([object]::Equals($request.offerImagePreview,$true)) {
                 $imageLabel=if ($request.offerChatMedia -eq $true) {
-                    '同步头像和缩略图，本机缓存微信查看器中已打开的匹配大图'
-                } else { '同步可见图片缩略图（仅在本机显示，不交给分身）' }
+                    '同步头像、缩略图和视频封面，本机缓存微信查看器中已打开的匹配大图'
+                } else { '同步可见图片缩略图和视频封面（仅在本机显示，不交给分身）' }
                 $imageOption=New-Object Windows.Forms.CheckBox -Property @{
                     Name='AllowImagePreview';Left=20;Top=$allow.Top;Width=457;Height=26
                     Text=$imageLabel;Checked=$true;UseMnemonic=$false

@@ -175,6 +175,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   let wechatClickUntil = 0;
   let wechatSubmitUntil = 0;
   let wechatPictureFolderClick = null;
+  let wechatVideoClick = null;
   let wechatVisual = null;
   if (launchEnabled && ["win32","darwin"].includes(bootstrap.platform)) {{
     window.addEventListener("click", event => {{
@@ -187,6 +188,8 @@ pub fn build_main_window_init_script_with_launch_capability(
       wechatSubmitUntil = event.isTrusted && event.target?.closest?.('button[data-wechat-submit]')
         ? performance.now() + 1500 : 0;
       const folder = event.isTrusted && event.target?.closest?.('button[data-wechat-picture-folder]');
+      const video = event.isTrusted && event.target?.closest?.('button[data-wechat-video]');
+      wechatVideoClick = video ? {{ op:video.dataset.wechatVideo, until:performance.now()+1500 }} : null;
       wechatPictureFolderClick = folder ? {{
         op: folder.dataset.wechatPictureFolder === "pick-save" ? "pick-save" : "pick",
         until: performance.now() + 1500
@@ -254,7 +257,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1 }} : {{}}),
     ...(launchEnabled && ["win32","darwin"].includes(bootstrap.platform) ? {{ wechatConnectVersion: 1, wechatSubmitTextVersion: 1, wechatVisualVersion: 1 }} : {{}}),
     ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatImageOpenVersion: 1 }} : {{}}),
-    ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatPictureFolderVersion: 1, wechatPictureSaveVersion: 1, wechatImageFetchVersion: 1 }} : {{}}),
+    ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatPictureFolderVersion: 1, wechatPictureSaveVersion: 1, wechatImageFetchVersion: 1, wechatVideoVersion: 1, wechatVideoAutoSaveVersion: 1 }} : {{}}),
     ...(["darwin", "win32"].includes(bootstrap.platform) ? {{ browserSurfaceVersion: 1, remoteDialogueVersion: 1, remotePhoneVersion: 1, remotePhoneCaptionVersion: 1, remotePhoneActivityVersion: 1 }} : {{}}),
     ...(bootstrap.platform === "darwin" ? {{ browserSurfaceViewportVersion: 1, browserSurfaceScaleVersion: 1 }} : {{}}),
   }});
@@ -279,6 +282,22 @@ pub fn build_main_window_init_script_with_launch_capability(
         }},
       }} : {{}}),
       ...(capabilities.wechatPictureFolderVersion === 1 ? {{
+        wechatVideo: (op, args) => {{
+          // Cleanup can only drop a pending copy and returns no media.
+          if (op === "release") return invokeLaunch("desktop_wechat_video", {{ op, args }}).then(() => true);
+          // UIA can move focus to WeChat while reading history. Only an
+          // outstanding native refresh ticket permits these delayed writes.
+          if (op === "auto-save" || op === "finish") {{
+            if (!args?.ticket) return Promise.reject(new Error("刷新已结束"));
+            return invokeLaunch("desktop_wechat_video", {{ op, args }});
+          }}
+          const gate = wechatVideoClick;
+          wechatVideoClick = null;
+          if (!["play","save","choose","forget","prepare"].includes(op) || !gate || gate.op !== op || performance.now() > gate.until)
+            return Promise.reject(new Error("请点击微信视频操作按钮"));
+          return invokeLaunch("desktop_wechat_video", {{ op, args }}).then(value =>
+            op === "save" || op === "forget" ? true : value);
+        }},
         wechatPictureFolder: (op, args) => {{
           if (!["pick", "pick-save", "get", "remove", "list", "read", "lookup", "save"].includes(op)) return Promise.reject(new Error("不支持的图片文件夹操作"));
           if (op === "pick" || op === "pick-save") {{

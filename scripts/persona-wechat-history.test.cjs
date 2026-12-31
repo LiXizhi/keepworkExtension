@@ -81,6 +81,15 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
         assert.equal(row.value.truncated, false);
     });
 
+    await t.test('recognizes a WeChat 4 video between text bubbles and checks recycled durations', () => {
+        assert.deepEqual(messages(cases.videos,'start',3),['Before','[视频]','After']);
+        assert.deepEqual(cases.videos.value.messages[1],{text:'[视频]',videoDuration:'0:20',time:'04:59',direction:'incoming'});
+        assert.equal(cases.videos.value.messages[2].time,'04:59');
+        assert.equal(cases.durationChanged,true);
+        assert.equal(cases.videoOverlap,0);
+        assert.deepEqual(messages(cases.invalidVideo,'start',2),['Before','After']);
+    });
+
     await t.test('only covered avatar slots are rendered, in one batch per viewport', () => {
         assert.equal(cases.batchesBeforeCovered, 0);
         assert.deepEqual(cases.directionBatches, [

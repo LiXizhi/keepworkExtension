@@ -149,7 +149,7 @@ fn grant_path(profile: &Path, origin: &str, scope: &str) -> PathBuf {
     profile.join(format!("wechat-picture-folder-{key}.json"))
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
     volume: u32,
     index: u64,
@@ -165,6 +165,9 @@ struct Grant {
     // checksums in the profile. An unrelated file with that name is not a hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved: Option<HashMap<String, String>>,
+    // Only on a video source. Reselecting either folder invalidates this pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_save_to: Option<String>,
 }
 
 impl Grant {
@@ -224,6 +227,7 @@ fn execute(
             path,
             identity,
             saved,
+            auto_save_to: None,
         };
         current()?;
         atomic_json_write(store, &grant).map_err(|_| STORAGE)?;
@@ -556,6 +560,8 @@ fn picture(grant: &Grant, name: &Path, budget: &mut u64) -> Option<Picture> {
         bytes,
     })
 }
+
+pub(super) mod video;
 
 #[cfg(test)]
 mod tests;

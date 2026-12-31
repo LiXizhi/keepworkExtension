@@ -123,6 +123,33 @@ fn chat_refresh_rejects_ambiguous_or_disjoint_history() {
 }
 
 #[tokio::test]
+async fn video_refresh_keeps_duration_offline_but_never_uses_a_poster_as_an_anchor() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 3, "start"));
+    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let mut poll = user_action(&view, "directory-refresh");
+    poll["windowsChatRefreshVersion"] = json!(1);
+    poll["localSavedAt"] = saved["localSavedAt"].clone();
+    let video = json!({"text":"[视频]","direction":"incoming","videoDuration":"0:20","time":"04:59"});
+    let mut screen = json!({"recipient":"会话1","verified":true,"messages":[
+        {"text":"消息3","direction":"incoming"}, video, {"text":"后续","direction":"outgoing"}]});
+    screen["messages"][1]["imagePreview"] = json!("cover");
+    f.mock.lock().unwrap().receipt = Some(screen.clone());
+    let delta = f.action(poll.clone()).await.unwrap();
+    assert_eq!(delta["messages"], json!([screen["messages"][1], screen["messages"][2]]));
+    poll["localSavedAt"] = delta["localSavedAt"].clone();
+    assert_eq!(f.action(poll).await.unwrap()["messages"], json!([]));
+    let page = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    assert_eq!(page["messages"][3], video);
+    let visible = screen["messages"].as_array().unwrap();
+    assert!(local::new_bubbles(&visible[1..2], &visible[1..], false).is_empty());
+    let mut old = visible[..2].to_vec();
+    old[1]["videoDuration"] = json!("0:21");
+    assert!(local::new_bubbles(&old, visible, false).is_empty());
+}
+
+#[tokio::test]
 async fn passive_sticker_frames_are_display_only_and_do_not_duplicate_the_bubble() {
     let f = Fixture::new();
     let view = synced(&f).await;

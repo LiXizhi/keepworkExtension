@@ -500,7 +500,24 @@ $cases.unordered=Invoke-HistoryCase 'unordered' @($parsed)
 $script:items+=(New-QtItem 5 'ChatBubbleReferItemView' '动画表情' -height 52)
 $script:items+=(New-QtItem 6 'ChatBubbleReferItemView' 'Other card')
 $cases.stickers=Invoke-HistoryCase 'stickers' @((& $parsePage $packet $list))
-$script:items=$script:items[0..5]
+$originalItems=$script:items[0..5]
+$script:items=@(
+    New-QtItem 0 'ChatTextItemView' 'Before'
+    New-QtItem 1 'ChatItemView' '04:59'
+    New-QtItem 2 'ChatBubbleReferItemView' '视频 0:20' -height 52
+    New-QtItem 4 'ChatTextItemView' 'After'
+    New-QtItem 5 'ChatBubbleReferItemView' '视频 0:60'
+    New-QtItem 6 'ChatBubbleReferItemView' '视频 0:20 other card'
+)
+$videoPage=& $parsePage $packet $list
+$cases.videos=Invoke-HistoryCase 'videos' @($videoPage)
+$script:items[2].Current.Name='视频 0:21'
+$changed=& $parsePage $packet $list
+$cases.durationChanged=$videoPage.mark -cne $changed.mark
+$cases.videoOverlap=Get-WxHistoryOverlap @($videoPage.rows[2]) @($changed.rows[2])
+$script:items[2].Current.AutomationId='some_other_view'
+$cases.invalidVideo=Invoke-HistoryCase 'invalidVideo' @((& $parsePage $packet $list))
+$script:items=$originalItems
 $script:items+=(New-QtItem 6 'ChatVideoItemView' 'Not message text')
 $video=& $parsePage $packet $list
 $cases.videoAnchor=@($video.rows | Where-Object { $_.kind -eq 'mmui::ChatVideoItemView' })
