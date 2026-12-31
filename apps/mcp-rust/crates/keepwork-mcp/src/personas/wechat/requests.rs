@@ -91,6 +91,8 @@ impl PersonaWechat {
         let select = match input["action"].as_str() {
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
             Some("clear-wechat-cache") => {
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                let _manual = self.inbox_gate.read().await;
                 if !still_exists() {
                     return Err(PersonaError::bad(CHANGED));
                 }
@@ -564,6 +566,19 @@ impl PersonaWechat {
             #[cfg(any(target_os = "macos", all(windows, not(target_vendor = "win7"))))]
             Some("connect-windows-direct" | "connect-mac-accessibility") => true,
             Some("connect-windows") if !self.mac => true,
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            Some("directory-refresh") if !self.mac && !wechat_native::uia_only() => {
+                if !still_exists() { return Err(PersonaError::bad(CHANGED)); }
+                return self.refresh_open_chat(owner, id, input).await;
+            }
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            Some("directory-follow") if !self.mac && !wechat_native::uia_only() => {
+                if input["windowsChatFollowVersion"] != 1 || input.get("background").is_some()
+                    || !still_exists() {
+                    return Err(PersonaError::bad(CHANGED));
+                }
+                return self.directory_request(owner, id, input).await;
+            }
             Some(
                 "directory-sync"
                 | "directory-stop"

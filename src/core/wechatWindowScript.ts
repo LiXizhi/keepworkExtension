@@ -135,6 +135,7 @@ try {
     }
     elseif ($request.action -eq 'read') { $value=Read-Window $request.window ($request.directory -eq $true) }
     elseif ($request.action -eq 'directory') { $value=Invoke-WindowChat $request }
+    elseif ($request.action -ceq 'peek-chat') { $value=Read-WxOpenChat $request }
     elseif ($request.action -ceq 'open-image') { $value=Open-WxChatImage $request }
     elseif ($request.action -ceq 'fetch-images') { $value=Get-WxImageCopies $request }
     elseif ($request.action -eq 'verify-row') {

@@ -78,7 +78,7 @@ impl Mock {
             "observe-chat" => self.receipt.clone().unwrap_or_else(
                 || json!({"verified":true,"recipient":packet["recipient"],"transcriptId":[1],"bubbleIds":[[1,2,3]],"directions":["incoming"],"questions":["旧问题"]}),
             ),
-            "read-chat" => self.receipt.clone().unwrap_or_else(|| {
+            "read-chat" | "peek-chat" => self.receipt.clone().unwrap_or_else(|| {
                 json!({
                     "verified":true,"recipient":"SZ-合成联系人","messages":[{"text":"收到，下周见"}]
                 })

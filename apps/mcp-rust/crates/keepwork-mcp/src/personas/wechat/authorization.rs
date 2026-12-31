@@ -500,7 +500,7 @@ impl PersonaWechat {
     pub(super) fn focused_private(&self, owner: &str, id: &str) -> Option<String> {
         let state = self.lock();
         let binding = state.binding.as_ref().filter(|binding| binding.belongs_to(owner, id))?;
-        let name = binding.recent_recipient.clone()?;
+        let name = binding.directory.focused_private.clone().or_else(|| binding.recent_recipient.clone())?;
         binding
             .auto_reply
             .contacts
@@ -705,6 +705,11 @@ impl PersonaWechat {
                     }
                     if binding.window.history {
                         view["windowsHistoryGranted"] = json!(true);
+                        #[cfg(all(windows, not(target_vendor = "win7")))]
+                        if !self.mac && !wechat_native::uia_only() && snapshot.status == "已连接" && !binding.window.draft_only {
+                            view["windowsChatRefreshVersion"] = json!(1);
+                            view["windowsChatFollowVersion"] = json!(1);
+                        }
                     }
                 }
                 view["windowsSendMode"] = json!(binding.window.send_mode);

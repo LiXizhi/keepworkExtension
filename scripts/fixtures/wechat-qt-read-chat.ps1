@@ -107,6 +107,7 @@ $list=[pscustomobject]@{id='list';Current=@{ClassName='mmui::RecyclerListView';C
 $list | Add-Member ScriptMethod SetFocus { [WxWindow]::covered=$false }
 $list | Add-Member ScriptMethod FindAll { param($scope,$condition)
     if ($case -eq 'image-moved' -and [WxWindow]::captures) { return @() }
+    if ($case -eq 'sticker-recycled' -and [WxWindow]::captures) { $script:rows[-1].Current.Name='quote metadata' }
     if ($scope -ne 'Children' -or $condition -ne [Windows.Automation.ControlType]::ListItem) { throw 'unexpected transcript query' }
     return $script:rows
 }
@@ -123,7 +124,8 @@ $out=foreach ($case in 'exact','suffix','ambiguous','duplicate-exact','exact-pre
         'no-list','empty','long','no-grant','string-grant','bool-grant','forged-grant','wrong-id','directions',
         'minimized','tray','blocked-tray','replaced','stale-key','hidden-no-grant','directory',
         'history-focus','history-covered','history-takeover',
-        'image-ok','image-denied','image-legacy','image-tool','image-unknown','image-moved','image-out','image-limit') {
+        'image-ok','image-denied','image-legacy','image-tool','image-unknown','image-moved','image-out','image-limit',
+        'sticker-ok','sticker-denied','sticker-recycled') {
     [WxWindow]::captures=0
     $script:reads=0; $script:lookups=0; $script:switches=0
     [WxWindow]::wakes=0; $script:pages=0; $script:delayed=$false
@@ -142,6 +144,17 @@ $out=foreach ($case in 'exact','suffix','ambiguous','duplicate-exact','exact-pre
         if ($case -eq 'directory') { $packet=@{action='directory';window=@{pid=12}} }
     }
     switch ($case) {
+        { $_ -like 'sticker-*' } {
+            $packet.rowKey='sample'
+            $packet.window.imagePreview=$case -ne 'sticker-denied'
+            $packet.includeImagePreviews=$true
+            $plain=New-Bubble 31 '动画表情'
+            $other=New-Bubble 32 'quote metadata'
+            $sticker=New-Bubble 33 '动画表情'
+            $other.Current.ClassName=$sticker.Current.ClassName='mmui::ChatBubbleReferItemView'
+            $sticker.Current.BoundingRectangle=[Windows.Rect]::new(250,140,450,152)
+            $script:rows=@($plain,$other,$sticker)
+        }
         { $_ -like 'history-*' } {
             $packet.action='read-chat'
             $packet.rowKey='sample'

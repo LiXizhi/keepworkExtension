@@ -362,6 +362,7 @@ try {
             "ocr-search" => 60,
             "select" => 125,
             "discover" => 10,
+            "peek-chat" => 8,
             "fill-draft" => 75,
             "fill-target-draft" | "submit-target-text" | "read-visual-chat" => 30,
             "open-image" if input["seekImage"] == true => 105,

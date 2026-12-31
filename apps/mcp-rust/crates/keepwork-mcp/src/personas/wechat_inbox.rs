@@ -278,6 +278,7 @@ impl Inbox {
         let rows: Vec<_> = self.roster.rows.iter().map(Entry::view).collect();
         view["windowsChatReadGranted"] = json!(true);
         view["windowsHistoryGranted"] = json!(true);
+        view["windowsChatRefreshVersion"] = json!(1);
         view["windowsSendMode"] = json!(if self.grant.send {
             "session"
         } else {
@@ -468,6 +469,26 @@ impl Inbox {
             .iter()
             .fold(0u64, |sum, r| sum.saturating_add(r.unread)));
         result["wechatCacheRevision"] = json!(self.revision);
+        Ok(result)
+    }
+
+    fn refresh_saved_chat(&mut self, input: &Value) -> Result<Value, PersonaError> {
+        let index = self.index(input)?;
+        let row = &self.roster.rows[index];
+        if input["windowsChatRefreshVersion"] != 1 || input["windowsLocalHistoryVersion"] != 1
+            || !input["localHistoryId"].is_string() || input["lastSeq"] != row.last_seq
+            || row.pending || row.gap || row.history_cleared
+        {
+            return Err(changed());
+        }
+        let page = self.page(index, 100)?;
+        let mut result = self.db.transaction(|db| {
+            local::refresh(db, &self.grant.scope, input, &page, true)
+        })?;
+        if result["lastSeq"] == row.last_seq {
+            self.displayed = Some((row.key.clone(), row.last_seq));
+            result["wechatCacheRevision"] = json!(self.revision);
+        }
         Ok(result)
     }
 
@@ -711,6 +732,7 @@ impl PersonaWechat {
                 | "directory-mark-read"
                 | "directory-sync"
                 | "directory-read"
+                | "directory-refresh"
                 | "directory-search"
                 | "directory-send"
         ) {
@@ -725,6 +747,7 @@ impl PersonaWechat {
                 | "revoke-windows-send"
                 | "clear-wechat-cache"
                 | "directory-mark-read"
+                | "directory-refresh"
         ) || (action == "directory-read" && input["cachedOnly"] == true)
         {
             if !still_exists() {
@@ -752,6 +775,12 @@ impl PersonaWechat {
                 }
             }
             let mut state = self.lock();
+            if action == "directory-refresh" {
+                let (_, scope) = self.checked_local(owner, id, input)?;
+                if !state.inbox.as_ref().is_some_and(|b| b.saved_scope() == scope) {
+                    return Err(changed());
+                }
+            }
             let b = state
                 .inbox
                 .as_mut()
@@ -781,6 +810,7 @@ impl PersonaWechat {
                 "clear-wechat-cache" => return b.clear(input),
                 _ if input["directoryId"] != b.session => return Err(changed()),
                 "directory-mark-read" => return b.mark(input),
+                "directory-refresh" => return b.refresh_saved_chat(input),
                 "directory-read" => return b.page(b.index(input)?, limit(input)?),
                 "directory-stop" => {
                     if state.pending.as_ref().is_some_and(|p| p.directory_scan) {

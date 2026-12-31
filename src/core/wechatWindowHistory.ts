@@ -41,36 +41,45 @@ function Find-ChatTranscript($root,$processId) {
     if ($list -and $list.Current.ControlType -eq [Windows.Automation.ControlType]::List -and
         $list.Current.ClassName -ceq 'mmui::RecyclerListView' -and !$list.Current.BoundingRectangle.IsEmpty) { return $list }
 }
-function Get-ChatBubbles($list,$processId) {
+function Get-ChatBubbles($list,$processId,[bool]$idsOnly=$false) {
     $area=$list.Current.BoundingRectangle
     $items=$list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
     foreach ($item in $items) {
         $row=$item.Current
-        if ($row.ProcessId -ne $processId -or $row.IsOffscreen -or $row.ClassName -cnotin 'mmui::ChatTextItemView','mmui::ChatImageItemView' -or
+        if ($row.ProcessId -ne $processId -or $row.IsOffscreen -or
             $row.AutomationId -cnotmatch '(?:^|\.)chat_bubble_item_view$') { continue }
         $rect=$row.BoundingRectangle
         if ($rect.IsEmpty -or $rect.Height -le 0 -or $rect.Width -le 0 -or $rect.Top -lt $area.Top-1 -or
             $rect.Bottom -gt $area.Bottom+1 -or $rect.Left -lt $area.Left-1 -or $rect.Right -gt $area.Right+1) { continue }
+        # Do not access the previous conversation's text when collecting IDs before a switch.
+        $sticker=$row.ClassName -ceq 'mmui::ChatBubbleReferItemView' -and ($idsOnly -or (Test-WxSticker $row))
+        if (!$sticker -and $row.ClassName -cnotin 'mmui::ChatTextItemView','mmui::ChatImageItemView') { continue }
         $id=$item.GetRuntimeId() -join '.'
         if (!$id) { throw 'chat-changed' }
-        # Do not access the previous conversation's text when collecting IDs before a switch.
-        @{id=$id; element=$item; rect=$rect; isImage=($row.ClassName -ceq 'mmui::ChatImageItemView')}
+        @{id=$id; element=$item; rect=$rect; isImage=($row.ClassName -ceq 'mmui::ChatImageItemView'); isSticker=$sticker}
     }
 }
 function Add-ChatImagePreviews($packet,$handle,$list,$images) {
     # Keep the existing 256 KiB pipe limit, including escaped text and JSON.
     $remaining=144*1024
+    $stickers=@()
     foreach ($image in $images) {
         $r=$image.row.rect
         if ($image.row.element.Current.BoundingRectangle -ne $r) { throw 'chat-changed' }
         $url=[WxWindow]::ImagePreview($handle,$r.Left,$r.Top,$r.Right,$r.Bottom,$image.message.direction)
         if ($url -and $url.Length -le $remaining) {
             $image.message.imagePreview=$url
-            if ($packet.includeChatMedia -eq $true) {
+            if ($image.row.isSticker) {
+                $stickers+=@{value=$image.message;item=$image.row.element;rect=$r;id=$image.row.id}
+            }
+            if ($image.row.isImage -and $packet.includeChatMedia -eq $true) {
                 $image.message.imageKey=Get-WechatNoticeKey 'image-preview' $image.message.direction $url
             }
             $remaining-=$url.Length
         }
+    }
+    if ($stickers.Count -and $packet.includeChatMedia -eq $true) {
+        Add-WxStickerMotion $packet $list $handle $stickers $false $remaining
     }
     # A scroll, a recycled Qt row or a switch during capture invalidates the snapshot.
     $root=Get-SendRoot $packet.window
@@ -79,7 +88,8 @@ function Add-ChatImagePreviews($packet,$handle,$list,$images) {
     $current=@(Get-ChatBubbles $checked $packet.window.pid)
     foreach ($image in $images) {
         $row=$current[$image.index]
-        if (!$row.isImage -or $row.id -cne $image.row.id -or $row.rect -ne $image.row.rect) { throw 'chat-changed' }
+        if ($row.isImage -ne $image.row.isImage -or $row.isSticker -ne $image.row.isSticker -or
+            $row.id -cne $image.row.id -or $row.rect -ne $image.row.rect) { throw 'chat-changed' }
     }
     Assert-WxSelected $packet
 }
@@ -341,6 +351,94 @@ function Test-WxHistoryStamp([string]$text) {
     $clock='(?:凌晨|早上|上午|中午|下午|晚上)?\s*(?:[01]?\d|2[0-3])[:：][0-5]\d(?:[:：][0-5]\d)?'
     return $text -match "^($day(\s*$clock)?|$clock)$"
 }
+function Test-WxSticker($control) {
+    # The Qt class is shared with other cards. Neither a text bubble with
+    # this name nor an arbitrary reference card is a sticker.
+    return $control.ClassName -ceq 'mmui::ChatBubbleReferItemView' -and $control.Name -cin '动画表情','[动画表情]'
+}
+function ConvertTo-WxStickerGif($frames,[int]$delay,[int]$limit) {
+    # WIC supplies a local palette and compressed image block for each tile.
+    # Its GIF encoder drops timing metadata, so add the loop and delays here.
+    Add-Type -AssemblyName PresentationCore,WindowsBase
+    $out=[IO.MemoryStream]::new()
+    try {
+        $count=0
+        foreach ($url in $frames) {
+            $stream=[IO.MemoryStream]::new([Convert]::FromBase64String($url.Split(',')[1]))
+            $part=[IO.MemoryStream]::new()
+            try {
+                $image=[Windows.Media.Imaging.BitmapImage]::new()
+                $image.BeginInit()
+                $image.CacheOption='OnLoad'
+                $image.DecodePixelWidth=112
+                $image.StreamSource=$stream
+                $image.EndInit()
+                $encoder=[Windows.Media.Imaging.GifBitmapEncoder]::new()
+                $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($image))
+                $encoder.Save($part)
+                $data=$part.ToArray()
+            } finally { $stream.Dispose(); $part.Dispose() }
+            if (($data[10] -band 128) -or $data[13] -ne 44 -or !($data[22] -band 128) -or $data[-1] -ne 59) { return }
+            if (!$count) {
+                $height=$image.PixelHeight
+                $out.Write($data,0,13)
+                $loop=[byte[]](33,255,11)+[Text.Encoding]::ASCII.GetBytes('NETSCAPE2.0')+[byte[]](3,1,0,0,0)
+                $out.Write($loop,0,$loop.Length)
+            }
+            if ($image.PixelHeight -ne $height -or $out.Length+$data.Length -gt $limit) { break }
+            $out.Write([byte[]](33,249,4,4,$delay,0,0,0),0,8)
+            $out.Write($data,13,$data.Length-14)
+            $count++
+        }
+        if ($count -ge 2) {
+            $out.WriteByte(59)
+            return 'data:image/gif;base64,'+[Convert]::ToBase64String($out.ToArray())
+        }
+    } finally { $out.Dispose() }
+}
+function Test-WxStickerSlot($record,$processId) {
+    $c=$record.item.Current
+    return $c.ProcessId -eq $processId -and !$c.IsOffscreen -and $c.BoundingRectangle -eq $record.rect -and
+        $c.AutomationId -cmatch '(?:^|\.)chat_bubble_item_view$' -and (Test-WxSticker $c) -and
+        ($record.item.GetRuntimeId() -join '.') -ceq $record.id
+}
+function Add-WxStickerMotion($packet,$list,$handle,$records,[bool]$history,[int]$remaining) {
+    # A short in-memory preview, never the original file. Sample only the
+    # current viewport, in one bounded batch rather than delaying every scroll.
+    if (!$records.Count -or $packet.includeChatMedia -ne $true -or $remaining -le 0) { return }
+    $area=$list.Current.BoundingRectangle
+    $batch=@($records | Sort-Object { $_.rect.Top } -Descending | Select-Object -First 3)
+    foreach ($s in $batch) { $s.frames=@($s.value.imagePreview) }
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    for ($i=1;$i -lt 9;$i++) {
+        $wait=115*$i-$timer.ElapsedMilliseconds
+        if ($wait -gt 0) { Start-Sleep -Milliseconds $wait }
+        if ($timer.ElapsedMilliseconds -gt 1050) { break }
+        Assert-WxSelected $packet
+        if ($list.Current.BoundingRectangle -ne $area) { throw 'chat-changed' }
+        foreach ($s in $batch) {
+            if (!(Test-WxStickerSlot $s $packet.window.pid)) { throw 'chat-changed' }
+            $r=$s.rect
+            $frame=if ($history) {
+                [WxWindow]::HistoryImagePreview($handle,$r.Left,$r.Top,$r.Right,$r.Bottom,$s.value.direction)
+            } else {
+                [WxWindow]::ImagePreview($handle,$r.Left,$r.Top,$r.Right,$r.Bottom,$s.value.direction)
+            }
+            if (!(Test-WxStickerSlot $s $packet.window.pid)) { throw 'chat-changed' }
+            if ($frame) { $s.frames+=$frame }
+        }
+    }
+    $timer.Stop()
+    foreach ($s in $batch) {
+        if (!($s.frames -cne $s.frames[0])) { continue }
+        $limit=[Math]::Min(73728,[int](($remaining+$s.value.imagePreview.Length-24)*0.75))
+        $delay=[Math]::Min(100,[Math]::Max(2,[int]($timer.ElapsedMilliseconds/(10*($s.frames.Count-1)))))
+        try { $gif=ConvertTo-WxStickerGif $s.frames $delay $limit } catch { continue }
+        if (!$gif -or $gif.Length -gt $remaining+$s.value.imagePreview.Length) { continue }
+        $remaining-=$gif.Length-$s.value.imagePreview.Length
+        $s.value.imagePreview=$gif
+    }
+}
 function New-WxHistoryGuard($packet,$list) {
     $handle=Resolve-Grant $packet.window
     if (!$handle) { throw 'gone' }
@@ -352,13 +450,13 @@ function Assert-WxHistoryList($packet,$list) {
     $current=Find-ChatTranscript $root $packet.window.pid
     if (!$current -or ![Windows.Automation.Automation]::Compare($list,$current)) { throw 'chat-changed' }
 }
-function Get-WxHistoryPage($packet,$list) {
+function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
     Assert-WxHistoryList $packet $list
     $handle=Resolve-Grant $packet.window
     if (!$handle) { throw 'gone' }
     $area=$list.Current.BoundingRectangle
     if ($area.IsEmpty -or $area.Height -lt 36 -or $area.Width -lt 32) { throw 'chat-list' }
-    $photosEnabled=$packet.rowKey -and $packet.action -ceq 'read-chat' -and [object]::Equals($packet.window.imagePreview,$true) -and
+    $photosEnabled=$packet.rowKey -and $packet.action -cin 'read-chat','peek-chat' -and [object]::Equals($packet.window.imagePreview,$true) -and
         [object]::Equals($packet.includeImagePreviews,$true) -and [object]::Equals($packet.includeChatMedia,$true)
     $rows=@(); $captures=@(); $slots=[Collections.Generic.List[int]]::new()
     $items=$list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
@@ -375,11 +473,12 @@ function Get-WxHistoryPage($packet,$list) {
             # System notices also have this class. Only accept a whole time label.
             $label=([string]$c.Name).Trim()
             if ($label.Length -le 48 -and (Test-WxHistoryStamp $label)) { $row.stamp=$label }
-        } elseif ($c.ClassName -cin 'mmui::ChatTextItemView','mmui::ChatImageItemView' -and
+        } elseif (($c.ClassName -cin 'mmui::ChatTextItemView','mmui::ChatImageItemView' -or (Test-WxSticker $c)) -and
                   $c.AutomationId -cmatch '(?:^|\.)chat_bubble_item_view$') {
+            $row.sticker=$c.ClassName -ceq 'mmui::ChatBubbleReferItemView'
             $row.sawTop=$rect.Top -ge $area.Top-1
             $row.sawBottom=$rect.Bottom -le $area.Bottom+1
-            $body=if ($c.ClassName -ceq 'mmui::ChatImageItemView') { '[图片]' } else { $c.Name }
+            $body=if ($row.sticker) { '[动画表情]' } elseif ($c.ClassName -ceq 'mmui::ChatImageItemView') { '[图片]' } else { $c.Name }
             if ([string]::IsNullOrWhiteSpace($body)) {
                 # Keep the geometry when a clipped control has not exposed
                 # its value yet. Never synthesize a body for it.
@@ -398,7 +497,7 @@ function Get-WxHistoryPage($packet,$list) {
                 if ($side -cin 'incoming','outgoing') { $value.direction=$side }
                 if ($side -ceq 'covered' -or ($photosEnabled -and $row.message)) {
                     $slots.AddRange([int[]]@($rect.Left,$rect.Top,$rect.Right,$end))
-                    $captures+=@{value=$value;item=$item;rect=$rect;id=$id;kind=$row.kind;complete=[bool]$row.message}
+                    $captures+=@{value=$value;item=$item;rect=$rect;id=$id;kind=$row.kind;complete=[bool]$row.message;sticker=$row.sticker}
                 }
             }
         } elseif ($c.ClassName -cnotmatch '^mmui::Chat[A-Za-z]+ItemView$') { continue }
@@ -424,16 +523,18 @@ function Get-WxHistoryPage($packet,$list) {
                     if ($current.ProcessId -ne $packet.window.pid -or $current.IsOffscreen -or
                         $current.BoundingRectangle -ne $record.rect -or $current.ClassName -cne $record.kind -or
                         ($record.item.GetRuntimeId() -join '.') -cne $record.id -or
+                        ($record.sticker -and !(Test-WxSticker $current)) -or
                         ($record.kind -ceq 'mmui::ChatTextItemView' -and $current.Name -cne $record.value.text)) { continue }
                     $record.value.direction=$sides[$i]
                     if ($photosEnabled -and $record.complete -and $photos[$i]) { $record.value.avatarPng=$photos[$i] }
                 } catch { continue } # Scrolled out during rendering. Leave the direction unset.
             }
         }
-        if ($photosEnabled -and $packet.includeHistoryMedia -eq $true -and $packet.includeHistory -eq $true -and
+        if ($photosEnabled -and $packet.includeHistoryMedia -eq $true -and ($packet.includeHistory -eq $true -or $packet.action -ceq 'peek-chat') -and
             [object]::Equals($packet.window.history,$true)) {
+            $stickers=@()
             foreach ($record in $captures) {
-                if (!$record.complete -or $record.kind -cne 'mmui::ChatImageItemView' -or
+                if (!$record.complete -or (!$record.sticker -and $record.kind -cne 'mmui::ChatImageItemView') -or
                     $record.value.direction -cnotin 'incoming','outgoing') { continue }
                 try {
                     $r=$record.rect
@@ -442,10 +543,17 @@ function Get-WxHistoryPage($packet,$list) {
                     $fresh=$record.item.Current
                     if ($fresh.ProcessId -ne $packet.window.pid -or $fresh.IsOffscreen -or $fresh.BoundingRectangle -ne $r -or
                         $fresh.ClassName -cne $record.kind -or ($record.item.GetRuntimeId() -join '.') -cne $record.id -or
+                        ($record.sticker -and !(Test-WxSticker $fresh)) -or
                         $list.Current.BoundingRectangle -ne $area) { continue }
                     $record.value.imagePreview=$url
-                    $record.value.imageKey=Get-WechatNoticeKey 'image-preview' $record.value.direction $url
+                    if ($record.sticker) { $stickers+=$record }
+                    if (!$record.sticker -and $packet.action -ceq 'read-chat') {
+                        $record.value.imageKey=Get-WechatNoticeKey 'image-preview' $record.value.direction $url
+                    }
                 } catch { continue }
+            }
+            if ($sampleStickers -and $stickers.Count) {
+                Add-WxStickerMotion $packet $list $handle $stickers $true (96*1024)
             }
         }
         Assert-WxHistoryList $packet $list
@@ -512,7 +620,7 @@ function Get-WxHistoryOverlap($older,$newer,[bool]$samePosition=$false) {
             if ($a.id -ceq $b.id) { $same++ }
             $sideA=if ($a.message) { $a.message.direction } else { $a.partial.direction }
             $sideB=if ($b.message) { $b.message.direction } else { $b.partial.direction }
-            if ($a.kind -cne $b.kind -or $a.stamp -cne $b.stamp -or
+            if ($a.kind -cne $b.kind -or $a.sticker -ne $b.sticker -or $a.stamp -cne $b.stamp -or
                 ($sideA -and $sideB -and $sideA -cne 'unknown' -and $sideB -cne 'unknown' -and $sideA -cne $sideB) -or
                 ($a.partial -and $b.partial -and $a.partial.text -cne $b.partial.text) -or
                 ($a.partial -and $b.message -and $a.partial.text -cne $b.message.text) -or
@@ -644,7 +752,7 @@ function Get-WxHistoryOffset($page,$target) {
 function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow.AddSeconds(110)) {
     $guard=New-WxHistoryGuard $packet $list
     if ($guard.until -gt $deadline.AddSeconds(-15)) { $guard.until=$deadline.AddSeconds(-15) }
-    $first=Get-WxHistoryPage $packet $list
+    $first=Get-WxHistoryPage $packet $list -sampleStickers
     $h=@{version=2;maxMessages=100;screens=1;visibleCount=0;restored=$true;reason='unverified'}
     $unverifiedReason='empty'; $stoppedBeforeOlderPage=$false
     # Bind previews and delegated reply context to the original stable viewport
@@ -670,7 +778,7 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
         if ($row.message.avatarPng) { $m.avatarPng=$row.message.avatarPng }
         if ($row.message.imagePreview) {
             $m.imagePreview=$row.message.imagePreview
-            $m.imageKey=$row.message.imageKey
+            if ($row.message.imageKey) { $m.imageKey=$row.message.imageKey }
         }
         $row.message=$m; $row.visible=$true
     }
@@ -724,7 +832,8 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
             }
             if ($count -ge $h.maxMessages) { $h.reason='limit'; break }
             if ($total -gt 120000) { $h.reason='size'; break }
-            if ($packet.includeHistoryMedia -and $page.rows[0].partial -and $page.rows[0].kind -ceq 'mmui::ChatImageItemView') {
+            if ($packet.includeHistoryMedia -and $page.rows[0].partial -and
+                ($page.rows[0].sticker -or $page.rows[0].kind -ceq 'mmui::ChatImageItemView')) {
                 $guard.repeat=1
             }
             $next=Move-WxHistoryPage $packet $list $page -1 $guard
@@ -820,7 +929,7 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
                     }
                     if (!$known.message.imagePreview -and $fresh.message.imagePreview) {
                         $known.message.imagePreview=$fresh.message.imagePreview
-                        $known.message.imageKey=$fresh.message.imageKey
+                        if ($fresh.message.imageKey) { $known.message.imageKey=$fresh.message.imageKey }
                     }
                     if (!$known.message.avatarPng -and $fresh.message.avatarPng) { $known.message.avatarPng=$fresh.message.avatarPng }
                     continue
@@ -911,7 +1020,7 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
             if ($stamp) { $row.message.time=$stamp }
             if ($row.visible) { $h.visibleCount++ } else { $h.visibleCount=0 }
             $messages+=$row.message
-        } elseif ($row.kind -cin 'mmui::ChatTextItemView','mmui::ChatImageItemView') { $clipped=$true }
+        } elseif ($row.sticker -or $row.kind -cin 'mmui::ChatTextItemView','mmui::ChatImageItemView') { $clipped=$true }
     }
     # The last scroll can add several rows beyond the cap. Keep the newest
     # suffix in chronological order, also respecting the native pipe budget.
@@ -965,6 +1074,69 @@ function Add-WxChatAvatars($result,$history) {
     }
     if ($photos.Count) { $result.avatarPreviews=$photos.ToArray() }
 }
+# A passive refresh must never use Read-ChatWindow: even a visible-only
+# manual read may restore a minimized window, navigate, or request focus.
+function Read-WxOpenChat($packet) {
+    $grant=$packet.window
+    if ($grant.chatReadVersion -ne 1 -or $grant.history -ne $true -or !$packet.rowKey) { throw 'chat-permission' }
+    $target=@{key=$packet.rowKey;name=$packet.recipient;context=$packet.rowContext}
+    $row=Find-WxTargetRow (Get-WxPage $grant).rows $target
+    if (!$row) { throw 'chat-target' }
+    $packet.rowKey=$row.key
+    Assert-WxSelected $packet
+    $list=Find-ChatTranscript (Get-SendRoot $grant) $grant.pid
+    if (!$list) { throw 'chat-list' }
+    $media=$packet.includeChatMedia
+    if ($media) { $packet.includeChatMedia=$false }
+    $before=Get-WxHistoryPage $packet $list
+    Start-Sleep -Milliseconds 100
+    if ($media) { $packet.includeChatMedia=$true }
+    # Repeated passive polls of an unchanged viewport still verify every
+    # message, but need not spend another second recording the same stickers.
+    $stickerView=$null
+    if ($media -and $packet.includeHistoryMedia -and ($before.rows | Where-Object { $_.sticker -and $_.message })) {
+        $stickerView=Get-WechatNoticeKey 'sticker-view' $packet.rowKey $before.mark
+    }
+    $sample=$stickerView -and $stickerView -cne $packet.previousStickerView
+    $page=Get-WxHistoryPage $packet $list -sampleStickers:$sample
+    if ($page.mark -cne $before.mark -or $page.cutBottom) { throw 'chat-changed' }
+    $messages=@(); $stamp=$null; $length=0
+    foreach ($item in $page.rows) {
+        if ($item.stamp) { $stamp=$item.stamp }
+        if (!$item.message) { continue }
+        if ($stamp) { $item.message.time=$stamp }
+        $length+=$item.message.text.Length
+        if ($length -gt 24000 -or $messages.Count -ge 40) { throw 'chat-changed' }
+        $messages+=$item.message
+    }
+    Assert-WxHistoryList $packet $list
+    $remaining=144*1024
+    for ($i=$messages.Count-1; $i -ge 0; $i--) {
+        foreach ($field in 'imagePreview','avatarPng') {
+            if (!$messages[$i][$field]) { continue }
+            $size=$messages[$i][$field].Length
+            if ($size -gt $remaining) { [void]$messages[$i].Remove($field) } else { $remaining-=$size }
+        }
+    }
+    $result=@{verified=$true;recipient=$packet.recipient;messages=$messages;fits=$page.fits}
+    if ($stickerView) { $result.stickerView=$stickerView }
+    # A complete bottom bubble alone doesn't prove that the user is at
+    # the latest message. Recheck the selected row and its stable preview.
+    if ($packet.includeLatestPage -and $messages.Count -and $page.rows[-1].message -and
+        ($page.fits -or [Math]::Abs($page.area.Height-$page.rows[-1].bottom) -le 2) -and $row.preview) {
+        $last=$messages[-1].text.Trim()
+        if ($last -and ($row.preview -ceq $last -or
+                $row.preview.EndsWith(': '+$last,[StringComparison]::Ordinal))) {
+            $current=Find-WxTargetRow (Get-WxPage $grant).rows $target
+            if ($current -and $current.key -ceq $row.key -and $current.preview -ceq $row.preview -and
+                $current.time -ceq $row.time) {
+                Assert-WxHistoryList $packet $list
+                $result.latestVerified=$true
+            }
+        }
+    }
+    return $result
+}
 function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
     # Leave headroom for serialization under the 125s native call timeout.
     $readDeadline=[DateTime]::UtcNow.AddSeconds(115)
@@ -995,7 +1167,7 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
     if ($search -or !(Test-RecipientTitle $root $grant.pid $name)) {
         $oldList=Find-ChatTranscript $root $grant.pid
         if ($oldList) {
-            foreach ($bubble in (Get-ChatBubbles $oldList $grant.pid)) { [void]$oldIds.Add($bubble.id) }
+            foreach ($bubble in (Get-ChatBubbles $oldList $grant.pid $true)) { [void]$oldIds.Add($bubble.id) }
         }
         if ($photoSwitch) {
             if ([WxWindow]::GetForegroundWindow() -ne $handle -or [WxWindow]::InputTick() -ne $inputTick) { throw 'scan-user' }
@@ -1034,7 +1206,7 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
         # Bound the result to the last visible message rows without changing the scroll position.
         for ($i=$rows.Count-1; $i -ge 0; $i--) {
             if ($oldIds.Contains($rows[$i].id)) { $stale=$true; break }
-            $text=if ($rows[$i].isImage) { '[图片]' } else { $rows[$i].element.Current.Name }
+            $text=if ($rows[$i].isSticker) { '[动画表情]' } elseif ($rows[$i].isImage) { '[图片]' } else { $rows[$i].element.Current.Name }
             if ([string]::IsNullOrWhiteSpace($text)) { continue }
             if ($messages.Count -ge 40) { $truncated=$true; break }
             if ($length+$text.Length -gt 12000) {
@@ -1058,7 +1230,7 @@ function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
                     break
                 }
                 if ($side -cin 'incoming','outgoing') { $message.direction=$side }
-                if ($rows[$i].isImage -and $message.direction -and $images.Count -lt 6 -and
+                if (($rows[$i].isImage -or $rows[$i].isSticker) -and $message.direction -and $images.Count -lt 6 -and
                     [object]::Equals($grant.imagePreview,$true) -and [object]::Equals($packet.includeImagePreviews,$true)) {
                     $images+=@{index=$i;row=$rows[$i];message=$message}
                 }
