@@ -1,3 +1,4 @@
+const newPage = require('./helpers/headless-browser.cjs').pageFixture();
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -24,10 +25,7 @@ const browserOptions = { skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== '1', t
 
 // Use the repository's opt-in browser runner and an isolated Tauri status fixture.
 async function remoteVoicePage(t, readState, invokeAction = command => assert.fail('Unexpected command: ' + command)) {
-  const { chromium } = require('playwright-core');
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || 'chrome' });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await newPage(t);
   const js = ts.transpileModule(read('src/remote-voice.ts').toString(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText;

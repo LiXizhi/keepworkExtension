@@ -352,6 +352,12 @@ AIChat 或 Rust 桌面端新增、调整或修复用户能感知的交互时，�
 
 > **【本地验证通过｜Windows 小布米虚拟仿真】** 在「Bumi 机器人」面板中点击「虚拟仿真」，主窗口直接打开 Web Paracraft 仿真世界，原有的客户端偏好保持不变。
 
+### macOS 无窗口浏览器测试
+
+日常启动和默认 Node 测试无需打开 Chrome。可选的浏览器布局测试默认使用 Chromium Headless Shell。在仓库根目录运行 `npx --no-install playwright-core install --only-shell chromium` 安装对应版本。需要验证特定浏览器时，可显式设置 `KEEPWORK_CEF_BROWSER_CHANNEL=chrome` 或 `msedge`。标题栏脚本仍支持 `TEST_BROWSER_EXECUTABLE` 和 `TEST_BROWSER_CHANNEL`。
+
+验证外部编辑器焦点的实体返回键测试需要前台窗口，只有设置 `AICHAT_TEST_MACOS_REMOTE_BACK=1` 时才运行。
+
 ### 日常启动与运行时选择
 
 在 `apps/aichat-rust` 目录执行 `pnpm tauri dev` 启动桌面；默认构建并使用 **`apps/mcp-rust`**。VS Code 任务 `keepwork Rust Desktop: Start` 使用同一入口。直接启动 Debug 程序也使用本地源码服务，标题栏显示 localhost。若源码缺失或本地端口被占用，检查启动日志并解决问题后重试，开发版不会自动切到线上。macOS 上 VS Code 用登录 shell 启动该任务，因此会先采用开发者 shell 中的 pnpm PATH（官方安装脚本、nvm、fnm 通常写在 `~/.zshrc`），再执行同一条 `pnpm tauri dev`。`pnpm dev:rust` 保留为显式 Rust 别名。`pnpm dev` 只启动桌面页面的 Vite 服务，不启动桌面或 MCP。

@@ -1,3 +1,4 @@
+const launchBrowser = require('./helpers/headless-browser.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -7,8 +8,7 @@ const ts = require('typescript');
 test('update window shows download, installation, completion and errors in Chrome', {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== '1', timeout: 60000,
 }, async t => {
-  const { chromium } = require('playwright-core');
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || 'chrome' });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 680, height: 700 } });
   const app = path.resolve(__dirname, '..');

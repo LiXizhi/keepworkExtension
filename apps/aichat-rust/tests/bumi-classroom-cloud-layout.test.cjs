@@ -1,3 +1,6 @@
+const newPage = require("./helpers/headless-browser.cjs").pageFixture({
+    args: ["--enable-webgl", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+  });
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { readFile } = require("node:fs/promises");
@@ -13,14 +16,8 @@ const indexPath = "bumi/classroom-layouts/index.json";
 const browserOptions = { skip: process.env.KEEPWORK_CLASSROOM_BROWSER_TESTS !== "1", timeout: 120_000 };
 
 async function prepare(t, { legacyHost = false, failCourseStyleOnce = false } = {}) {
-  const { chromium } = require("playwright-core");
   const ts = require("typescript");
-  const browser = await chromium.launch({
-    channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome",
-    args: ["--enable-webgl", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-  });
-  t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 1100, height: 760 } });
+  const page = await newPage(t, { viewport: { width: 1100, height: 760 } });
   const errors = [];
   const remoteRequests = [];
   let missingCourseStyle = failCourseStyleOnce;

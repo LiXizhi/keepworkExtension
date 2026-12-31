@@ -1,3 +1,4 @@
+const launchBrowser = require('./helpers/headless-browser.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -135,8 +136,7 @@ const pickerMarkup = `<!doctype html><meta charset="utf-8">
 test('CEF native folder adapter handles real user clicks and discards stale workspace selections', {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== '1', timeout: 60000,
 }, async t => {
-  const { chromium } = require('playwright-core');
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || 'chrome', headless: true });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   const adapter = fs.readFileSync(path.join(host, 'folder_picker.js'), 'utf8');
   async function pageFixture({ incomplete = false, verificationError = '' } = {}) {

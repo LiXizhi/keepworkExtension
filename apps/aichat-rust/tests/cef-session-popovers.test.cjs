@@ -1,3 +1,4 @@
+const launchBrowser = require('./helpers/headless-browser.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -45,8 +46,7 @@ async function pageFor(browser, legacy, shim) {
 test('CEF session menus escape the blurred header without moving DOM nodes or changing native Popover', {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== '1', timeout: 120000,
 }, async t => {
-  const { chromium } = require('playwright-core');
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || 'chrome', headless: true });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   const before = await pageFor(browser, true, false);
   await before.locator('.session-tabs-list').click();

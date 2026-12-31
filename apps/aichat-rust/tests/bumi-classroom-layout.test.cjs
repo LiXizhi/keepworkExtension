@@ -1,3 +1,4 @@
+const launchBrowser = require("./helpers/headless-browser.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { readFile } = require("node:fs/promises");
@@ -9,10 +10,8 @@ const origin = "http://127.0.0.1:1430";
 const browserOptions = { skip: process.env.KEEPWORK_CLASSROOM_BROWSER_TESTS !== "1", timeout: 120_000 };
 
 async function prepareClassroom(t, { fakeCamera = false, hasTouch = false } = {}) {
-  const { chromium } = require("playwright-core");
   const useD3D = process.platform === "win32" && process.env.KEEPWORK_CLASSROOM_D3D11 === "1";
-  const browser = await chromium.launch({
-    channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome",
+  const browser = await launchBrowser({
     args: ["--enable-webgl", "--use-gl=angle",
       ...(useD3D ? ["--use-angle=d3d11"] : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]),
       "--autoplay-policy=no-user-gesture-required",

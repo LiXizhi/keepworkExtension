@@ -1,3 +1,4 @@
+const newPage = require("./helpers/headless-browser.cjs").pageFixture();
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -13,10 +14,7 @@ test("only the local Bumi console can request NOETIX unbinding", async () => {
 test("built Bumi console verifies an account, confirms one specific robot and never replays uncertain writes", {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== "1", timeout: 45000,
 }, async t => {
-  const { chromium } = require("playwright-core");
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome" });
-  t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 920, height: 650 } });
+  const page = await newPage(t, { viewport: { width: 920, height: 650 } });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(5000);
@@ -99,10 +97,7 @@ test("built Bumi console verifies an account, confirms one specific robot and ne
 test("SMS challenge runs in an opaque sandbox and only returns the first result", {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== "1", timeout: 20000,
 }, async t => {
-  const { chromium } = require("playwright-core");
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome" });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await newPage(t);
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
     if (url.href === "https://bumi.test/bumi-verify.html") {

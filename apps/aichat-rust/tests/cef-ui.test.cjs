@@ -1,3 +1,4 @@
+const launchBrowser = require('./helpers/headless-browser.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -111,10 +112,7 @@ const browserFixture = `<!doctype html><meta charset="utf-8"><style>
 test('Popover compatibility hides the empty header panel, supports page selection and leaves native browsers intact', {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== '1', timeout: 60000,
 }, async t => {
-  const { chromium } = require('playwright-core');
-  const browser = await chromium.launch({
-    channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || 'chrome', headless: true,
-  });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   for (const legacy of [false, true]) {
     const page = await browser.newPage({ viewport: { width: 900, height: 600 } });

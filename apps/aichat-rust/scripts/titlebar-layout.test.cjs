@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { chromium } = require('playwright-core');
+const launchBrowser = require('../tests/helpers/headless-browser.cjs');
 const { rustInitScript, typescriptTitlebarScript } = require('../tests/helpers/desktop-renderer.cjs');
 
 // Manual browser regression; no application server, accounts or SDK build.
@@ -20,12 +20,9 @@ const layouts = [
 
 let browser;
 test.before(async () => {
-    browser = await chromium.launch({
-        headless: true,
-        ...(process.env.TEST_BROWSER_EXECUTABLE
-            ? { executablePath: process.env.TEST_BROWSER_EXECUTABLE }
-            : { channel: process.env.TEST_BROWSER_CHANNEL || 'chrome' }),
-    });
+    browser = await launchBrowser(process.env.TEST_BROWSER_EXECUTABLE
+        ? { executablePath: process.env.TEST_BROWSER_EXECUTABLE }
+        : { channel: process.env.TEST_BROWSER_CHANNEL });
 });
 test.after(async () => { await browser?.close(); });
 

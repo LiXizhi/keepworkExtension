@@ -1,3 +1,4 @@
+const launchBrowser = require('./helpers/headless-browser.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -121,8 +122,7 @@ function fixture({ legacy, light, onboarding = true }) {
 test('legacy onboarding is opaque and readable across themes while native colors and warning semantics survive', {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== '1', timeout: 60000,
 }, async t => {
-  const { chromium } = require('playwright-core');
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || 'chrome', headless:true });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   const makePage = async ({ legacy, shim = true, light = true, pathname = '/chat', onboarding = true }) => {
     const page = await browser.newPage({ viewport: { width:1000, height:700 } });

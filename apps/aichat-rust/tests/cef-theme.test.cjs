@@ -1,3 +1,4 @@
+const launchBrowser = require('./helpers/headless-browser.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -13,10 +14,7 @@ const script = template.match(/R"KW_THEME\(([\s\S]*?)\)KW_THEME"/)[1]
 test('CEF production theme wrapper reports live CSS colors without retaining its native reporter', {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== '1', timeout: 60000,
 }, async t => {
-  const { chromium } = require('playwright-core');
-  const browser = await chromium.launch({
-    channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || 'chrome', headless: true,
-  });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage();
   const errors = [];

@@ -1,3 +1,4 @@
+const launchBrowser = require("./helpers/headless-browser.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -33,8 +34,7 @@ test("Bumi artwork in the desktop pet and hidden Client pet components", {
   skip: process.env.KEEPWORK_CEF_BROWSER_TESTS !== "1",
   timeout: 60000,
 }, async t => {
-  const { chromium } = require("playwright-core");
-  const browser = await chromium.launch({ channel: process.env.KEEPWORK_CEF_BROWSER_CHANNEL || "chrome" });
+  const browser = await launchBrowser();
   t.after(() => browser.close());
   const dist = path.resolve(__dirname, "../dist");
 
