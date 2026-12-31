@@ -169,11 +169,14 @@ the private Feishu page token or DingTalk next-page time at a remote boundary.
 The request imports at most one platform page and does not update the account
 cursor, read position or reply queue. Equal timestamps retain distinct IDs.
 
-The UI reads cached conversations first. It can resume active DingTalk accounts
-on open when both `inboxCatchupVersion: 1` and `inboxRefreshVersion: 1` are
-present. Node already runs a DingTalk background sync. All imports, including
-unanswered direct messages, bypass automatic replies. Late deliveries of stored
-history are deduplicated by binding, conversation and message ID.
+The UI reads cached conversations first. While the DingTalk channel is visible,
+AIChat checks every 30 seconds for new messages for each bound account that
+advertises both `inboxCatchupVersion: 1` and `inboxRefreshVersion: 1`. Each check
+imports one page and refreshes the open reader in place. This also works when
+automatic replies and their listener are stopped. Node separately runs a
+DingTalk background sync. All imports, including unanswered direct messages,
+bypass automatic replies. Late deliveries of stored history are deduplicated by
+binding, conversation and message ID.
 
 A DingTalk binding view may advertise `inboxRefreshVersion: 1`. Only that explicit
 contract enables `POST /agents/personas/:id/inbox-refresh` with `{binding}` under
@@ -201,9 +204,9 @@ unsupported route after a peer change, falls back to refreshing local records
 with an explicit notice that active DingTalk synchronization is unavailable.
 Other failures retain the existing list and allow retry. Legacy `GET .../inbox`
 continues to read local records without remote synchronization, so older clients
-and unrelated operations remain usable. Rust supports this manual contract;
-Node's existing automatic historical backfill remains a separate mechanism with
-its existing cursor and coverage rules.
+and unrelated operations remain usable. Rust supports the foreground and manual
+checks through the same endpoint. Node's automatic historical backfill retains
+its separate cursor and coverage rules.
 
 ## Dashboard channel status
 
@@ -555,8 +558,8 @@ Owner-scoped GET/POST `/agents/personas/messaging-computers` shares persona SSE 
 
 ## Manual image attachments
 
-DingTalk conversation inbox views advertise `replyImage: {version:1, transport:"file", maxBytes:5242880, mimeTypes:["image/png","image/jpeg","image/gif","image/webp"]}`. The reply panel offers local selection or clipboard paste, a removable preview, and an explicit **发送图片附件** action. Images use the current-user DWS `+messages-send --msg-type file --file` flow and arrive as downloadable attachments; the UI states this before sending. Text has its own send action and retains its draft when an image is sent. Older services, unknown contracts and channels without this capability keep ordinary text replies usable.
+DingTalk conversation inbox views advertise `replyImage: {version:1, transport:"file", maxBytes:5242880, mimeTypes:["image/png","image/jpeg","image/gif","image/webp"], richTextVersion:1}`. The reply panel offers local selection or clipboard paste and a removable preview. An image sent by itself uses the current-user DWS `+messages-send --msg-type file --file` flow and arrives as a downloadable attachment. Text and a selected image go in one message when the server supports `richTextVersion:1`. Older services keep their standalone text and image capabilities.
 
-`POST /agents/personas/:id/reply-image` takes `{binding, conversation, requestId, image:{name,mimeType,base64}}`. It validates the owned conversation or explicitly assigned group, strict base64, decoded size, MIME and image signature. Only this route has a larger bounded JSON limit. Client-supplied disk paths are never read: the service creates a private temporary directory in the binding root, passes a generated relative image filename to DWS, and cleans it after the attempt. Inbox persistence stores image metadata rather than bytes or local paths.
+`POST /agents/personas/:id/reply-image` takes `{binding, conversation, requestId, image:{name,mimeType,base64}}`. `POST /agents/personas/:id/reply-rich-text` also requires `text`. Both routes share a bounded 7 MiB + 64 KiB JSON limit and validate the owned conversation or assigned group, strict base64, decoded size, MIME and image signature. The service creates a private staging directory and passes a generated relative filename to DWS. It cleans the directory after the attempt. The Markdown command runs from that directory and treats the caption as literal text. A DWS dry run must recognize the one selected image before the service allows delivery. The inbox stores the caption and image metadata. The temporary path and image bytes stay out of inbox storage.
 
 The service persists an unknown-outcome ledger before the external send. A send receipt yields `sent`; definite pre-send/CLI rejection yields `failed`; a disconnect, malformed receipt or uncertain outcome yields `unknown`. Reusing a request ID never resends and conflicting content is rejected. An upload receipt alone is insufficient to report sent. The client keeps uncertain image identity and asks the user to verify in DingTalk instead of automatically resubmitting. No real-account image is sent by automated verification.

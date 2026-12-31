@@ -166,6 +166,11 @@ for (const implementation of ['injected', 'typescript']) {
       { command: 'desktop_get_launch_intent', args: { document: documentId, token: 'fixture-launch-token' } },
       { command: 'desktop_acknowledge_launch_intent', args: { document: documentId, token: 'fixture-launch-token', id: 'ticket' } },
     ]);
+    await bridge.getLaunchIntent({ acceptTeamInvitation: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.at(-1))), {
+      command: 'desktop_get_launch_intent',
+      args: { document: documentId, token: 'fixture-launch-token', acceptTeamInvitation: true },
+    });
     assert.equal(bridge.document, undefined);
     assert.equal(fixture.window.__AICHAT_DESKTOP_BOOTSTRAP__?.launchCapability, undefined);
     let notifications = 0;
@@ -178,6 +183,24 @@ for (const implementation of ['injected', 'typescript']) {
     stop();
     notify();
     assert.equal(notifications, 1);
+    const notice = {id:'23a0a3e3-16ab-4007-be32-9d5cbe7763db',title:'钉钉 · 测试会话',body:'收到新消息'};
+    assert.equal(bridge.capabilities.personaNotificationsVersion,1);
+    await bridge.showPersonaNotification(notice);
+    assert.deepEqual(JSON.parse(JSON.stringify(fixture.calls.at(-1))), {
+      command:'desktop_show_persona_notification',args:{...notice,document:documentId,token:'fixture-launch-token'},
+    });
+    const clicks=[];
+    const unsubscribe=bridge.onPersonaNotificationClick(id=>clicks.push(id));
+    const tap = document => {
+      const detail={event:'persona-notification-click',payload:{document,id:notice.id}};
+      if (implementation==='injected') fixture.fire(fixture.window,'__aichat_desktop_event__',{detail});
+      else fixture.fire(detail);
+    };
+    tap('old-document');
+    tap(documentId);
+    unsubscribe();
+    tap(documentId);
+    assert.deepEqual(clicks,[notice.id]);
     // Existing pages may ignore the optional surface and keep using Bridge v1.
     await bridge.roots();
     assert.equal(fixture.calls.at(-1).command, 'desktop_roots');
@@ -515,14 +538,15 @@ test('launch commands are allow-listed and reject the connection shell before re
   const source = fs.readFileSync(path.join(app, 'src-tauri/src/app/launch.rs'), 'utf8');
   const permissions = fs.readFileSync(path.join(app, 'src-tauri/permissions/desktop-commands.toml'), 'utf8');
   const startup = fs.readFileSync(path.join(app, 'src-tauri/src/app/startup.rs'), 'utf8');
-  for (const command of ['desktop_get_launch_intent', 'desktop_acknowledge_launch_intent', 'desktop_wechat_connect_click']) {
+  const commands = ['desktop_get_launch_intent', 'desktop_acknowledge_launch_intent', 'desktop_wechat_connect_click', 'desktop_show_persona_notification'];
+  for (const command of commands) {
     assert.ok(permissions.includes(`"${command}"`));
     assert.ok(startup.includes(`super::launch::${command}`));
   }
   assert.match(source, /verify_main_sender\(window, core\)\?/);
   assert.match(source, /page_connection\.lock\(\)\.unwrap\(\)\.is_shell\(&url\)/);
   assert.match(source, /security::trusted_page/);
-  assert.equal((source.match(/intents\.authenticate\(&token\)\?/g) || []).length, 3);
+  assert.equal((source.match(/intents\.authenticate\(&token\)\?/g) || []).length, commands.length);
   assert.match(startup, /launch_intents\.lock\(\)\.unwrap\(\)\.invalidate_document\(\)/);
 });
 

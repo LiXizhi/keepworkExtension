@@ -656,6 +656,40 @@ for (const change of ['close', 'gateway', 'profile', 'owner', 'scope']) test('pe
     assert.equal(fs.readdirSync(f.root).some(name => name.startsWith('.keepwork-reply-')), false);
 });
 
+test('DingTalk rich text sends one Markdown message, escapes caption syntax, and detects a legacy CLI before dispatch', async t => {
+    const f = fixture(t);
+    let supportsInline = false;
+    f.hook = (args, cwd) => {
+        assert.notEqual(cwd, f.root);
+        assert.deepEqual(fs.readdirSync(cwd), ['image.png']);
+        assert.deepEqual(fs.readFileSync(path.join(cwd, 'image.png')), png);
+        const markdown = args[args.indexOf('--markdown') + 1];
+        assert.equal(markdown, '测试  \n&#33;&#91;文字&#93;(secret&#46;png)\n\n![图片](./image.png)');
+        assert.equal(args.includes('--file') || args.includes('--text'), false);
+        if (args.includes('--dry-run')) {
+            assert.equal(args.includes('--yes'), false);
+            return {dry_run: true, executed: false, imageCount: supportsInline ? 1 : 0};
+        }
+        assert.equal(args.includes('--yes'), true);
+        assert.equal(args[args.indexOf('--group') + 1], 'group');
+        return {result: {openMessageId: 'rich-message'}};
+    };
+    const caption = '测试\n![文字](secret.png)';
+    const send = (text = caption) => f.service.manualImageReply('owner', 'default-persona', f.binding.id, 'group', 'rich-id', image(), {caption: text});
+    await assert.rejects(send(), {code: 'UNSUPPORTED_FEATURE'});
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.service.box(f.binding.id).paused.includes('group'), false);
+    supportsInline = true;
+    const row = await send();
+    assert.equal(row.state, 'sent');
+    assert.equal(row.text, caption);
+    assert.equal(row.image.transport, 'markdown');
+    assert.deepEqual(await send(), row);
+    await assert.rejects(send('different caption'), /已用于其他内容/);
+    assert.equal(f.calls.filter(call => call.args.includes('--yes')).length, 1);
+    assert.equal(fs.readdirSync(f.root).some(name => name.startsWith('.keepwork-reply-')), false);
+});
+
 test('dedicated HTTP image and isolated task routes accept bounded large JSON; legacy route, ownership and unsupported route behavior remain bounded', async t => {
     const { handlePersonaHttp } = load('mcp/personaHttp'), calls = [];
     const personas = { read: (_owner, id) => { if (id === 'foreign') throw Error('Agent owner mismatch'); return { id }; } };
@@ -679,6 +713,7 @@ test('dedicated HTTP image and isolated task routes accept bounded large JSON; l
     response = await send('/agent/reply', { ...body, text: 'too big for legacy' }); assert.equal(response.status, 400); assert.match((await response.json()).error, /too large/); assert.equal(calls.length, 1);
     response = await send('/agent/reply-image', { ...body, image: { ...body.image, base64: 'a'.repeat(7 * 1024 * 1024 + 65536) } }); assert.equal(response.status, 400); assert.match((await response.json()).error, /too large/); assert.equal(calls.length, 1);
     response = await send('/foreign/reply-image', { ...body, image: image() }); assert.equal(response.status, 400); await response.json(); assert.equal(calls.length, 1);
+    response = await send('/agent/reply-rich-text', { ...body, text: 'caption' }); assert.equal(response.status, 200); assert.deepEqual(calls[1].slice(-1), [{caption: 'caption'}]);
     response = await send('/agent/reply-image-extra', { image: image() }); assert.equal(response.status, 404); assert.equal((await response.json()).code, 'UNSUPPORTED_FEATURE');
     response = await send('/agent/reply', { text: 'hello' }); assert.equal(response.status, 200); assert.deepEqual(await response.json(), { id: 'legacy', text: 'hello', state: 'sent' });
 });

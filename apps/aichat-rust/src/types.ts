@@ -38,6 +38,7 @@ export interface DesktopCapabilities {
   readonly petVoiceAudioVersion?: 1;
   readonly startupSignIn: true;
   readonly launchIntents?: true;
+  readonly personaNotificationsVersion?: 1;
 }
 
 export type BumiClassroomRequest =
@@ -72,10 +73,10 @@ export interface BumiBoxReadAloudResult {
   message: string;
 }
 
-export interface LaunchIntent {
-  id: string;
-  kind: "first-launch" | "onboarding";
-}
+export type LaunchIntent = { id: string } & (
+  { kind: "first-launch" | "onboarding" }
+  | { kind: "join-team"; invitation: { teamKey: string; name: string } }
+);
 
 export interface RootGrant {
   id: string;
@@ -200,9 +201,11 @@ export interface AIChatDesktopBridge {
   onBrowserSurface(callback: (payload: Record<string, unknown>) => void): () => void;
   readonly version: 1;
   readonly capabilities: DesktopCapabilities;
-  getLaunchIntent?(): Promise<LaunchIntent | null>;
+  getLaunchIntent?(options?: { acceptTeamInvitation?: boolean }): Promise<LaunchIntent | null>;
   acknowledgeLaunchIntent?(id: string): Promise<boolean>;
   onLaunchIntent?(callback: () => void): () => void;
+  showPersonaNotification?(notice: { id: string; title: string; body: string }): Promise<void>;
+  onPersonaNotificationClick?(callback: (id: string) => void): () => void;
   reportStartupSignIn(signedIn: boolean): Promise<boolean>;
   closeRemoteDialogue?(id: string): Promise<boolean>;
   bumiClassroom?(request: BumiClassroomRequest): Promise<BumiClassroomResult>;

@@ -13,6 +13,7 @@ commands.allow = [
   "desktop_main_document_ready",
   "desktop_report_startup_signin",
   "desktop_get_launch_intent",
+  "desktop_show_persona_notification",
   "desktop_wechat_connect_click",
   "desktop_wechat_picture_folder",
   "desktop_wechat_video",

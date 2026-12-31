@@ -6,14 +6,13 @@ use super::sender::verify_main_sender;
 use super::state::AppCore;
 use crate::launch_intents::{LaunchIntent, LaunchUrl};
 use std::sync::Arc;
-use tauri::{AppHandle, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri_plugin_notification::NotificationExt;
 
 pub(super) fn accept_launch_action(app: &AppHandle, core: &AppCore, action: LaunchUrl) {
     let ready = {
         let mut intents = core.launch_intents.lock().unwrap();
-        if action == LaunchUrl::Onboarding {
-            intents.offer_onboarding();
-        }
+        intents.offer_action(action);
         intents.is_ready()
     };
     show_main_window(app, core);
@@ -36,6 +35,75 @@ pub(super) fn trusted_main_document_origin(
         return Err("This action requires the trusted AIChat main document".to_string());
     }
     Ok(url.origin().ascii_serialization())
+}
+
+pub(super) fn listen_for_persona_notification_clicks(
+    app: &AppHandle,
+) -> tauri_plugin_notification::Result<()> {
+    let handle = app.clone();
+    app.notification().on_action(move |action| {
+        if action.action_id() != "tap" {
+            return;
+        }
+        let Some(target) = action.notification().and_then(|n| n.extra().get("keepworkPersonaThread")) else {
+            return;
+        };
+        let (Some(document), Some(id)) = (target["document"].as_str(), target["id"].as_str()) else {
+            return;
+        };
+        let document = document.to_owned();
+        let id = id.to_owned();
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let core = app.state::<Arc<AppCore>>();
+            let Some(window) = app.get_webview_window("main") else {
+                return;
+            };
+            let Ok(origin) = trusted_main_document_origin(&window, &core) else {
+                return;
+            };
+            if core.launch_intents.lock().unwrap().current_document(&document, &origin) {
+                show_main_window(&app, &core);
+                broadcast_to_main(
+                    &app,
+                    "persona-notification-click",
+                    &serde_json::json!({"document": document, "id": id}),
+                );
+            }
+        });
+    })
+}
+
+#[tauri::command]
+pub(super) fn desktop_show_persona_notification(
+    window: WebviewWindow,
+    state: tauri::State<'_, Arc<AppCore>>,
+    document: String,
+    token: String,
+    id: String,
+    title: String,
+    body: String,
+) -> Result<(), String> {
+    let origin = trusted_main_document_origin(&window, &state)?;
+    {
+        let mut intents = state.launch_intents.lock().unwrap();
+        intents.authenticate(&token)?;
+        intents.bind_document(&document, &origin)?;
+    }
+    if uuid::Uuid::parse_str(&id).is_err() || [&title, &body].iter().any(|text| {
+        text.trim().is_empty() || text.chars().count() > 160 || text.chars().any(char::is_control)
+    }) {
+        return Err("Invalid persona notification".into());
+    }
+    window
+        .app_handle()
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .extra("keepworkPersonaThread", serde_json::json!({"id": id, "document": document}))
+        .show()
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -105,11 +173,12 @@ pub(super) fn desktop_get_launch_intent(
     state: tauri::State<'_, Arc<AppCore>>,
     document: String,
     token: String,
+    accept_team_invitation: Option<bool>,
 ) -> Result<Option<LaunchIntent>, String> {
     let origin = trusted_main_document_origin(&window, &state)?;
     let mut intents = state.launch_intents.lock().unwrap();
     intents.authenticate(&token)?;
-    intents.read(&document, &origin)
+    intents.read(&document, &origin, accept_team_invitation == Some(true))
 }
 
 #[tauri::command]

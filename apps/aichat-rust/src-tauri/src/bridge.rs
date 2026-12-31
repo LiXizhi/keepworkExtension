@@ -151,6 +151,7 @@ pub fn build_main_window_init_script_with_launch_capability(
   const folderListeners = new Set();
   const browserListeners = new Set();
   const launchListeners = new Set();
+  const personaNotificationListeners = new Set();
   const launchDocument = globalThis.crypto?.randomUUID?.() || "";
   const chatPage = (() => {{
     if (window.__AICHAT_PAGE_CONNECTION__) return false;
@@ -198,7 +199,7 @@ pub fn build_main_window_init_script_with_launch_capability(
       wechatVisual = operation ? {{ operation, until:performance.now()+1500 }} : null;
     }}, true);
   }}
-  window.addEventListener("pagehide", () => {{ launchLive = false; launchListeners.clear(); }}, {{ once: true }});
+  window.addEventListener("pagehide", () => {{ launchLive = false; launchListeners.clear(); personaNotificationListeners.clear(); }}, {{ once: true }});
   const invokeLaunch = (command, args = {{}}) => launchLive
     ? invoke(command, {{ document: launchDocument, token: launchCapability, ...args }})
     : Promise.reject(new Error("Launch document is no longer active"));
@@ -210,6 +211,8 @@ pub fn build_main_window_init_script_with_launch_capability(
     const detail = e.detail || {{}};
     if (detail.event === "launch-intent" && launchLive) {{
       for (const cb of launchListeners) {{ try {{ cb(); }} catch {{}} }}
+    }} else if (detail.event === "persona-notification-click" && launchLive && detail.payload?.document === launchDocument) {{
+      for (const cb of personaNotificationListeners) {{ try {{ cb(detail.payload.id); }} catch {{}} }}
     }} else if (detail.event === "browser-surface") {{
       for (const cb of browserListeners) {{ try {{ cb(detail.payload); }} catch {{}} }}
     }} else if (detail.event === "pet-appearance" && chatPage) {{
@@ -256,7 +259,7 @@ pub fn build_main_window_init_script_with_launch_capability(
     ...(launchEnabled && ["darwin", "win32"].includes(bootstrap.platform) ? {{ desktopScreenshotVersion: 1, desktopScreenshotFullAccessVersion: 1, desktopScreenshotToolPolicyVersion: 1, desktopScreenshotPresentationVersion: 1, desktopScreenshotDisplaysVersion: 1, bumiClassroomVersion: 1, bumiBoxReadAloudVersion: 1, bumiBoxReadAloudStreamVersion: 1, bumiBoxSpeechGestureVersion: 1, classroomLayoutVersion: 1, bumiCountedWalkVersion: 1, bumiWalkIntentVersion: 1 }} : {{}}),
     ...(launchEnabled && bootstrap.platform === "darwin" ? {{ petCameraPresentationVersion: 1, wechatWebVersion: 1, wechatInlineVersion: 1, wechatProfileVersion: 1, wechatActionVersion: 1, wechatPersonaVersion: 1, wechatLoginStateVersion: 1, wechatLoginEventsVersion: 1, wechatChatPickerVersion: 1, wechatAllowlistVersion: 1, wechatIncomingVersion: 1, wechatDiscussionVersion: 1, wechatMenuCutoutVersion: 1, wechatSessionsVersion: 1 }} : {{}}),
     ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatWindowsWebVersion: 1, wechatLoginStateVersion: 1, wechatActionVersion: 1, wechatPersonaVersion: 1, wechatChatPickerVersion: 1, wechatAllowlistVersion: 1, wechatIncomingVersion: 1, wechatDiscussionVersion: 1, wechatSessionsVersion: 1 }} : {{}}),
-    ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1 }} : {{}}),
+    ...(launchEnabled ? {{ launchIntents: true, petApprovalRevealVersion: 1, petApprovalReturnVersion: 1, personaNotificationsVersion: 1 }} : {{}}),
     ...(launchEnabled && ["win32","darwin"].includes(bootstrap.platform) ? {{ wechatConnectVersion: 1, wechatSubmitTextVersion: 1, wechatVisualVersion: 1 }} : {{}}),
     ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatImageOpenVersion: 1 }} : {{}}),
     ...(launchEnabled && bootstrap.platform === "win32" ? {{ wechatPictureFolderVersion: 1, wechatPictureSaveVersion: 1, wechatImageFetchVersion: 1, wechatVideoVersion: 1, wechatVideoAutoSaveVersion: 1 }} : {{}}),
@@ -374,9 +377,15 @@ pub fn build_main_window_init_script_with_launch_capability(
         listScreenshotDisplays: () => invokeLaunch("desktop_list_screenshot_displays"),
       }} : {{}}),
       ...(launchEnabled ? {{
+        showPersonaNotification: ({{ id, title, body }}) => invokeLaunch("desktop_show_persona_notification", {{ id, title, body }}),
+        onPersonaNotificationClick: (cb) => {{
+          if (typeof cb !== "function") return () => {{}};
+          personaNotificationListeners.add(cb);
+          return () => personaNotificationListeners.delete(cb);
+        }},
         revealPetApproval: (options) => invokeLaunch("desktop_reveal_pet_approval", options?.returnToPet === true ? {{ returnToPet: true }} : {{}}),
         returnToPetAfterApproval: () => invokeLaunch("desktop_return_to_pet_after_approval"),
-        getLaunchIntent: () => invokeLaunch("desktop_get_launch_intent"),
+        getLaunchIntent: (options) => invokeLaunch("desktop_get_launch_intent", options?.acceptTeamInvitation === true ? {{ acceptTeamInvitation: true }} : {{}}),
         acknowledgeLaunchIntent: (id) => invokeLaunch("desktop_acknowledge_launch_intent", {{ id: String(id || "") }}),
         onLaunchIntent: (cb) => {{
           if (typeof cb !== "function") return () => {{}};

@@ -52,7 +52,7 @@ pub(crate) use cli::{dws_call, lark_call};
 pub(crate) use dingtalk::dingtalk_group_name;
 pub(crate) use feishu::feishu_identity_checked;
 pub use http::handle_messaging_http;
-pub(crate) use image_reply::raster_type;
+pub(crate) use image_reply::{raster_type, InboxImageReply};
 pub(crate) use inbox::{generate_reply, InboxTextReply};
 pub(crate) use refresh::{
     history_self as dingtalk_history_self, message_time as dingtalk_message_time,

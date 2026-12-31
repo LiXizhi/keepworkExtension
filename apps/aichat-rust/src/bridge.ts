@@ -99,7 +99,7 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     startupSignIn: true,
     ...(launchEnabled && ["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { desktopScreenshotVersion: 1 as const, desktopScreenshotFullAccessVersion: 1 as const, desktopScreenshotToolPolicyVersion: 1 as const, desktopScreenshotPresentationVersion: 1 as const, desktopScreenshotDisplaysVersion: 1 as const, bumiClassroomVersion: 1 as const, bumiBoxReadAloudVersion: 1 as const, bumiBoxReadAloudStreamVersion: 1 as const, bumiBoxSpeechGestureVersion: 1 as const, bumiBoxMicrophoneVersion: 1 as const, bumiCountedWalkVersion: 1 as const, bumiWalkIntentVersion: 1 as const } : {}),
     ...(launchEnabled && window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { petCameraPresentationVersion: 1 as const } : {}),
-    ...(launchEnabled ? { launchIntents: true as const, petApprovalRevealVersion: 1 as const, petApprovalReturnVersion: 1 as const } : {}),
+    ...(launchEnabled ? { launchIntents: true as const, petApprovalRevealVersion: 1 as const, petApprovalReturnVersion: 1 as const, personaNotificationsVersion: 1 as const } : {}),
     ...(["darwin", "win32"].includes(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform || "") ? { browserSurfaceVersion: 1 as const, remoteDialogueVersion: 1 as const, remotePhoneVersion: 1 as const, remotePhoneCaptionVersion: 1 as const, remotePhoneActivityVersion: 1 as const } : {}),
     ...(window.__AICHAT_DESKTOP_BOOTSTRAP__?.platform === "darwin" ? { browserSurfaceViewportVersion: 1 as const, browserSurfaceScaleVersion: 1 as const } : {}),
   });
@@ -107,8 +107,9 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
   const petListeners = new Set<(payload: Record<string, unknown>) => void>();
   const classroomListeners = new Set<(status: ClassroomStatus) => void>();
   const launchListeners = new Set<() => void>();
+  const personaNotificationListeners = new Set<(id: string) => void>();
   let launchLive = launchEnabled;
-  window.addEventListener("pagehide", () => { launchLive = false; launchListeners.clear(); }, { once: true });
+  window.addEventListener("pagehide", () => { launchLive = false; launchListeners.clear(); personaNotificationListeners.clear(); }, { once: true });
   const invokeLaunch = <T>(command: string, args: Record<string, unknown> = {}): Promise<T> => launchLive
     ? invoke<T>(command, { document: launchDocument, token: launchCapability, ...args })
     : Promise.reject(new Error("Launch document is no longer active"));
@@ -117,6 +118,10 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
     for (const cb of browserListeners) { try { cb(event.payload); } catch {} }
   });
   window.addEventListener("__aichat_desktop_event__", ((event: CustomEvent) => {
+    if (event.detail?.event === "persona-notification-click" && launchLive && event.detail.payload?.document === launchDocument) {
+      for (const cb of personaNotificationListeners) { try { cb(event.detail.payload.id); } catch {} }
+      return;
+    }
     if (event.detail?.event === "launch-intent" && launchLive) {
       for (const cb of launchListeners) { try { cb(); } catch {} }
       return;
@@ -235,10 +240,18 @@ export function installAIChatDesktopBridge(launchCapability = ""): AIChatDesktop
       listScreenshotDisplays: (): Promise<DesktopScreenshotDisplay[]> => invokeLaunch("desktop_list_screenshot_displays"),
     } : {}),
     ...(launchEnabled ? {
+      showPersonaNotification: ({ id, title, body }: { id: string; title: string; body: string }): Promise<void> =>
+        invokeLaunch("desktop_show_persona_notification", { id, title, body }),
+      onPersonaNotificationClick: (callback: (id: string) => void): (() => void) => {
+        if (typeof callback !== "function") return () => {};
+        personaNotificationListeners.add(callback);
+        return () => { personaNotificationListeners.delete(callback); };
+      },
       revealPetApproval: (options?: { returnToPet?: boolean }): Promise<boolean> =>
         invokeLaunch("desktop_reveal_pet_approval", options?.returnToPet === true ? { returnToPet: true } : {}),
       returnToPetAfterApproval: (): Promise<boolean> => invokeLaunch("desktop_return_to_pet_after_approval"),
-      getLaunchIntent: (): Promise<LaunchIntent | null> => invokeLaunch("desktop_get_launch_intent"),
+      getLaunchIntent: (options?: { acceptTeamInvitation?: boolean }): Promise<LaunchIntent | null> =>
+        invokeLaunch("desktop_get_launch_intent", options?.acceptTeamInvitation === true ? { acceptTeamInvitation: true } : {}),
       acknowledgeLaunchIntent: (id: string): Promise<boolean> => invokeLaunch("desktop_acknowledge_launch_intent", { id: String(id || "") }),
       onLaunchIntent: (callback: () => void): (() => void) => {
         if (typeof callback !== "function") return () => {};

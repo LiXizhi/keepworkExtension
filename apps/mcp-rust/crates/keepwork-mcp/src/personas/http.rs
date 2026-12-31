@@ -33,7 +33,7 @@ pub(crate) async fn handle_inner(
         let route: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
         if cfg!(target_os = "macos") && route.len() == 4 && route[3] == "wechat-screenshot" {
             read_json_bounded(headers, req, 7_001_024).await?
-        } else if route.len() == 4 && route[3] == "reply-image" {
+        } else if route.len() == 4 && matches!(route[3], "reply-image" | "reply-rich-text") {
             read_json_bounded(headers, req, 7 * 1024 * 1024 + 65_536).await?
         } else if route.len() == 4 && route[3] == "messages" {
             read_json_bounded(headers, req, vision::MAX_BODY_WITH_IMAGES).await?
@@ -391,6 +391,20 @@ async fn post_action_inner(
                 input["conversation"].as_str().unwrap_or(""),
                 input["requestId"].as_str().unwrap_or(""),
                 &input["image"],
+            )
+            .await
+            .map_err(|error| error.into_persona_error()),
+        "reply-rich-text" => messaging
+            .send_inbox_image(
+                owner,
+                id,
+                input["binding"].as_str().unwrap_or(""),
+                input["conversation"].as_str().unwrap_or(""),
+                crate::messaging::InboxImageReply {
+                    request_id: input["requestId"].as_str().unwrap_or(""),
+                    image: &input["image"],
+                    caption: Some(&input["text"]),
+                },
             )
             .await
             .map_err(|error| error.into_persona_error()),

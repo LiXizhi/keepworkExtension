@@ -5,9 +5,88 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 
 pub(super) const MAX_IMAGE: usize = 5 * 1024 * 1024;
 const TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const RICH_TEXT_UNSUPPORTED: &str = "当前钉钉 CLI 不支持图文同发，请更新钉钉 CLI 后重试";
+const MAX_MARKDOWN_BYTES: usize = 6000;
+static INLINE_IMAGE_PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 pub(crate) fn capability() -> Value {
-    json!({"version":1,"transport":"file","maxBytes":MAX_IMAGE,"mimeTypes":TYPES})
+    json!({"version":1,"transport":"file","maxBytes":MAX_IMAGE,"mimeTypes":TYPES,"richTextVersion":1})
+}
+
+pub(crate) struct InboxImageReply<'a> {
+    pub request_id: &'a str,
+    pub image: &'a Value,
+    pub caption: Option<&'a Value>,
+}
+
+fn inline_markdown(caption: &str, filename: &str) -> Result<String, MessageError> {
+    use std::fmt::Write as _;
+    if caption.len() > MAX_MARKDOWN_BYTES {
+        return Err(MessageError::bad("图文消息正文过长，请缩短文字后重试"));
+    }
+    let mut markdown = String::new();
+    for character in caption.chars() {
+        match character {
+            '\n' => markdown.push_str("  \n"),
+            '\r' => {}
+            // Treat composer text literally. Only the server-generated image can be uploaded.
+            '\t' | '!' | '&' | '<' | '>' | '[' | ']' | '\\' | '`' | '*' | '_' | '~' | '#' | '+'
+            | '-' | '=' | '.' | '|' | '@' => {
+                let _ = write!(markdown, "&#{};", character as u32);
+            }
+            _ => markdown.push(character),
+        }
+    }
+    markdown.push_str(&format!("\n\n![图片]({filename})"));
+    if markdown.len() > MAX_MARKDOWN_BYTES {
+        return Err(MessageError::bad("图文消息正文过长，请缩短文字后重试"));
+    }
+    Ok(markdown)
+}
+
+async fn verify_inline_markdown(
+    markdown: &str,
+    profile: &str,
+    cwd: &str,
+) -> Result<(), MessageError> {
+    let _permit = INLINE_IMAGE_PREVIEWS
+        .try_acquire()
+        .map_err(|_| MessageError::bad("图片发送繁忙，请稍后重试"))?;
+    // Older DWS releases accept Markdown but send local image paths as text.
+    // A dry run with a synthetic group exercises the parser without contacting a recipient.
+    let args = [
+        "chat",
+        "+messages-send",
+        "--as",
+        "user",
+        "--group",
+        "cid-fixture-only",
+        "--markdown",
+        markdown,
+        "--profile",
+        profile,
+        "-f",
+        "json",
+        "--dry-run",
+        "--ai-tag=false",
+    ]
+    .map(str::to_owned);
+    match tokio::time::timeout(std::time::Duration::from_secs(5), dws_call(&args, cwd)).await {
+        Ok(Ok(value))
+            if value["dry_run"] == true
+                && value["executed"] == false
+                && value["imageCount"] == 1 =>
+        {
+            Ok(())
+        }
+        Ok(Ok(_)) => Err(MessageError::unsupported(RICH_TEXT_UNSUPPORTED)),
+        Ok(Err(error)) if error.message == cli::AI_TAG_UNSUPPORTED => {
+            Err(MessageError::unsupported(cli::AI_TAG_UNSUPPORTED))
+        }
+        _ => Err(MessageError::bad(
+            "无法验证钉钉图文发送能力，请检查钉钉 CLI 后重试",
+        )),
+    }
 }
 
 struct Image {
@@ -77,9 +156,9 @@ impl Image {
         })
     }
 
-    fn metadata(&self) -> Value {
+    fn metadata(&self, transport: &str) -> Value {
         json!({"name":self.name,"mimeType":self.mime,"size":self.bytes.len(),
-            "sha256":self.digest,"transport":"file"})
+            "sha256":self.digest,"transport":transport})
     }
 }
 
@@ -380,8 +459,30 @@ impl MessagingService {
         request_id: &str,
         input: &Value,
     ) -> Result<Value, MessageError> {
+        self.send_inbox_image(
+            owner,
+            agent_id,
+            id,
+            conversation,
+            InboxImageReply {
+                request_id,
+                image: input,
+                caption: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn send_inbox_image(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        id: &str,
+        conversation: &str,
+        reply: InboxImageReply<'_>,
+    ) -> Result<Value, MessageError> {
         self.assert_agent_binding(owner, agent_id, id)?;
-        let assigned_groups = self.personas.persona_messaging_groups(owner, agent_id);
+        let request_id = reply.request_id;
         if request_id.is_empty()
             || request_id.len() > 160
             || !request_id
@@ -391,7 +492,27 @@ impl MessagingService {
         {
             return Err(MessageError::bad("Invalid image reply"));
         }
-        let image = Image::parse(input)?;
+        let image = Image::parse(reply.image)?;
+        let caption = reply
+            .caption
+            .map(|caption| {
+                caption
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
+                    .ok_or_else(|| MessageError::bad("请输入图文消息正文"))
+            })
+            .transpose()?;
+        let markdown = caption
+            .map(|text| inline_markdown(text, &format!("./image.{}", image.extension)))
+            .transpose()?;
+        let metadata = image.metadata(if caption.is_some() {
+            "markdown"
+        } else {
+            "file"
+        });
+        let body = caption
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("[图片附件] {}", image.name));
         let (root, profile) = {
             let inner = self.lock();
             let run = inner
@@ -406,6 +527,24 @@ impl MessagingService {
             (run.binding.root.clone(), run.binding.profile.clone())
         };
         let (staged, relative) = StagedImage::create(&root, &image)?;
+        // DWS resolves inline paths relative to the private staging directory.
+        let cwd = if markdown.is_some() {
+            staged
+                .0
+                .to_str()
+                .expect("staging path derives from the UTF-8 workspace root")
+        } else {
+            &root
+        };
+        let preview = match &markdown {
+            Some(markdown) => {
+                let result = verify_inline_markdown(markdown, &profile, cwd).await;
+                self.assert_agent_binding(owner, agent_id, id)?;
+                result
+            }
+            None => Ok(()),
+        };
+        let assigned_groups = self.personas.persona_messaging_groups(owner, agent_id);
         let (target, initial) = {
             let mut inner = self.lock();
             if inner.closed {
@@ -434,7 +573,9 @@ impl MessagingService {
                     .iter()
                     .find(|row| row["id"].as_str() == Some(request_id) && row["direction"] == "out")
             }) {
-                if previous["conversation"] != conversation || previous["image"] != image.metadata()
+                if previous["conversation"] != conversation
+                    || previous["image"] != metadata
+                    || caption.is_some_and(|text| previous["text"] != text)
                 {
                     return Err(MessageError::bad("此请求编号已用于其他内容，请勿重复发送"));
                 }
@@ -491,9 +632,10 @@ impl MessagingService {
             if target.kind == "direct" && target.sender.is_empty() {
                 return Err(MessageError::bad("此会话缺少收件人，图片尚未发送"));
             }
+            preview?;
             let row = json!({"id":request_id,"conversation":conversation,"sender":target.sender,
-                "text":format!("[图片附件] {}",image.name),"time":target.time,"kind":target.kind,
-                "direction":"out","state":"sending","image":image.metadata()});
+                "text":body,"time":target.time,"kind":target.kind,
+                "direction":"out","state":"sending","image":metadata});
             let already_paused = box_.paused.iter().any(|key| key == conversation);
             if !already_paused {
                 box_.paused.push(conversation.into());
@@ -526,7 +668,7 @@ impl MessagingService {
             }
             (target, row)
         };
-        let args = vec![
+        let mut args = vec![
             "chat".into(),
             "+messages-send".into(),
             "--as".into(),
@@ -541,10 +683,18 @@ impl MessagingService {
             } else {
                 target.conversation
             },
-            "--msg-type".into(),
-            "file".into(),
-            "--file".into(),
-            relative,
+        ];
+        if let Some(markdown) = markdown {
+            args.extend(["--markdown".into(), markdown]);
+        } else {
+            args.extend([
+                "--msg-type".into(),
+                "file".into(),
+                "--file".into(),
+                relative,
+            ]);
+        }
+        args.extend([
             "--idempotency-key".into(),
             format!("{request_id}-image"),
             "--profile".into(),
@@ -553,8 +703,8 @@ impl MessagingService {
             "json".into(),
             "--yes".into(),
             "--ai-tag=false".into(),
-        ];
-        let outcome = dws_call(&args, &root).await;
+        ]);
+        let outcome = dws_call(&args, cwd).await;
         drop(staged);
         let (state, error) = match &outcome {
             Ok(value) if receipt(value, 0) => ("sent", None),
@@ -563,7 +713,11 @@ impl MessagingService {
             }
             Err(error) if !error.uncertain => (
                 "failed",
-                Some("钉钉拒绝发送图片附件，请检查登录与权限后重试"),
+                Some(if caption.is_some() {
+                    "钉钉拒绝发送图文消息，请检查登录与权限后重试"
+                } else {
+                    "钉钉拒绝发送图片附件，请检查登录与权限后重试"
+                }),
             ),
             _ => ("unknown", Some("发送结果未知，请在钉钉核实，勿重复发送")),
         };

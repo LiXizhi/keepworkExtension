@@ -5,9 +5,22 @@ import { createHash, randomUUID } from 'node:crypto';
 export const replyImageCapability = {
     version: 1, transport: 'file', maxBytes: 5 * 1024 * 1024,
     mimeTypes: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
+    richTextVersion: 1,
 } as const;
-export interface ReplyImageMetadata { name: string; mimeType: string; size: number; sha256: string; transport: 'file' }
+export interface ReplyImageMetadata { name: string; mimeType: string; size: number; sha256: string; transport: 'file' | 'markdown' }
 export interface ReplyImage { bytes: Buffer; extension: string; metadata: ReplyImageMetadata }
+
+export function inlineImageMarkdown(caption: unknown, filename: string): string {
+    if (typeof caption !== 'string' || !caption.trim() || caption.includes('\0')) throw Error('请输入图文消息正文');
+    const maxMarkdownBytes = 6000;
+    if (Buffer.byteLength(caption) > maxMarkdownBytes) throw Error('图文消息正文过长，请缩短文字后重试');
+    // Only the generated attachment reference may be interpreted as Markdown.
+    const literal = caption.replace(/[\t!&<>[\]\\`*_~#+\-=.|@]/g, char => `&#${char.charCodeAt(0)};`)
+        .replace(/\r/g, '').replace(/\n/g, '  \n');
+    const markdown = `${literal}\n\n![图片](${filename})`;
+    if (Buffer.byteLength(markdown) > maxMarkdownBytes) throw Error('图文消息正文过长，请缩短文字后重试');
+    return markdown;
+}
 
 /** Only bytes enter this API. Client filenames are display metadata, never disk paths. */
 export function parseReplyImage(input: unknown): ReplyImage {
@@ -60,7 +73,7 @@ export function parseTaskImages(input: unknown, context: unknown): string[] | un
     });
 }
 
-export function stageReplyImage(root: string, image: ReplyImage): { relative: string; cleanup: () => void } {
+export function stageReplyImage(root: string, image: ReplyImage): { directory: string; relative: string; cleanup: () => void } {
     let directory = '';
     try {
         directory = fs.mkdtempSync(path.join(root, '.keepwork-reply-'));
@@ -68,7 +81,7 @@ export function stageReplyImage(root: string, image: ReplyImage): { relative: st
         // Fixed basename also avoids Windows reserved client filenames such as CON.png.
         const filename = `image.${image.extension}`;
         fs.writeFileSync(path.join(directory, filename), image.bytes, { mode: 0o600, flag: 'wx' });
-        return { relative: `${path.basename(directory)}/${filename}`, cleanup: () => fs.rmSync(directory, { recursive: true, force: true }) };
+        return { directory, relative: `${path.basename(directory)}/${filename}`, cleanup: () => fs.rmSync(directory, { recursive: true, force: true }) };
     } catch {
         if (directory) { try { fs.rmSync(directory, { recursive: true, force: true }); } catch { /* no external mutation */ } }
         throw Error('无法准备图片附件，请检查工作目录权限');

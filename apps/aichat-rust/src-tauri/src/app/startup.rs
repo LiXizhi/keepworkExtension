@@ -19,7 +19,7 @@ use crate::dev_server::DevServer;
 use crate::files::NativeFiles;
 #[cfg(target_os = "macos")]
 use crate::launch_intents::parse_launch_url;
-use crate::launch_intents::{launch_url_from_args, LaunchIntents, LaunchUrl};
+use crate::launch_intents::{launch_url_from_args, LaunchIntents};
 use crate::login_startup::LoginStartup;
 use crate::page_connection::PageConnection;
 use crate::permissions::MediaGrants;
@@ -336,8 +336,8 @@ pub fn run() {
     }
 
     let mut launch_intents = LaunchIntents::new(settings_path.clone());
-    if launch_action == Some(LaunchUrl::Onboarding) {
-        launch_intents.offer_onboarding();
+    if let Some(action) = launch_action.clone() {
+        launch_intents.offer_action(action);
     }
     // Establish the launch default before the single-instance listener can
     // receive a newer Wake/Launch/Close intent. Setup must not overwrite it.
@@ -442,6 +442,7 @@ pub fn run() {
             }
 
             let _ = setup_native_menu_and_tray(&app_handle, &core_for_setup);
+            let _ = super::launch::listen_for_persona_notification_clicks(&app_handle);
             let dialogue_app = app_handle.clone();
             core_for_setup.remote_voice.dialogue.install(move |background| super::remote_dialogue::surface(&dialogue_app, background));
             let pet_app = app_handle.clone();
@@ -883,6 +884,7 @@ pub fn run() {
             main_window::desktop_main_document_ready,
             commands::desktop_report_startup_signin,
             super::launch::desktop_get_launch_intent,
+            super::launch::desktop_show_persona_notification,
             super::launch::desktop_wechat_connect_click,
             #[cfg(windows)]
             super::wechat_picture_folder::desktop_wechat_picture_folder,

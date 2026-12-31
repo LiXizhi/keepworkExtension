@@ -15,7 +15,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { configValue, confined, defaultMessageConfig, DEFAULT_PROMPT, digestMessage, dingTalkMessageId, dingTalkGroupAddress, dingTalkAddressedToSelf, incoming, Incoming, knowledgeContext, knowledgeDirectory, MessageConfig, readRules, RULE_DIR, trigger, conversationContext, automatedText, validDingTalkGroupTarget, quotedReplyContext } from './messagingPolicy';
 import { FeishuDelivery, feishuIdentity, pollFeishu, feishuConversation, feishuGroups, feishuNickname, setFeishuNickname, feishuGroupName, feishuSenderName, readFeishuHistory } from './messagingFeishu';
 import { DingTalkDelivery, DwsError, UnsupportedAiTag, AI_TAG_UNSUPPORTED, dws, listenDws, loginDws, dingtalkConversation, dingtalkQuote, dingtalkNickname, setDingtalkNickname, dingtalkGroupName, dingtalkSenderName, parseDingTalkContacts, deliverDingTalkContact } from './messagingDingtalk';
-import { replyImageCapability, ReplyImageMetadata, parseReplyImage, stageReplyImage, saveReplyImageLedger, imageSendReceipt, imageReceiptIds, coalesceImageEchoes } from './messagingImage';
+import { replyImageCapability, ReplyImageMetadata, parseReplyImage, inlineImageMarkdown, stageReplyImage, saveReplyImageLedger, imageSendReceipt, imageReceiptIds, coalesceImageEchoes } from './messagingImage';
 import { AnswerInput, BeforeSubmission, messagingExecutorChoice, restrictedCliAnswer, MessagingWorkers } from './messagingExecutor';
 import { MessagingNicknames, NicknameTarget, nicknameKey } from './messagingNicknames';
 import { MessageAgent, routeMessageAgents, agentNameMentioned, agentBrainInstructions, externalIdentity, nicknameAgentNames, normalizedAgentName } from './personaMessaging';
@@ -869,11 +869,14 @@ export class MessagingService {
             }
         }
         box.sends![requestId]=row.state;this.saveInbox();return row;}
-    async manualImageReply(owner:string,agentId:string,id:string,conversation:string,requestId:string,input:unknown){
+    async manualImageReply(owner:string,agentId:string,id:string,conversation:string,requestId:string,input:unknown,richText?:{caption:unknown}){
         this.assertAgentBinding(owner,agentId,id);
         if(typeof requestId!=='string'||!/^[\w-]{1,160}$/.test(requestId)||typeof conversation!=='string'||!conversation)throw Error('Invalid image reply');
         const image=parseReplyImage(input),runtime=this.get(id),binding=runtime.binding,root=binding.root,profile=binding.profile;
         if((binding.channel||'dingtalk')!=='dingtalk')throw Object.assign(Error('此渠道尚不支持图片附件，文字仍可发送'),{code:'UNSUPPORTED_FEATURE'});
+        const markdown=richText&&inlineImageMarkdown(richText.caption,`./image.${image.extension}`);
+        const body=richText ? richText.caption as string : `[图片附件] ${image.metadata.name}`;
+        if (richText) image.metadata.transport='markdown';
         const check=()=>{
             this.assertAgentBinding(owner,agentId,id);
             if(this.closed)throw Error('消息服务已停止');
@@ -888,7 +891,7 @@ export class MessagingService {
         const existing=()=>{
             const previous=box.messages.find(message=>message.id===requestId&&message.direction==='out');
             if(previous){
-                if(previous.conversation!==conversation||!previous.image||
+                if(previous.conversation!==conversation||!previous.image||(richText&&previous.text!==body)||
                     (Object.keys(image.metadata) as (keyof ReplyImageMetadata)[]).some(key=>previous.image![key]!==image.metadata[key]))throw Error('此请求编号已用于其他内容，请勿重复发送');
                 return {...previous,state:previous.state==='sending'?'unknown':previous.state};
             }
@@ -901,6 +904,23 @@ export class MessagingService {
         if(target.kind==='direct'&&!target.sender)throw Error('此会话缺少收件人，图片尚未发送');
         const staged=stageReplyImage(root,image);
         try{
+            if (markdown) {
+                if (this.inlineImagePreviews>=4) throw Error('图片发送繁忙，请稍后重试');
+                let preview;
+                this.inlineImagePreviews++;
+                try {
+                    preview=await dws(['chat','+messages-send','--as','user','--group','cid-fixture-only',
+                        '--markdown',markdown,'--profile',profile,'-f','json','--timeout','4','--dry-run','--ai-tag=false'],staged.directory,5000);
+                } catch (error) {
+                    if (error instanceof UnsupportedAiTag) throw Object.assign(Error(AI_TAG_UNSUPPORTED),{code:'UNSUPPORTED_FEATURE'});
+                    throw Error('无法验证钉钉图文发送能力，请检查钉钉 CLI 后重试');
+                } finally {
+                    this.inlineImagePreviews--;
+                }
+                check();const duplicate=existing();if(duplicate)return duplicate;
+                if (preview?.dry_run!==true || preview.executed!==false || preview.imageCount!==1)
+                    throw Object.assign(Error('当前钉钉 CLI 不支持图文同发，请更新钉钉 CLI 后重试'),{code:'UNSUPPORTED_FEATURE'});
+            }
             // A remote renewal may yield: recheck ownership, routing and duplicate identity afterwards.
             const coordinator=this.coordinator(runtime);
             if(this.coordinated(runtime)&&coordinator?.snapshot(this.resource(runtime)).online){
@@ -908,7 +928,7 @@ export class MessagingService {
             }
             check();const duplicate=existing();if(duplicate)return duplicate;
             if(Object.values(this.inbox).reduce((n,inbox)=>n+inbox.messages.filter(message=>message.image&&message.state==='sending').length,0)>=4)throw Error('图片发送繁忙，请稍后重试');
-            const row:InboxMessage={id:requestId,conversation,sender:target.sender,text:`[图片附件] ${image.metadata.name}`,time:Date.now(),kind:target.kind,direction:'out',state:'sending',image:image.metadata};
+            const row:InboxMessage={id:requestId,conversation,sender:target.sender,text:body,time:Date.now(),kind:target.kind,direction:'out',state:'sending',image:image.metadata};
             const alreadyPaused=box.paused.includes(conversation);
             if(!alreadyPaused)box.paused.push(conversation);
             box.messages.push(row);(box.sends||={})[requestId]='unknown';
@@ -922,7 +942,8 @@ export class MessagingService {
             runtime.queues.delete(conversation);
             try{
                 const result=await dws(['chat','+messages-send','--as','user',...(target.kind==='direct'?['--open-dingtalk-id',target.sender]:['--group',conversation]),
-                    '--msg-type','file','--file',staged.relative,'--idempotency-key',`${requestId}-image`,'--profile',profile,'-f','json','--yes','--ai-tag=false'],root);
+                    ...(markdown?['--markdown',markdown]:['--msg-type','file','--file',staged.relative]),
+                    '--idempotency-key',`${requestId}-image`,'--profile',profile,'-f','json','--yes','--ai-tag=false'],markdown?staged.directory:root);
                 row.state=imageSendReceipt(result)?'sent':'unknown';
                 Object.assign(row,imageReceiptIds(result,conversation,false,0,row.kind==='direct'&&conversation===row.sender));
             }catch(error){
@@ -933,7 +954,7 @@ export class MessagingService {
             // Metadata lookup is read-only and bounded; an older CLI must not turn an accepted send into a failure.
             if(row.remoteTaskId&&!row.remoteMessageId)await this.resolveImageTask(runtime,row);
             box.messages=coalesceImageEchoes(box.messages);
-            if(row.state==='failed')row.error||='钉钉拒绝发送图片附件，请检查登录与权限后重试';
+            if(row.state==='failed')row.error||=richText?'钉钉拒绝发送图文消息，请检查登录与权限后重试':'钉钉拒绝发送图片附件，请检查登录与权限后重试';
             else if(row.state==='unknown')row.error='发送结果未知，请在钉钉核实，勿重复发送';
             box.sends[requestId]=row.state;
             // A failed final write leaves the durable pre-send unknown receipt, never a replayable gap.
@@ -963,6 +984,7 @@ export class MessagingService {
     private identities = new Set<string>();
     private groupBallots = new Map<string,GroupBallot>();
     private listeners = new WeakMap<Runtime,symbol>();
+    private inlineImagePreviews = 0;
     private closed = false;
     private watchers = new Map<() => void, () => void>();
     readonly workers: MessagingWorkers;

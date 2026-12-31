@@ -1,5 +1,5 @@
 use crate::files::atomic_json_write;
-use crate::launch_intents::LaunchUrl;
+use crate::launch_intents::{LaunchUrl, TeamInvitation};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,7 +25,7 @@ pub struct DesktopLock {
     handle: Option<JoinHandle<()>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstanceAction {
     Wake,
     Replace,
@@ -123,10 +123,12 @@ impl DesktopLock {
                         // inherits O_NONBLOCK, which makes the command read fail
                         // with EAGAIN and silently drop the wake request.
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let timeout = Duration::from_millis(500);
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        let deadline = Instant::now() + timeout;
                         let mut command = Vec::with_capacity(16);
                         let mut byte = [0u8; 1];
-                        while command.len() < 128 {
+                        while command.len() < 640 && Instant::now() < deadline {
                             match stream.read(&mut byte) {
                                 Ok(0) => break,
                                 Ok(1) => {
@@ -148,8 +150,16 @@ impl DesktopLock {
                             }
                             b"BACKGROUND\n" => None,
                             _ => {
-                                let _ = stream.write_all(b"INVALID\n");
-                                continue;
+                                let invitation = std::str::from_utf8(&command)
+                                    .ok()
+                                    .and_then(|msg| msg.strip_prefix("LAUNCH join-team "))
+                                    .and_then(|msg| msg.strip_suffix('\n'))
+                                    .and_then(TeamInvitation::parse);
+                                let Some(invitation) = invitation else {
+                                    let _ = stream.write_all(b"INVALID\n");
+                                    continue;
+                                };
+                                Some(InstanceAction::Launch(LaunchUrl::JoinTeam(invitation)))
                             }
                         };
                         let response: &[u8] = if matches!(action, Some(InstanceAction::Launch(_))) {
@@ -209,16 +219,15 @@ impl DesktopLock {
         };
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        let msg = if replace {
-            "REPLACE\n"
-        } else if launch == Some(LaunchUrl::Onboarding) {
-            "LAUNCH onboarding\n"
-        } else if launch == Some(LaunchUrl::Open) {
-            "LAUNCH open\n"
-        } else if should_focus {
-            "WAKE\n"
-        } else {
-            "BACKGROUND\n"
+        let msg = match (replace, &launch, should_focus) {
+            (true, _, _) => "REPLACE\n".into(),
+            (_, Some(LaunchUrl::Onboarding), _) => "LAUNCH onboarding\n".into(),
+            (_, Some(LaunchUrl::Open), _) => "LAUNCH open\n".into(),
+            (_, Some(LaunchUrl::JoinTeam(invitation)), _) => {
+                format!("LAUNCH join-team {}\n", invitation.instance_payload())
+            }
+            (_, None, true) => "WAKE\n".into(),
+            (_, None, false) => "BACKGROUND\n".into(),
         };
         if stream.write_all(msg.as_bytes()).is_err() {
             return false;
@@ -236,9 +245,12 @@ impl DesktopLock {
                 _ => break,
             }
         }
-        if launch.is_some() && !replace && response == b"OK\n" {
-            // Older desktop hosts acknowledge unknown commands. Preserve the
-            // existing app and at least foreground it; onboarding stays manual.
+        if launch.is_some()
+            && !replace
+            && (response == b"OK\n"
+                || (matches!(launch, Some(LaunchUrl::JoinTeam(_))) && response != b"OK LAUNCH\n"))
+        {
+            // Older hosts may reject the action or close before reading all of it.
             return Self::ping_existing_with_launch(record, true, false, None);
         }
         if launch.is_some() && !replace {
@@ -369,6 +381,18 @@ mod tests {
             receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
             InstanceAction::Launch(LaunchUrl::Onboarding)
         );
+        let invitation = TeamInvitation::parse("KWT-AAAA-BBBB-CCCC?name=Design+%26+QA").unwrap();
+        let action = LaunchUrl::JoinTeam(invitation);
+        assert!(DesktopLock::ping_existing_with_launch(
+            &record,
+            true,
+            false,
+            Some(action.clone())
+        ));
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+            InstanceAction::Launch(action)
+        );
         let mut stream = TcpStream::connect(("127.0.0.1", record.wake_port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -389,6 +413,30 @@ mod tests {
 
     #[test]
     fn older_host_unknown_command_ack_falls_back_to_ordinary_wake() {
+        let team = TeamInvitation::parse("KWT-AAAA-BBBB-CCCC?name=Design").unwrap();
+        for (action, command, reply) in [
+            (LaunchUrl::Onboarding, "LAUNCH onboarding\n", "OK\n"),
+            (
+                LaunchUrl::JoinTeam(team),
+                "LAUNCH join-team KWT-AAAA-BBBB-CCCC?name=Design\n",
+                "INVALID\n",
+            ),
+        ] {
+            assert_eq!(
+                legacy_launch_messages(action, reply),
+                vec![command.as_bytes(), b"WAKE\n"]
+            );
+        }
+        let long_payload = format!("KWT-AAAA-BBBB-CCCC?name={}", "%E7%A0%94".repeat(60));
+        let invitation = TeamInvitation::parse(&long_payload).unwrap();
+        let command = format!("LAUNCH join-team {long_payload}\n");
+        assert_eq!(
+            legacy_launch_messages(LaunchUrl::JoinTeam(invitation), ""),
+            vec![&command.as_bytes()[..128], b"WAKE\n"]
+        );
+    }
+
+    fn legacy_launch_messages(action: LaunchUrl, reply: &'static str) -> Vec<Vec<u8>> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let record = LockRecord {
             pid: 1,
@@ -397,21 +445,21 @@ mod tests {
         };
         let worker = thread::spawn(move || {
             let mut messages = Vec::new();
-            for _ in 0..2 {
+            for response in [reply, "OK\n"] {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let mut message = Vec::new();
                 let mut byte = [0u8];
-                while stream.read(&mut byte).unwrap() == 1 {
+                while message.len() < 128 && stream.read(&mut byte).unwrap() == 1 {
                     message.push(byte[0]);
                     if byte[0] == b'\n' {
                         break;
                     }
                 }
                 messages.push(message);
-                stream.write_all(b"OK\n").unwrap();
+                stream.write_all(response.as_bytes()).unwrap();
             }
             messages
         });
@@ -419,12 +467,9 @@ mod tests {
             &record,
             true,
             false,
-            Some(LaunchUrl::Onboarding)
+            Some(action)
         ));
-        assert_eq!(
-            worker.join().unwrap(),
-            vec![b"LAUNCH onboarding\n".to_vec(), b"WAKE\n".to_vec()]
-        );
+        worker.join().unwrap()
     }
 
     #[test]

@@ -13,7 +13,8 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
         if(req.method==='POST'){
             if(!String(req.headers['content-type']).startsWith('application/json'))throw Error('JSON required');
             const task = parts.length===4 && action==='messages' && id!=='circles' && id!=='messaging-computers';
-            const limit = task ? 12*1024*1024 : parts.length===4&&action==='reply-image'?7*1024*1024+65536:131072;
+            const imageReply = parts.length===4 && (action==='reply-image' || action==='reply-rich-text');
+            const limit = task ? 12*1024*1024 : imageReply ? 7*1024*1024+65536 : 131072;
             const chunks:Buffer[]=[];let size=0;
             for await(const chunk of req){
                 const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
@@ -96,6 +97,7 @@ export async function handlePersonaHttp(req:http.IncomingMessage,res:http.Server
                 send(200,await messaging.manualReply(owner,id,input.binding,input.conversation,input.requestId,input.text,true,action!=='reply-untagged'));return;
             case 'inbox-images':send(200,await messaging.inboxImages(owner,id,input.binding,input.conversation,input.messageId));return;
             case 'reply-image':send(200,await messaging.manualImageReply(owner,id,input.binding,input.conversation,input.requestId,input.image));return;
+            case 'reply-rich-text':send(200,await messaging.manualImageReply(owner,id,input.binding,input.conversation,input.requestId,input.image,{caption:input.text}));return;
             case 'channel-start':messaging.assertAgentBinding(owner,id,input.binding);await messaging.start(input.binding);send(200,{ok:true});return;
             case 'channel-stop':messaging.assertAgentBinding(owner,id,input.binding);messaging.stop(input.binding);send(200,{ok:true});return;
             default:send(404,{error:'Unknown Agent operation',code:'UNSUPPORTED_FEATURE'});

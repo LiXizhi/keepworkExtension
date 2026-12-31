@@ -78,6 +78,19 @@ if args[:2] != ['chat', '+messages-send']:
         log.write(json.dumps(args) + '\n')
     print(json.dumps({'error': {'code': 'fixture_metadata_unavailable'}}))
     raise SystemExit(2)
+markdown = arg('--markdown')
+report_root = root.parent if markdown else root
+mode = (report_root / '.fixture-outcome').read_text().strip() if (report_root / '.fixture-outcome').exists() else 'sent'
+if '--dry-run' in args:
+    assert markdown and '--yes' not in args and arg('--group') == 'cid-fixture-only'
+    print(json.dumps({'dry_run': True, 'executed': False, 'imageCount': 1 if mode != 'legacy-markdown' else 0}))
+    raise SystemExit(0)
+if markdown:
+    assert '--yes' in args
+    assert {p.name for p in root.iterdir()} == {'image.png'}
+    assert root.name.startswith('.keepwork-reply-') and markdown.endswith('![图片](./image.png)')
+    assert (root / 'image.png').read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+root = report_root
 calls = root / '.fixture-calls'
 count = len(calls.read_text().splitlines()) if calls.exists() else 0
 record = {'args': args, 'cwd': str(root), 'file': arg('--file')}
@@ -88,7 +101,6 @@ if record['file'] is not None:
     shutil.copyfile(path, root / ('.fixture-captured-' + str(count)))
 with open(calls, 'a') as log:
     log.write(json.dumps(record) + '\n')
-mode = (root / '.fixture-outcome').read_text().strip() if (root / '.fixture-outcome').exists() else 'sent'
 if mode == 'hold':
     deadline = time.monotonic() + 8
     while not (root / '.fixture-release').exists() and time.monotonic() < deadline:
@@ -922,7 +934,7 @@ async fn http_capability_image_route_and_legacy_text_preserve_existing_contracts
     assert_eq!(view["dingtalkInboxAiTagVersion"], 1);
     assert_eq!(
         view["replyImage"],
-        json!({"version":1,"transport":"file","maxBytes":MAX_IMAGE,"mimeTypes":["image/png","image/jpeg","image/gif","image/webp"]})
+        json!({"version":1,"transport":"file","maxBytes":MAX_IMAGE,"mimeTypes":["image/png","image/jpeg","image/gif","image/webp"],"richTextVersion":1})
     );
     let (_, feishu) = http(
         &state,
@@ -1004,6 +1016,45 @@ async fn http_capability_image_route_and_legacy_text_preserve_existing_contracts
     let (_, replay) = http(&state, "POST", &text_route, OWNER, Some(input)).await;
     assert_eq!(row, replay);
     assert_eq!(f.calls().len(), 5);
+    f.assert_clean();
+    f.finish(&state.messaging).await;
+}
+
+#[tokio::test]
+async fn rich_text_sends_one_message_and_refuses_legacy_cli_without_mutating() {
+    let _env = CLI_ENV.lock().await;
+    let f = Fixture::new();
+    let state = f.http_state().await;
+    let route = format!("/agents/personas/{PERSONA}/reply-rich-text");
+    let caption = "测试\n![文字](secret.png)";
+    let input = json!({"binding":BINDING,"conversation":DIRECT,"requestId":"rich-id","image":f.image(),"text":caption});
+    f.mode("legacy-markdown");
+    let (status, unsupported) = http(&state, "POST", &route, OWNER, Some(input.clone())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{unsupported}");
+    assert!(f.calls().is_empty());
+    f.mode("sent");
+    let (status, sent) = http(&state, "POST", &route, OWNER, Some(input.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["image"]["transport"], "markdown");
+    assert_eq!(sent["text"], caption);
+    assert_eq!(sent["state"], "sent");
+    let calls = f.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(argument(&calls[0], "--open-dingtalk-id"), Some(PEER));
+    assert_eq!(argument(&calls[0], "--file"), None);
+    assert_eq!(argument(&calls[0], "--text"), None);
+    assert_eq!(
+        argument(&calls[0], "--markdown"),
+        Some("测试  \n&#33;&#91;文字&#93;(secret&#46;png)\n\n![图片](./image.png)")
+    );
+    f.mode("legacy-markdown");
+    let (_, replay) = http(&state, "POST", &route, OWNER, Some(input.clone())).await;
+    assert_eq!(replay, sent);
+    let mut changed = input;
+    changed["text"] = json!("另一条正文");
+    let (status, _) = http(&state, "POST", &route, OWNER, Some(changed)).await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(f.calls().len(), 1);
     f.assert_clean();
     f.finish(&state.messaging).await;
 }
