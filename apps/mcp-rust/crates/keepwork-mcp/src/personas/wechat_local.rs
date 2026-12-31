@@ -484,6 +484,13 @@ fn store_verified_page(
     Ok(())
 }
 
+fn media_placeholder(message: &Value) -> bool {
+    matches!(
+        message["text"].as_str(),
+        Some("[图片]" | "[动画表情]" | "[视频]")
+    )
+}
+
 // Only a continuous, unambiguous overlap can extend a history. A Qt runtime
 // id, a sidebar preview or an image placeholder alone is not a message id.
 pub(super) fn new_bubbles<'a>(old: &[Value], visible: &'a [Value], fits: bool) -> &'a [Value] {
@@ -498,10 +505,7 @@ pub(super) fn new_bubbles<'a>(old: &[Value], visible: &'a [Value], fits: bool) -
     };
     for n in (1..=old.len().min(visible.len())).rev() {
         let tail = &old[old.len() - n..];
-        if tail
-            .iter()
-            .all(|m| matches!(m["text"].as_str(), Some("[图片]" | "[动画表情]" | "[视频]")))
-        {
+        if tail.iter().all(media_placeholder) {
             break;
         }
         let mut matches = visible
@@ -537,9 +541,6 @@ pub(super) fn screen_updates(
         || visible.is_empty()
         || input["includeLatestPage"] != true
         || source["latestVerified"] != true
-        || old
-            .last()
-            .is_some_and(|m| visible.iter().any(|v| v["text"] == m["text"]))
         || old.windows(visible.len()).any(|block| {
             block
                 .iter()
@@ -549,9 +550,34 @@ pub(super) fn screen_updates(
     {
         return added.to_vec();
     }
-    let mut latest = visible.to_vec();
+    // A repeated media label proves neither continuity nor that the entire
+    // verified screen is old. Show only the unseen suffix after the ambiguity.
+    let mut latest = visible;
+    if let Some(tail) = old.last() {
+        if let Some(i) = visible.iter().rposition(|m| m["text"] == tail["text"]) {
+            if !media_placeholder(tail) {
+                return vec![];
+            }
+            latest = &visible[i + 1..];
+            if latest.is_empty()
+                || latest.iter().all(media_placeholder)
+                || latest.iter().any(|m| old.iter().any(|v| v["text"] == m["text"]))
+            {
+                return vec![];
+            }
+        }
+    }
+    let mut latest = latest.to_vec();
     latest[0]["gapBefore"] = json!(true);
     latest
+}
+
+// Directory timestamps can be newer than the last visible time separator.
+// Keep the bubble time unchanged so it still matches the next viewport.
+pub(super) fn latest_time(source: &Value) -> Option<&str> {
+    source["latestTime"]
+        .as_str()
+        .filter(|_| source["latestVerified"] == true)
 }
 
 // Publish only the new suffix of this exact saved page. An OCR poll has
@@ -632,8 +658,9 @@ pub(super) fn refresh(
                 .chars()
                 .take(160)
                 .collect::<String>());
-            if last["time"].is_string() {
-                row["time"] = last["time"].clone();
+            let verified_time = if ocr { None } else { latest_time(source) };
+            if let Some(time) = verified_time.or_else(|| last["time"].as_str()) {
+                row["time"] = json!(time);
             }
             save_rows(db, scope, &dir.rows, dir.saved, dir.complete)?;
         }

@@ -341,6 +341,77 @@ async fn passive_sticker_frames_are_display_only_and_do_not_duplicate_the_bubble
 }
 
 #[tokio::test]
+async fn verified_reply_after_an_image_tail_survives_a_rescan_and_appends_once() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    let mut history = bubbles(1, 100, "limit");
+    history["messages"][99]["text"] = json!("[图片]");
+    f.mock.lock().unwrap().receipt = Some(history);
+    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let mut scan = user_action(&view, "directory-sync");
+    scan["confirmed"] = json!(true);
+    let mut rows = roster(65, true);
+    rows["rows"][0]["preview"] = json!("成员: 收到");
+    rows["rows"][0]["time"] = json!("10:05");
+    f.mock.lock().unwrap().snapshot = rows;
+    let view = f.action(scan).await.unwrap();
+    let reply = "收到\n引用 成员 的消息 : 原文";
+    let mut screen = json!({"recipient":"会话1","verified":true,"messages":[
+        {"text":"[图片]","direction":"incoming"},
+        {"text":reply,"direction":"incoming","time":"10:03"}]});
+    f.mock.lock().unwrap().receipt = Some(screen.clone());
+    f.action(follow(&view)).await.unwrap();
+    let mut poll = user_action(&view, "directory-refresh");
+    poll["windowsChatRefreshVersion"] = json!(1);
+    poll["localSavedAt"] = saved["localSavedAt"].clone();
+    poll["includeLatestPage"] = json!(true);
+    assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([]));
+    screen["latestVerified"] = json!(true);
+    screen["latestTime"] = json!("10:05");
+    f.mock.lock().unwrap().receipt = Some(screen);
+    let delta = f.action(poll.clone()).await.unwrap();
+    assert_eq!(delta["latestTime"], "10:05");
+    assert_eq!(delta["messages"][0]["time"], "10:03");
+    let updated = f.service.view("owner", "persona");
+    assert_eq!(updated["directoryRows"][0]["time"], "10:05");
+    assert_eq!(updated["localHistory"]["rows"][0]["time"], "10:05");
+    assert_eq!(delta["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["messages"][0]["text"], reply);
+    assert_eq!(delta["messages"][0]["gapBefore"], true);
+    assert_eq!(delta["localState"], "partial");
+    poll["localSavedAt"] = delta["localSavedAt"].clone();
+    assert_eq!(f.action(poll).await.unwrap()["messages"], json!([]));
+    let page = f
+        .action(user_action(&view, "read-local-history"))
+        .await
+        .unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(page["messages"][98]["text"], "[图片]");
+    assert_eq!(page["messages"][99]["text"], reply);
+}
+
+#[test]
+fn latest_screen_never_treats_repeated_media_as_proof_of_a_new_message() {
+    let request = json!({"includeLatestPage":true});
+    let verified = json!({"latestVerified":true});
+    for label in ["[图片]", "[动画表情]", "[视频]"] {
+        let media = json!({"text":label});
+        let old = [json!({"text":"重复"}), media.clone()];
+        for text in [label, "[图片]", "重复"] {
+            let visible = [media.clone(), json!({"text":text})];
+            assert!(local::screen_updates(&old, &visible, &request, &verified).is_empty());
+        }
+        let visible = [media, json!({"text":"新消息"})];
+        assert!(local::screen_updates(&old, &visible, &json!({}), &verified).is_empty());
+        assert!(local::screen_updates(&old, &visible, &request, &json!({})).is_empty());
+        assert_eq!(
+            local::screen_updates(&old, &visible, &request, &verified),
+            vec![json!({"text":"新消息","gapBefore":true})]
+        );
+    }
+}
+
+#[tokio::test]
 async fn passive_refresh_shows_a_verified_latest_screen_after_a_gap_and_repairs_it_on_sync() {
     let f = Fixture::new();
     let view = synced(&f).await;

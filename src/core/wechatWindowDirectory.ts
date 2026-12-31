@@ -1948,7 +1948,7 @@ function Read-WxDirectory($grant,$target,[bool]$retry=$true) {
     }
     return $result
 }
-function Assert-WxSelected($packet) {
+function Assert-WxSelected($packet,[switch]$ReturnRow) {
     $grant=$packet.window
     $root=Get-SendRoot $grant
     if (!(Test-RecipientTitle $root $grant.pid $packet.recipient)) { throw 'chat-target' }
@@ -1956,15 +1956,26 @@ function Assert-WxSelected($packet) {
     if (!$sessions -or $sessions.Current.ProcessId -ne $grant.pid) { throw 'chat-target' }
     $matches=0
     foreach ($row in $sessions.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) {
-        if ((Get-WxRowKey $row) -cne $packet.rowKey) { continue }
+        $key=Get-WxRowKey $row
+        if ($ReturnRow -and $row.Current.AutomationId -ceq ('session_item_'+$packet.recipient) -and
+            $key -cne $packet.rowKey) { throw 'chat-ambiguous' }
+        if ($key -cne $packet.rowKey) { continue }
         $selection=$null
+        $verified=Read-Row $row
         if ($row.Current.ProcessId -ne $grant.pid -or $row.Current.IsOffscreen -or
-            (Read-Row $row).name -cne $packet.recipient -or
+            $verified.name -cne $packet.recipient -or
             !$row.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection) -or
             !$selection.Current.IsSelected) { throw 'chat-target' }
+        if ($ReturnRow) {
+            if ($row.Current.ClassName -cne 'mmui::ChatSessionCell' -or
+                $row.Current.AutomationId -cne ('session_item_'+$packet.recipient) -or
+                (Get-WxRowKey $row) -cne $key) { throw 'chat-target' }
+            $verified.key=$key
+        }
         $matches++
     }
     if ($matches -ne 1) { throw 'chat-target' }
+    if ($ReturnRow) { return $verified }
 }
 function Assert-WxTarget($packet,[bool]$locate) {
     if (!$packet.rowKey) { return }

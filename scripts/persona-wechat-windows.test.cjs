@@ -104,13 +104,16 @@ test('Windows history requires a directory, read consent, an offered grant and a
 test('Windows directory requires the selected row id as well as the title',{skip:process.platform!=='win32'},()=>{
     const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
     const script=source.slice(source.indexOf('function Get-WxRowKey('),source.indexOf('function Get-WxPage('))+
+        source.slice(source.indexOf('function Find-WxTargetRow('),source.indexOf('function Read-WxDirectory('))+
+        source.slice(source.indexOf('function Get-WxOpenRow('),source.indexOf('function Read-WxOpenChat('))+
         source.slice(source.indexOf('function Assert-WxSelected('),source.indexOf('function Assert-WxTarget('));
     const fixture=`
         $ErrorActionPreference='Stop'
         Add-Type -AssemblyName UIAutomationClient
         function Get-SendRoot($grant){return 1}
         function Test-RecipientTitle($root,$processId,$name){return $true}
-        function Read-Row($item){return @{name='Test'}}
+        function Read-Row($item){return @{name='Test';preview='Latest'}}
+        function Get-WxPage($grant){return @{rows=@($script:visible)}}
         function Find-SessionList($root){return $script:list}
         $script:row=[pscustomobject]@{Current=@{ProcessId=7;IsOffscreen=$false}}
         $script:row | Add-Member ScriptMethod GetRuntimeId {return @(4,2)}
@@ -134,7 +137,23 @@ test('Windows directory requires the selected row id as well as the title',{skip
         $script:row.Current.AutomationId='session_item_Test'
         $packet.rowKey=Get-WxRowKey $script:row
         Assert-WxSelected $packet
+        $target=@{key=$packet.rowKey;name=$packet.recipient}
+        $script:visible=@{name='Other';key='4.3'}
+        $result=Get-WxOpenRow $packet $target
+        if($result.key -cne $packet.rowKey -or $result.preview -cne 'Latest'){throw 'selected cell outside list lost'}
+        $script:visible=@{name='Test';key=$target.key;cut=$true}
+        if((Get-WxOpenRow $packet $target).preview -cne 'Latest'){throw 'partially clipped selection lost'}
+        $script:visible=@{name='Test';key='4.3'}
+        try {Get-WxOpenRow $packet $target;throw 'same name accepted'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
+        $script:visible=@{name='Other';key='4.3'}
+        $script:selected=$false
+        try {Get-WxOpenRow $packet $target;throw 'unselected fallback'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
+        $script:selected=$true
+        $script:row.Current.IsOffscreen=$true
+        try {Get-WxOpenRow $packet $target;throw 'offscreen fallback'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
+        $script:row.Current.IsOffscreen=$false
         $script:row.Current.AutomationId='session_item_Next'
+        try {Get-WxOpenRow $packet $target;throw 'recycled fallback'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
         try {Assert-WxSelected $packet;throw 'recycled cell accepted'}catch{if($_.Exception.Message -ne 'chat-target'){throw}}
         'ok'
     `;
@@ -1451,7 +1470,7 @@ test('chat media deduplicates verified avatars and opens only an unchanged uniqu
     {skip:process.platform !== 'win32'}, () => {
     const {wechatWindowScript}=require('../src/core/wechatWindowScript.ts');
     const names=['Get-WechatNoticeKey','Test-WxSticker','Get-WxVideoDuration','Get-WxHistoryPage','Add-WxChatAvatars','Find-WxChatImage','Seek-WxChatImage','Open-WxChatImage',
-        'Read-WxOpenChat','Add-WxStickerMotion','Test-WxStickerSlot','ConvertTo-WxStickerGif',
+        'Get-WxOpenRow','Read-WxOpenChat','Add-WxStickerMotion','Test-WxStickerSlot','ConvertTo-WxStickerGif',
         'Find-WxTargetRow','Assert-WxTarget','Read-ChatWindow'];
     const functions=names.map(name=>{
         const start=wechatWindowScript.indexOf('function '+name+'(');

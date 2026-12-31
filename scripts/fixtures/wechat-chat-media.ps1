@@ -70,7 +70,7 @@ $list | Add-Member ScriptMethod FindAll {
         }
         if ($y -eq 140 -and [WxWindow]::frames) {
             $item.Current.ClassName='mmui::ChatBubbleReferItemView'
-            $item.Current.Name='动画表情'
+            $item.Current.Name=if ($script:namedSticker) { '动画表情 [示例]' } else { '动画表情' }
             $script:sticker=$item
         }
         $item
@@ -121,6 +121,24 @@ $packet.previousStickerView=$peek.stickerView
 $before=[WxWindow]::samples
 $again=Read-WxOpenChat $packet
 if ($again.messages[2].text -cne '[动画表情]' -or [WxWindow]::samples -ne $before+1) {throw 'repeated GIF capture'}
+# A named sticker at the newest edge uses a different label in the list.
+# It must still yield an animated preview, even after an unnamed sticker.
+$script:namedSticker=$true
+$list.Current.BoundingRectangle=[Windows.Rect]::new(0,0,400,200)
+$script:visible[0].preview='[动画表情] 示例'
+$script:visible[0].time='10:05'
+$packet.includeLatestPage=$true
+$named=Read-WxOpenChat $packet
+if (!$named.latestVerified -or $named.latestTime -cne '10:05' -or $named.messages.Count -ne 3 -or
+    $named.messages[-1].text -cne '[动画表情]' -or $named.messages[-1].imagePreview -cnotmatch '^data:image/gif;base64,R0lGODlh') {
+    throw 'named sticker refresh lost the latest GIF or session time'
+}
+$packet.previousStickerView=$named.stickerView
+$before=[WxWindow]::samples
+$again=Read-WxOpenChat $packet
+if (!$again.latestVerified -or [WxWindow]::samples -ne $before+1) {throw 'named sticker sampled twice'}
+$script:namedSticker=$false
+$list.Current.BoundingRectangle=[Windows.Rect]::new(0,0,400,270)
 if ($motion.text -cne '[动画表情]' -or $motion.direction -ne 'outgoing' -or $motion.ContainsKey('imageKey') -or
     $motion.imagePreview -cnotmatch '^data:image/gif;base64,R0lGODlh' -or $motion.imagePreview.Length -gt 98304) {throw 'invalid animated preview'}
 $bytes=[IO.MemoryStream]::new([Convert]::FromBase64String($motion.imagePreview.Split(',')[1]))

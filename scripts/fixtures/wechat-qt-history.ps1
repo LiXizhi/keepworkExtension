@@ -487,8 +487,22 @@ $script:peekPreview='Different latest message'
 $cases.olderPeek=Read-WxOpenChat $peek
 $script:peekPreview='From WeChat'
 $cases.latestPeek=Read-WxOpenChat $peek
+$script:peekPreview='Member: Done'
+$script:pages[0].rows[-1].message.text="Done`r`n引用 Member 的消息 : Original"
+$cases.quotedPeek=Read-WxOpenChat $peek
+$script:pages[0].rows[-1].message.text="Done`nOrdinary second line"
+$cases.multilinePeek=Read-WxOpenChat $peek
+$script:pages[0].rows[-1].message.text="Different`n引用 Member 的消息 : Done"
+$cases.unrelatedQuotePeek=Read-WxOpenChat $peek
+$script:pages[0].rows[-1].message.text="Done`n引用 Member 的消息 : "
+$cases.emptyQuotePeek=Read-WxOpenChat $peek
 $script:peekPreview=$script:pages[0].rows[-1].message.text='[动画表情]'
 $cases.stickerPeek=Read-WxOpenChat $peek
+$script:pages[0].rows[-1].stickerPreview='[动画表情] 示例'
+$script:peekPreview='[动画表情] 示例'
+$cases.namedStickerPeek=Read-WxOpenChat $peek
+$script:peekPreview='[动画表情] 另一张'
+$cases.otherStickerPeek=Read-WxOpenChat $peek
 $script:pages[0].cutBottom=$true
 try { Read-WxOpenChat $peek | Out-Null } catch { $cases.clippedPeek=$_.Exception.Message }
 $peek.recipient='Another chat'
@@ -534,6 +548,13 @@ $script:items+=(New-QtItem 5 'ChatBubbleReferItemView' '动画表情' -height 52
 $script:items+=(New-QtItem 6 'ChatBubbleReferItemView' 'Other card')
 $cases.stickers=Invoke-HistoryCase 'stickers' @((& $parsePage $packet $list))
 $originalItems=$script:items[0..5]
+$script:items=$originalItems+@(
+    New-QtItem 5 'ChatBubbleReferItemView' '动画表情 [示例]' -height 52
+    New-QtItem 6 'ChatBubbleReferItemView' '动画表情 [示例] other card'
+)
+$named=& $parsePage $packet $list
+$cases.namedPreview=($named.rows | Where-Object { $_.sticker }).stickerPreview
+$cases.namedStickers=Invoke-HistoryCase 'stickers' @($named)
 
 # Exercise the real page parser, GIF encoder and overlap merger. Only the
 # older views contain the sticker. The newest view supplies the reply context.

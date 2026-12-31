@@ -360,7 +360,8 @@ function Test-WxHistoryStamp([string]$text) {
 function Test-WxSticker($control) {
     # The Qt class is shared with other cards. Neither a text bubble with
     # this name nor an arbitrary reference card is a sticker.
-    return $control.ClassName -ceq 'mmui::ChatBubbleReferItemView' -and $control.Name -cin '动画表情','[动画表情]'
+    return $control.ClassName -ceq 'mmui::ChatBubbleReferItemView' -and
+        $control.Name -cmatch '\A(?:\[动画表情\]|动画表情(?: \[[^\[\]\r\n]{1,64}\])?)\z'
 }
 function Get-WxVideoDuration($control) {
     # WeChat 4 exposes "视频 0:20" on the same Qt class as stickers and
@@ -505,6 +506,11 @@ function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
         } elseif ($c.AutomationId -cmatch '(?:^|\.)chat_bubble_item_view$' -and
                   ($c.ClassName -cin 'mmui::ChatTextItemView','mmui::ChatImageItemView' -or $null -ne $duration -or (Test-WxSticker $c))) {
             $row.sticker=$c.ClassName -ceq 'mmui::ChatBubbleReferItemView' -and $null -eq $duration
+            # Keep the media placeholder in history. The list formats the
+            # optional name differently from the bubble: [动画表情] Name.
+            if ($row.sticker -and $c.Name -cmatch '\A动画表情 \[(.+)\]\z') {
+                $row.stickerPreview='[动画表情] '+$Matches[1]
+            }
             $row.videoDuration=$duration
             $row.sawTop=$rect.Top -ge $area.Top-1
             $row.sawBottom=$rect.Bottom -le $area.Bottom+1
@@ -593,7 +599,7 @@ function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
     $rows=@($rows | Sort-Object { $_.top })
     # Qt recycles runtime ids. A position match after restoration must survive
     # new ids, but changes to text, type or coordinates must invalidate it.
-    $mark=($rows | ForEach-Object { "$($_.top)/$($_.bottom)/$($_.kind)/$($_.stamp)/$($_.videoDuration)/$($_.message.text.Length)/$($_.message.text)/$($_.partial.text)" }) -join '|'
+    $mark=($rows | ForEach-Object { "$($_.top)/$($_.bottom)/$($_.kind)/$($_.stamp)/$($_.videoDuration)/$($_.stickerPreview)/$($_.message.text.Length)/$($_.message.text)/$($_.partial.text)" }) -join '|'
     $atTop=$rows.Count -gt 0 -and [Math]::Abs($rows[0].top) -le 1
     $fits=$atTop -and $rows[-1].bottom -lt $area.Height-2
     $cutBottom=$rows.Count -gt 0 -and $rows[-1].bottom -gt $area.Height+1
@@ -1170,13 +1176,25 @@ function Add-WxChatAvatars($result,$history) {
     }
     if ($photos.Count) { $result.avatarPreviews=$photos.ToArray() }
 }
+# Qt can move the selected cell just outside the list when new messages
+# reorder it. Only a passive read may use that cell, never a click or scan.
+function Get-WxOpenRow($packet,$target) {
+    $rows=(Get-WxPage $packet.window).rows
+    $row=Find-WxTargetRow $rows $target
+    if ($row) { return $row }
+    if ($target.key -cnotmatch '#[A-F0-9]{64}$' -or $packet.rowKey -cne $target.key -or
+        @($rows | Where-Object { $_.name -ceq $target.name -and $_.key -cne $target.key }).Count) {
+        throw 'chat-target'
+    }
+    return Assert-WxSelected $packet -ReturnRow
+}
 # A passive refresh must never use Read-ChatWindow: even a visible-only
 # manual read may restore a minimized window, navigate, or request focus.
 function Read-WxOpenChat($packet) {
     $grant=$packet.window
     if ($grant.chatReadVersion -ne 1 -or $grant.history -ne $true -or !$packet.rowKey) { throw 'chat-permission' }
     $target=@{key=$packet.rowKey;name=$packet.recipient;context=$packet.rowContext}
-    $row=Find-WxTargetRow (Get-WxPage $grant).rows $target
+    $row=Get-WxOpenRow $packet $target
     if (!$row) { throw 'chat-target' }
     $packet.rowKey=$row.key
     Assert-WxSelected $packet
@@ -1221,13 +1239,22 @@ function Read-WxOpenChat($packet) {
     if ($packet.includeLatestPage -and $messages.Count -and $page.rows[-1].message -and
         ($page.fits -or [Math]::Abs($page.area.Height-$page.rows[-1].bottom) -le 2) -and $row.preview) {
         $last=$messages[-1].text.Trim()
+        if ($page.rows[-1].stickerPreview) { $last=$page.rows[-1].stickerPreview }
+        # A Qt reply includes its quoted context, while the session row shows
+        # only the reply. Keep the entire bubble for display and deduplication.
+        if ($last -cmatch '\A([^\r\n]+)\r?\n引用 [^\r\n]{1,128} 的消息 : \S') {
+            $last=$Matches[1].Trim()
+        }
         if ($last -and ($row.preview -ceq $last -or
                 $row.preview.EndsWith(': '+$last,[StringComparison]::Ordinal))) {
-            $current=Find-WxTargetRow (Get-WxPage $grant).rows $target
+            $current=Get-WxOpenRow $packet $target
             if ($current -and $current.key -ceq $row.key -and $current.preview -ceq $row.preview -and
                 $current.time -ceq $row.time) {
                 Assert-WxHistoryList $packet $list
                 $result.latestVerified=$true
+                # The transcript groups bubbles under one time separator.
+                # Preserve the separately verified session time for the list.
+                if ($current.time -cmatch '\A(?:[01]?\d|2[0-3]):[0-5]\d\z') { $result.latestTime=$current.time }
             }
         }
     }

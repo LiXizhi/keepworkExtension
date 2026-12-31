@@ -584,7 +584,10 @@ impl PersonaWechat {
                 .chars()
                 .take(160)
                 .collect();
-            if let Some(time) = last["time"].as_str() {
+            if let Some(time) = local::latest_time(&value) {
+                row.time = time.to_owned();
+                result["latestTime"] = json!(time);
+            } else if let Some(time) = last["time"].as_str() {
                 row.time = time.to_owned();
             }
             b.directory.rows = rows;
