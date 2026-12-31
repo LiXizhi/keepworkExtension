@@ -8,6 +8,17 @@
 - (void)load { self.loads++; }
 @end
 
+@interface FixturePageObserver : NSObject <WKScriptMessageHandler>
+@property(nonatomic,copy) NSString *state;
+@end
+
+@implementation FixturePageObserver
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    assert(message.frameInfo.mainFrame && [message.body isKindOfClass:NSString.class]);
+    self.state = message.body;
+}
+@end
+
 static void ignored(void *context, const char *text) {}
 static void waitFor(BOOL (^condition)(void)) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
@@ -60,6 +71,9 @@ int main(int argc,const char **argv) {
         } else return 0;
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];
         config.websiteDataStore = chatStore(profile);
+        FixturePageObserver *pageObserver = [FixturePageObserver new];
+        [config.userContentController addScriptMessageHandler:pageObserver
+            contentWorld:WKContentWorld.defaultClientWorld name:@"kwChatPage"];
         if (@available(macOS 14.0,*)) config.preferences.inactiveSchedulingPolicy=WKInactiveSchedulingPolicyNone;
         assert(config.websiteDataStore.persistent && !chatStore(nil).persistent);
         WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,1024,720) configuration:config];
@@ -150,18 +164,16 @@ int main(int argc,const char **argv) {
                 "if(row.classList.contains('active'))body.append(msg);else{row.historyNodes.push(msg);row.querySelector('i')?.remove();row.insertAdjacentHTML('beforeend','<i class=unread>2</i>');}}",@{});
             NSString *bg=source(@"src-tauri/src/wechat_background.js",origin);
             NSString *monitor=source(@"src-tauri/src/wechat_page.js",origin);
-            monitor=[monitor stringByReplacingOccurrencesOfString:@"window.webkit.messageHandlers.kwChatPage.postMessage(next)" withString:@"globalThis.observed=next"];
             run(web,monitor,@{});
-            NSString *observed=@"await new Promise(r=>setTimeout(r,350));return globalThis.observed";
-            assert([run(web,observed,@{}) isEqual:@"online"]);
+            waitFor(^BOOL{ return [pageObserver.state isEqual:@"online"]; });
             run(web,@"document.body.insertAdjacentHTML('beforeend','<div class=login_box><button class=tip>Scan</button></div>')",@{});
-            assert([run(web,observed,@{}) isEqual:@"offline"]);
+            waitFor(^BOOL{ return [pageObserver.state isEqual:@"offline"]; });
             run(web,@"document.querySelector('.login_box').remove()",@{});
-            assert([run(web,observed,@{}) isEqual:@"online"]);
+            waitFor(^BOOL{ return [pageObserver.state isEqual:@"online"]; });
             run(web,@"document.body.style.display='none'",@{});
-            assert([run(web,observed,@{}) isEqual:@"blank"]);
+            waitFor(^BOOL{ return [pageObserver.state isEqual:@"blank"]; });
             run(web,@"document.body.style.display=''",@{});
-            assert([run(web,observed,@{}) isEqual:@"online"]);
+            waitFor(^BOOL{ return [pageObserver.state isEqual:@"online"]; });
             run(web,@"document.body.insertAdjacentHTML('beforeend','<div role=dialog>Verify</div>')",@{});
             assert([run(web,bg,@{@"op":@"read-all"}) isEqual:@"paused"]);
             run(web,@"document.querySelector('[role=dialog]').remove()",@{});
@@ -203,7 +215,8 @@ int main(int argc,const char **argv) {
             assert([run(web,bg,poll) isEqual:@"idle"]);
             NSDictionary *waitForMessage=@{@"op":@"background-wait"};
             web.hidden=YES;
-            assert([run(web,observed,@{}) isEqual:@"online"]);
+            run(web,@"await new Promise(r=>setTimeout(r,350));",@{});
+            assert([pageObserver.state isEqual:@"online"]);
             for (int turn=0; turn<2; turn++){
                 NSString *row=turn==0?@"lastChild":@"firstChild";
                 run(web,[NSString stringWithFormat:@"setTimeout(()=>arrival(document.querySelector('.chat_list').%@,'incoming%d'),200)",row,turn],@{});
@@ -224,7 +237,7 @@ int main(int argc,const char **argv) {
             run(web,@"globalThis.kwBackground.sent=5",@{});
             assert([run(web,bg,poll) isEqual:@"limit"]);
             run(web,@"document.querySelector('.header').remove()",@{});
-            assert([run(web,observed,@{}) isEqual:@"offline"]);
+            waitFor(^BOOL{ return [pageObserver.state isEqual:@"offline"]; });
             assert([run(web,bg,poll) isEqual:@"closed"]);
             run(web,@"localStorage.setItem('fixture','persisted');document.cookie='temporary=1; Path=/';document.cookie='durable=1; Max-Age=3600; Path=/'",@{});
             assert([run(web,@"return document.cookie.includes('temporary=1')",@{}) boolValue]);
