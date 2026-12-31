@@ -733,6 +733,34 @@ async fn ocr_local_search_keeps_existing_directory_and_makes_new_matches_readabl
 }
 
 #[tokio::test]
+async fn ocr_active_chat_refresh_publishes_only_collected_messages_without_native_input() {
+    let f = Fixture::new();
+    let (svc, view) = connect_local(&f).await;
+    assert_eq!(view["windowsChatRefreshVersion"], 1);
+    f.reply(bubbles(&["历史"]));
+    let saved = call(&svc, local_page(&view, "directory-read")).await;
+    let mut arrival = row("key", "测试群", 1);
+    arrival["preview"] = json!("新提醒");
+    f.reply(json!({"rows":[arrival]}));
+    f.reply(bubbles(&["历史", "新提醒"]));
+    assert!(svc.poll_inbox("owner", "persona").await);
+    let state = svc.view("owner", "persona");
+    let count = f.packets.lock().unwrap().len();
+    let mut refresh = local_page(&view, "directory-refresh");
+    refresh["windowsChatRefreshVersion"] = json!(1);
+    refresh["localSavedAt"] = saved["localSavedAt"].clone();
+    refresh["lastSeq"] = state["localHistory"]["rows"][0]["lastSeq"].clone();
+    let delta = call(&svc, refresh).await;
+    assert_eq!(delta["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["messages"][0]["text"], "新提醒");
+    assert_eq!(svc.view("owner", "persona")["wechatUnread"], 1);
+    let mut ack = local_page(&view, "directory-mark-read");
+    ack["lastSeq"] = delta["lastSeq"].clone();
+    assert_eq!(call(&svc, ack).await["marked"], true);
+    assert_eq!(f.packets.lock().unwrap().len(), count);
+}
+
+#[tokio::test]
 async fn ocr_local_snapshot_survives_background_updates_and_requires_a_visible_refresh() {
     let f = Fixture::new();
     let (svc, view) = connect_local(&f).await;

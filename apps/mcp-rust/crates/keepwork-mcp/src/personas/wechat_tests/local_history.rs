@@ -56,6 +56,256 @@ fn restart(f: &Fixture) -> Fixture {
 }
 
 #[tokio::test]
+async fn active_chat_refresh_appends_once_without_scrolling_or_replacing_the_snapshot() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    assert_eq!(view["windowsChatRefreshVersion"], 1);
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
+    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let mut poll = user_action(&view, "directory-refresh");
+    poll["localSavedAt"] = saved["localSavedAt"].clone();
+    let count = f.mock.lock().unwrap().calls.len();
+    assert!(f.action(poll.clone()).await.is_err());
+    poll["windowsChatRefreshVersion"] = json!(1);
+    poll["rowKey"] = json!("key2");
+    assert!(f.action(poll.clone()).await.is_err());
+    assert_eq!(f.mock.lock().unwrap().calls.len(), count);
+    poll["rowKey"] = json!("key1");
+    let mut screen = json!({"recipient":"会话1","verified":true,"messages":[
+        {"text":"消息100","direction":"incoming"},
+        {"text":"自己从微信发送","direction":"outgoing","time":"10:08"},
+        {"text":"对方新消息","direction":"incoming"}]});
+    f.mock.lock().unwrap().receipt = Some(screen.clone());
+    let delta = f.action(poll.clone()).await.unwrap();
+    assert_eq!(delta["messages"].as_array().unwrap().len(), 2);
+    assert_ne!(delta["localSavedAt"], saved["localSavedAt"]);
+    let packet = f.mock.lock().unwrap().calls.last().unwrap().clone();
+    assert_eq!(packet["action"], "peek-chat");
+    assert_eq!(packet["background"], true);
+    assert!(packet.get("includeHistory").is_none());
+    assert!(packet.get("includeImageCache").is_none());
+    assert!(f.action(poll.clone()).await.is_err());
+    poll["localSavedAt"] = delta["localSavedAt"].clone();
+    assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([]));
+    screen["recipient"] = json!("会话2");
+    f.mock.lock().unwrap().receipt = Some(screen);
+    assert!(f.action(poll).await.is_err());
+    let page = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(page["messages"][0]["text"], "消息3");
+    assert_eq!(page["messages"][98]["direction"], "outgoing");
+    assert_eq!(page["messages"][99]["text"], "对方新消息");
+    assert_eq!(page["localSavedAt"], delta["localSavedAt"]);
+}
+
+#[test]
+fn chat_refresh_rejects_ambiguous_or_disjoint_history() {
+    let old = [json!({"text":"之前"}), json!({"text":"好","direction":"incoming"})];
+    for screen in [
+        json!([{"text":"早先的消息"},{"text":"另一个时间段"}]),
+        json!([{"text":"好"},{"text":"好"},{"text":"后续"}]),
+        json!([{"text":"好","direction":"outgoing"},{"text":"后续"}]),
+    ] {
+        assert!(local::new_bubbles(&old, screen.as_array().unwrap(), false).is_empty());
+    }
+    let image = json!({"text":"[图片]"});
+    assert!(local::new_bubbles(&[image.clone()], &[image, json!({"text":"后续"})], false).is_empty());
+}
+
+#[tokio::test]
+async fn passive_refresh_shows_a_verified_latest_screen_after_a_gap_and_repairs_it_on_sync() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
+    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let mut poll = user_action(&view, "directory-refresh");
+    poll["windowsChatRefreshVersion"] = json!(1);
+    poll["localSavedAt"] = saved["localSavedAt"].clone();
+    let mut screen = bubbles(109, 6, "limit");
+    screen["messages"][5]["direction"] = json!("outgoing");
+    screen["messages"][5]["time"] = json!("21:54");
+    f.mock.lock().unwrap().receipt = Some(screen.clone());
+    poll["includeLatestPage"] = json!(true);
+    assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([]));
+    screen["latestVerified"] = json!(true);
+    f.mock.lock().unwrap().receipt = Some(screen);
+    let delta = f.action(poll.clone()).await.unwrap();
+    assert_eq!(delta["messages"].as_array().unwrap().len(), 6);
+    assert_eq!(delta["messages"][0]["gapBefore"], true);
+    assert_eq!(delta["localState"], "partial");
+    poll["localSavedAt"] = delta["localSavedAt"].clone();
+    assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([]));
+    let mut next = bubbles(114, 2, "limit");
+    next["messages"][0]["direction"] = json!("outgoing");
+    next["messages"][0]["time"] = json!("21:54");
+    f.mock.lock().unwrap().receipt = Some(next);
+    assert_eq!(f.action(poll).await.unwrap()["messages"].as_array().unwrap().len(), 1);
+    let page = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    assert_eq!(page["messages"][92]["text"], "消息100");
+    assert_eq!(page["messages"][93]["gapBefore"], true);
+    assert_eq!(page["messages"][99]["text"], "消息115");
+    assert_eq!(page["localState"], "partial");
+    assert!(!page.to_string().contains("never-cache"));
+    f.mock.lock().unwrap().receipt = Some(bubbles(16, 100, "limit"));
+    f.action(user_action(&view, "directory-read")).await.unwrap();
+    let repaired = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    assert_eq!(repaired["localState"], "saved");
+    assert!(!repaired.to_string().contains("gapBefore"));
+}
+
+#[tokio::test]
+async fn chat_refresh_requires_history_and_keeps_nonpersistent_comparisons_out_of_native_calls() {
+    let f = Fixture::new();
+    selected(&f);
+    let mut connect = native_connect();
+    connect.as_object_mut().unwrap().remove("windowsLocalHistoryVersion");
+    f.mock.lock().unwrap().selection.as_object_mut().unwrap().remove("localHistoryAccount");
+    let view = f.action(connect.clone()).await.unwrap();
+    let mut poll = json!({"action":"directory-refresh","directoryId":view["directoryId"],
+        "windowsChatRefreshVersion":1,"recipient":"会话1","rowKey":"key1","tail":[{"text":"已有消息"}]});
+    f.mock.lock().unwrap().receipt = Some(json!({"recipient":"会话1","verified":true,
+        "messages":[{"text":"已有消息"},{"text":"新消息"}]}));
+    assert_eq!(f.action(poll.clone()).await.unwrap()["messages"], json!([{"text":"新消息"}]));
+    assert!(f.mock.lock().unwrap().calls.last().unwrap().get("tail").is_none());
+    f.mock.lock().unwrap().selection["history"] = json!(false);
+    let restricted = f.action(connect).await.unwrap();
+    assert!(restricted.get("windowsChatRefreshVersion").is_none());
+    assert!(restricted.get("windowsChatFollowVersion").is_none());
+    poll["directoryId"] = restricted["directoryId"].clone();
+    assert!(f.action(poll).await.is_err());
+}
+
+fn follow(view: &Value) -> Value {
+    let mut click = user_action(view, "directory-follow");
+    click["windowsChatFollowVersion"] = json!(1);
+    click["draftSession"] = view["draftSession"].clone();
+    click
+}
+
+#[tokio::test]
+async fn cached_selection_opens_once_without_overwriting_history_or_changing_reply_rules() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    assert_eq!(view["windowsChatFollowVersion"], 1);
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
+    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let click = follow(&view);
+    let count = f.mock.lock().unwrap().calls.len();
+    for (key, bad) in [
+        ("background", json!(true)), ("draftSession", json!("stale")),
+        ("rowKey", json!("key2")), ("windowsChatFollowVersion", json!(2)),
+    ] {
+        let mut invalid = click.clone();
+        invalid[key] = bad;
+        assert!(f.action(invalid).await.is_err());
+    }
+    assert_eq!(f.mock.lock().unwrap().calls.len(), count);
+    f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[{"text":"屏幕"}]}));
+    let result = f.action(click).await.unwrap();
+    assert_eq!(result,json!({"verified":true,"recipient":"会话1"}));
+    let last = f.mock.lock().unwrap().calls.last().unwrap().clone();
+    assert_eq!(last["action"],"read-chat");
+    assert!(last.get("includeHistory").is_none() && last.get("includeImagePreviews").is_none());
+    assert!(!f.service.paused("owner","persona","会话1"));
+    let after = f.action(user_action(&view, "read-local-history")).await.unwrap();
+    assert_eq!(after["localSavedAt"],saved["localSavedAt"]);
+    assert_eq!(after["messages"].as_array().unwrap().len(),100);
+}
+
+#[tokio::test]
+async fn private_reply_after_a_click_waits_for_refresh_and_never_replays_the_old_tail() {
+    let f = Fixture::new();
+    selected(&f);
+    let mut connect = native_connect();
+    connect["sendGrantVersion"] = json!(1);
+    let view = f.action(connect).await.unwrap();
+    let snapshot = |id: i32, text: &str, side: &str| json!({"verified":true,"recipient":"会话1",
+        "transcriptId":[id],"bubbleIds":[[id]],"directions":[side],"questions":[text]});
+    let screen = |s: &Value| json!({"verified":true,"opened":"会话1","rows":{"会话1":{
+        "preview":s["questions"][0],"unread":false}},"snapshot":s});
+    f.mock.lock().unwrap().private_state = Some(screen(&snapshot(1, "旧问题", "incoming")));
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":["会话1"],"groups":[],
+        "knowledge":["public"],"backgroundDrafts":true,"backgroundSend":true}})).await.unwrap();
+    f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[]}));
+    f.action(follow(&view)).await.unwrap();
+    assert_eq!(f.service.focused_private("owner","persona").as_deref(),Some("会话1"));
+    let never = |_| async { panic!("a switch, duplicate or outgoing message cannot trigger a reply") };
+    f.mock.lock().unwrap().private_state = Some(screen(&snapshot(2, "旧问题", "incoming")));
+    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
+    f.mock.lock().unwrap().receipt = Some(bubbles(1,100,"limit"));
+    let saved = f.action(user_action(&view,"directory-read")).await.unwrap();
+    let mut poll = user_action(&view, "directory-refresh");
+    poll["localSavedAt"] = saved["localSavedAt"].clone();
+    poll["windowsChatRefreshVersion"] = json!(1);
+    let live = snapshot(3,"新问题","incoming");
+    f.mock.lock().unwrap().private_state = Some(screen(&live));
+    f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[
+        {"text":"消息100"},{"text":"新问题","direction":"incoming"}]}));
+    let (entered, release) = f.gate("peek-chat");
+    let (begin, ready) = tokio::sync::oneshot::channel();
+    let (finish, sent) = tokio::sync::oneshot::channel();
+    let service = &f.service;
+    let tick = service.background_tick("owner","persona","会话1",||true,|question|async move {
+        assert_eq!(question,"新问题");
+        begin.send(()).unwrap();
+        entered.await.unwrap();
+        assert!(service.draft_inputs("owner","persona","会话1",true).is_ok());
+        finish.send(()).unwrap();
+        Ok(json!({"status":"draft","text":"答复"}))
+    });
+    let refresh = async { ready.await.unwrap(); f.action(poll).await.unwrap() };
+    let unlock = async {
+        sent.await.unwrap();
+        let mut m = f.mock.lock().unwrap();
+        m.receipt = Some(live);
+        m.send_receipt = Some(json!({"verified":true,"recipient":"会话1","text":"答复"}));
+        release.send(()).unwrap();
+    };
+    let (handled, delta, _) = tokio::time::timeout(std::time::Duration::from_secs(8),
+        async {tokio::join!(tick,refresh,unlock)}).await.unwrap();
+    assert!(handled);
+    assert_eq!(delta["messages"][0]["text"],"新问题");
+    assert_eq!(f.service.view("owner","persona")["backgroundDrafts"]["会话1"]["status"],"sent");
+    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
+    f.mock.lock().unwrap().private_state = Some(screen(&snapshot(4,"本人发送","outgoing")));
+    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
+    assert_eq!(f.mock.lock().unwrap().calls.iter().filter(|p| p["action"]=="send").count(),1);
+}
+
+#[tokio::test]
+async fn followed_group_is_checked_for_new_mentions_without_an_unread_badge() {
+    let f = Fixture::new();
+    selected(&f);
+    let mut connect = native_connect();
+    connect["sendGrantVersion"] = json!(1);
+    let view = f.action(connect).await.unwrap();
+    f.action(json!({"action":"set-auto-reply","settings":{"enabled":true,"contacts":[],"groups":["会话1"],
+        "groupNicknames":{"会话1":"我的昵称"},"backgroundDrafts":true,"backgroundSend":true,"knowledge":["public"]}})).await.unwrap();
+    f.mock.lock().unwrap().receipt = Some(json!({"verified":true,"recipient":"会话1","messages":[]}));
+    f.action(follow(&view)).await.unwrap();
+    assert_eq!(f.service.focused_group("owner","persona").as_deref(),Some("会话1"));
+    let never = |_| async { panic!("ordinary or already handled group message") };
+    let mut chat = json!({"verified":true,"recipient":"会话1","isGroup":true,"transcriptId":[8],
+        "latestSender":"小林","bubbleIds":[[1]],"directions":["incoming"],"questions":["普通群聊"]});
+    f.mock.lock().unwrap().group_notice = Some(json!({"verified":true,"recipient":"会话1","groupOpen":true}));
+    f.mock.lock().unwrap().receipt = Some(chat.clone());
+    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
+    let question = "@我的昵称\u{2005}新问题";
+    chat["bubbleIds"] = json!([[1],[2]]);
+    chat["directions"] = json!(["incoming","incoming"]);
+    chat["questions"] = json!(["普通群聊",question]);
+    f.mock.lock().unwrap().receipt = Some(chat);
+    f.mock.lock().unwrap().send_receipt = Some(json!({"verified":true,"recipient":"会话1","text":"@小林 答复"}));
+    assert!(f.service.background_tick("owner","persona","会话1",||true,|q|async move {
+        assert_eq!(q,question);
+        Ok(json!({"status":"draft","text":"答复"}))
+    }).await);
+    assert_eq!(f.service.view("owner","persona")["backgroundDrafts"]["会话1"]["status"],"sent");
+    assert!(!f.service.background_tick("owner","persona","会话1",||true,never).await);
+    assert_eq!(f.mock.lock().unwrap().calls.iter().filter(|p| p["action"]=="send").count(),1);
+}
+
+#[tokio::test]
 async fn restored_offscreen_image_uses_only_the_verified_live_row_for_that_click() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use ring::signature::{Ed25519KeyPair, KeyPair};

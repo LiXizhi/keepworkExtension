@@ -27,6 +27,17 @@ function runHistoryFixture() {
 
 test('Windows WeChat history reads only verified pages of the selected chat', {skip:process.platform !== 'win32'}, async t => {
     const cases = runHistoryFixture();
+    await t.test('passive refresh reads the selected stationary viewport only', () => {
+        assert.deepEqual(cases.peek.messages.map(m=>m.text), ['Previous','From WeChat']);
+        assert.equal(cases.peek.messages[1].time, '21:37');
+        assert.equal(cases.peek.history, undefined);
+        assert.equal(cases.peek.latestVerified, undefined);
+        assert.equal(cases.olderPeek.latestVerified, undefined);
+        assert.equal(cases.latestPeek.latestVerified, true);
+        assert.equal(cases.clippedPeek, 'chat-changed');
+        assert.equal(cases.changedPeek, 'chat-changed');
+        assert.equal(cases.deniedPeek, 'chat-permission');
+    });
     function messages(row, reason, visibleCount) {
         assert.equal(row.error, null, JSON.stringify(row));
         assert.equal(row.value.verified, true);

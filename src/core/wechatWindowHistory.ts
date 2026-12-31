@@ -358,7 +358,7 @@ function Get-WxHistoryPage($packet,$list) {
     if (!$handle) { throw 'gone' }
     $area=$list.Current.BoundingRectangle
     if ($area.IsEmpty -or $area.Height -lt 36 -or $area.Width -lt 32) { throw 'chat-list' }
-    $photosEnabled=$packet.rowKey -and $packet.action -ceq 'read-chat' -and [object]::Equals($packet.window.imagePreview,$true) -and
+    $photosEnabled=$packet.rowKey -and $packet.action -cin 'read-chat','peek-chat' -and [object]::Equals($packet.window.imagePreview,$true) -and
         [object]::Equals($packet.includeImagePreviews,$true) -and [object]::Equals($packet.includeChatMedia,$true)
     $rows=@(); $captures=@(); $slots=[Collections.Generic.List[int]]::new()
     $items=$list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
@@ -430,7 +430,7 @@ function Get-WxHistoryPage($packet,$list) {
                 } catch { continue } # Scrolled out during rendering. Leave the direction unset.
             }
         }
-        if ($photosEnabled -and $packet.includeHistoryMedia -eq $true -and $packet.includeHistory -eq $true -and
+        if ($photosEnabled -and $packet.includeHistoryMedia -eq $true -and ($packet.includeHistory -eq $true -or $packet.action -ceq 'peek-chat') -and
             [object]::Equals($packet.window.history,$true)) {
             foreach ($record in $captures) {
                 if (!$record.complete -or $record.kind -cne 'mmui::ChatImageItemView' -or
@@ -444,7 +444,9 @@ function Get-WxHistoryPage($packet,$list) {
                         $fresh.ClassName -cne $record.kind -or ($record.item.GetRuntimeId() -join '.') -cne $record.id -or
                         $list.Current.BoundingRectangle -ne $area) { continue }
                     $record.value.imagePreview=$url
-                    $record.value.imageKey=Get-WechatNoticeKey 'image-preview' $record.value.direction $url
+                    if ($packet.action -ceq 'read-chat') {
+                        $record.value.imageKey=Get-WechatNoticeKey 'image-preview' $record.value.direction $url
+                    }
                 } catch { continue }
             }
         }
@@ -964,6 +966,61 @@ function Add-WxChatAvatars($result,$history) {
         $m.avatarIndex=$index
     }
     if ($photos.Count) { $result.avatarPreviews=$photos.ToArray() }
+}
+# A passive refresh must never use Read-ChatWindow: even a visible-only
+# manual read may restore a minimized window, navigate, or request focus.
+function Read-WxOpenChat($packet) {
+    $grant=$packet.window
+    if ($grant.chatReadVersion -ne 1 -or $grant.history -ne $true -or !$packet.rowKey) { throw 'chat-permission' }
+    $target=@{key=$packet.rowKey;name=$packet.recipient;context=$packet.rowContext}
+    $row=Find-WxTargetRow (Get-WxPage $grant).rows $target
+    if (!$row) { throw 'chat-target' }
+    $packet.rowKey=$row.key
+    Assert-WxSelected $packet
+    $list=Find-ChatTranscript (Get-SendRoot $grant) $grant.pid
+    if (!$list) { throw 'chat-list' }
+    $media=$packet.includeChatMedia
+    if ($media) { $packet.includeChatMedia=$false }
+    $before=Get-WxHistoryPage $packet $list
+    Start-Sleep -Milliseconds 100
+    if ($media) { $packet.includeChatMedia=$true }
+    $page=Get-WxHistoryPage $packet $list
+    if ($page.mark -cne $before.mark -or $page.cutBottom) { throw 'chat-changed' }
+    $messages=@(); $stamp=$null; $length=0
+    foreach ($item in $page.rows) {
+        if ($item.stamp) { $stamp=$item.stamp }
+        if (!$item.message) { continue }
+        if ($stamp) { $item.message.time=$stamp }
+        $length+=$item.message.text.Length
+        if ($length -gt 24000 -or $messages.Count -ge 40) { throw 'chat-changed' }
+        $messages+=$item.message
+    }
+    Assert-WxHistoryList $packet $list
+    $remaining=144*1024
+    for ($i=$messages.Count-1; $i -ge 0; $i--) {
+        foreach ($field in 'imagePreview','avatarPng') {
+            if (!$messages[$i][$field]) { continue }
+            $size=$messages[$i][$field].Length
+            if ($size -gt $remaining) { [void]$messages[$i].Remove($field) } else { $remaining-=$size }
+        }
+    }
+    $result=@{verified=$true;recipient=$packet.recipient;messages=$messages;fits=$page.fits}
+    # A complete bottom bubble alone doesn't prove that the user is at
+    # the latest message. Recheck the selected row and its stable preview.
+    if ($packet.includeLatestPage -and $messages.Count -and $page.rows[-1].message -and
+        ($page.fits -or [Math]::Abs($page.area.Height-$page.rows[-1].bottom) -le 2) -and $row.preview) {
+        $last=$messages[-1].text.Trim()
+        if ($last -and ($row.preview -ceq $last -or
+                $row.preview.EndsWith(': '+$last,[StringComparison]::Ordinal))) {
+            $current=Find-WxTargetRow (Get-WxPage $grant).rows $target
+            if ($current -and $current.key -ceq $row.key -and $current.preview -ceq $row.preview -and
+                $current.time -ceq $row.time) {
+                Assert-WxHistoryList $packet $list
+                $result.latestVerified=$true
+            }
+        }
+    }
+    return $result
 }
 function Read-ChatWindow($packet,[IntPtr]$returnTo=[IntPtr]::Zero) {
     # Leave headroom for serialization under the 125s native call timeout.

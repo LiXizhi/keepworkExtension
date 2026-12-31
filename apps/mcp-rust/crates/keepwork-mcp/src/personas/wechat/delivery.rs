@@ -122,6 +122,9 @@ impl PersonaWechat {
         if text.trim().is_empty() || text.encode_utf16().count() > 12000 {
             return Ok(None);
         }
+        // A refresh may have started while the reply was being generated.
+        // Wait before rechecking the binding, target and exact live bubble.
+        let _delivery = self.inbox_gate.read().await;
         let (mut operation, window, transcript_id, bubble_id, alias) = {
             let mut state = self.lock();
             let binding = self.connected_window(&mut state, owner, id)?;

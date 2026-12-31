@@ -56,6 +56,10 @@ pub(super) struct Directory {
     pub(super) local_display: bool,
     #[cfg(all(windows, not(target_vendor = "win7")))]
     pub(super) restored_only: bool,
+    // Scheduling hint only. A sidebar click must not change the implicit
+    // recipient of an unrelated "send to the last person" command.
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    pub(super) focused_private: Option<String>,
     rows: Vec<Row>,
     complete: bool,
     notice: Option<String>,
@@ -73,6 +77,8 @@ impl Default for Directory {
             local_display: false,
             #[cfg(all(windows, not(target_vendor = "win7")))]
             restored_only: false,
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            focused_private: None,
             rows: Vec::new(),
             complete: false,
             notice: None,
@@ -384,6 +390,79 @@ impl PersonaWechat {
         Ok(())
     }
 
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    pub(super) async fn refresh_open_chat(
+        &self,
+        owner: &str,
+        id: &str,
+        input: &Value,
+    ) -> Result<Value, PersonaError> {
+        let changed = || PersonaError::bad(CHANGED);
+        let _poll = self.inbox_gate.try_write().map_err(|_| changed())?;
+        let (mut op, packet, revision) = {
+            let mut state = self.lock();
+            state.check_idle()?;
+            let b = Self::authorized_window(&state, owner, id)?;
+            if input["directoryId"] != b.directory.id || input["windowsChatRefreshVersion"] != 1
+                || b.window.chat_read_version != Some(1) || !b.window.history
+                || b.directory.local_display != input["localHistoryId"].is_string()
+            {
+                return Err(changed());
+            }
+            let recipient = b.recipient_for(input)?;
+            let key = input["rowKey"].as_str().ok_or_else(changed)?;
+            let mut packet = json!({"action":"peek-chat","background":true,"window":b.window,
+                "recipient":recipient,"rowKey":key,"rowContext":b.directory.read_context(key)});
+            if input["includeLatestPage"] == true {
+                packet["includeLatestPage"] = json!(true);
+            }
+            if b.window.image_preview && input["imagePreviewVersion"] == 1
+                && input["windowsChatMediaVersion"] == 1 && input["windowsAutoMediaVersion"] == 1
+            {
+                packet["includeImagePreviews"] = json!(true);
+                packet["includeChatMedia"] = json!(true);
+                packet["includeHistoryMedia"] = json!(true);
+            }
+            let revision = b.directory.cache_revision;
+            let op = self.begin(&mut state, owner, id, true);
+            state.pending.as_mut().expect("reserved").inbox_poll = true;
+            (op, packet, revision)
+        };
+        let value = op.call(packet, CHANGED).await?;
+        let mut state = self.lock();
+        let b = Self::authorized_window(&state, owner, id)?;
+        if input["directoryId"] != b.directory.id || revision != b.directory.cache_revision
+            || value["verified"] != true || value["recipient"] != b.recipient_for(input)?
+            || !state.pending.as_ref().is_some_and(|p| p.cancel.is_some())
+        {
+            return Err(changed());
+        }
+        let visible = value["messages"].as_array().filter(|rows| {
+            rows.len() <= 40 && rows.iter().all(|m| m["text"].is_string())
+        }).ok_or_else(changed)?;
+        let mut result = if b.directory.local_display {
+            let (store, scope) = self.checked_local(owner, id, input)?;
+            store.transaction(|db| local::refresh(db, &scope, input, &value, false))?
+        } else {
+            // Without an offline grant, the short tail stays in this request.
+            // It is only a comparison input, never sent to the native reader.
+            let old = input["tail"].as_array().filter(|r| r.len() <= 8).ok_or_else(changed)?;
+            json!({"verified":true,"recipient":input["recipient"],
+                "messages":local::screen_updates(old, visible, input, &value)})
+        };
+        if let Some(last) = result["messages"].as_array().and_then(|v| v.last()) {
+            let b = state.binding.as_mut().expect("checked window");
+            let mut rows = b.directory_rows().to_vec();
+            let row = rows.iter_mut().find(|r| input["rowKey"] == r.key).ok_or_else(changed)?;
+            row.preview = last["text"].as_str().unwrap_or_default().chars().take(160).collect();
+            if let Some(time) = last["time"].as_str() { row.time = time.to_owned(); }
+            b.directory.rows = rows;
+            b.directory.cache_revision = uuid::Uuid::new_v4();
+            result["wechatCacheRevision"] = json!(b.directory.cache_revision.to_string());
+        }
+        Ok(result)
+    }
+
     pub(super) async fn directory_request(
         &self,
         owner: &str,
@@ -391,6 +470,18 @@ impl PersonaWechat {
         input: &Value,
     ) -> Result<Value, PersonaError> {
         let action = input["action"].as_str().unwrap_or_default();
+        // A user read or send may wait for one passive observation. Never
+        // queue it behind another interactive operation.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let _manual = if action == "directory-follow" { None } else { Some(self.inbox_gate.read().await) };
+        let follow = action == "directory-follow";
+        // A click may wait for a short native observation. Do not replay
+        // navigation later if a long-running operation owns the window.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let _selection = if follow {
+            Some(tokio::time::timeout(std::time::Duration::from_secs(5), self.inbox_gate.write())
+                .await.map_err(|_| PersonaError::bad("微信正在处理其他请求，请重新点选会话"))?)
+        } else { None };
         let sync = action == "directory-sync";
         let send = action == "directory-send";
         let request_id = input["requestId"].as_str().unwrap_or_default();
@@ -458,7 +549,7 @@ impl PersonaWechat {
                     let live = binding.snapshot.rows.as_deref().unwrap_or_default();
                     let matched = live.iter().any(|r| r.name == recipient && input["rowKey"] == r.key)
                         && live.iter().filter(|r| r.name == recipient).count() == 1;
-                    if !matched && (action != "directory-read" ||
+                    if !matched && (!matches!(action, "directory-read" | "directory-follow") ||
                         !input["rowKey"].as_str().is_some_and(|k| k.contains('#')) || !binding.directory.complete) {
                         return Err(PersonaError::bad("请先同步全部会话，核对当前微信中的联系人"));
                     }
@@ -474,25 +565,29 @@ impl PersonaWechat {
                         }
                         packet["action"] = json!("verify-row");
                     }
-                    "directory-read" => {
+                    "directory-read" | "directory-follow" => {
                         if binding.window.chat_read_version != Some(1) {
                             return Err(PersonaError::bad(
                                 "请重新选择微信窗口并授权读取指定会话的可见消息",
                             ));
                         }
                         packet["action"] = json!("read-chat");
+                        if follow && (!binding.window.history || input["draftSession"] != binding.draft_session
+                            || binding.directory.local_display != input["localHistoryId"].is_string()) {
+                            return Err(PersonaError::bad(CHANGED));
+                        }
                         let key = input["rowKey"].as_str().unwrap_or_default();
                         if let Some(context) = binding.directory.read_context(key) {
                             packet["rowContext"] = json!(context);
                         }
-                        if binding.window.image_preview && input["imagePreviewVersion"] == 1 {
+                        if !follow && binding.window.image_preview && input["imagePreviewVersion"] == 1 {
                             packet["includeImagePreviews"] = json!(true);
                             #[cfg(all(windows, not(target_vendor = "win7")))]
                             if input["windowsChatMediaVersion"] == 1 && !wechat_native::uia_only() {
                                 packet["includeChatMedia"] = json!(true);
                             }
                         }
-                        if binding.window.history && input["historyVersion"] == 2 {
+                        if !follow && binding.window.history && input["historyVersion"] == 2 {
                             packet["includeHistory"] = json!(true);
                             if auto_media && packet["includeChatMedia"] == true {
                                 packet["includeHistoryMedia"] = json!(true);
@@ -595,6 +690,10 @@ impl PersonaWechat {
             }
             let operation = self.begin(&mut state, owner, id, true);
             state.pending.as_mut().expect("reserved").directory_scan = sync;
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if follow {
+                state.pending.as_mut().expect("reserved").inbox_poll = true;
+            }
             (operation, packet, recipient)
         };
         // Resume only on the exact selected chat. Reset the message cursor while
@@ -828,6 +927,17 @@ impl PersonaWechat {
                     || value["messages"].as_array().is_some_and(|m| m.len() > 100)))
         {
             return Err(PersonaError::bad("无法确认微信会话，未显示正文"));
+        }
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if follow || history {
+            // The open conversation loses its unread badge. Give only a
+            // configured target priority. Do not advance its reply cursor.
+            b.focused_group = b.auto_reply.groups.contains(&recipient).then(|| recipient.clone());
+            b.directory.focused_private = b.auto_reply.contacts.contains(&recipient).then(|| recipient.clone());
+            if follow {
+                // The passive reader owns display updates and deduplication.
+                return Ok(json!({"verified":true,"recipient":recipient}));
+            }
         }
         let verified_row = value.as_object_mut().and_then(|v| v.remove("verifiedRowKey"));
         let copy = value.as_object_mut().and_then(|v| v.remove("viewerCopy"));

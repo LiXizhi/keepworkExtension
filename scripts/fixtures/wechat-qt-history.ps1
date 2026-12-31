@@ -439,6 +439,27 @@ function Invoke-HistoryCase($name,$screens,[int]$start=0) {
 }
 
 $cases=@{}
+# The passive reader has no mocks for moving, activating or opening a chat.
+function Get-WxPage($grant) { return @{rows=@(@{key='fixture-key';name='Fixture chat';preview=$script:peekPreview;time='21:37'})} }
+function Find-WxTargetRow($rows,$target) { if ($rows[0].key -ceq $target.key) { return $rows[0] } }
+function Get-SendRoot($grant) { return 'root' }
+function Find-ChatTranscript($root,$processId) { return 'transcript' }
+$script:pages=@(New-Page 'visible' @('a=Previous','@time=21:37','b=From WeChat'))
+$script:position=0
+$peek=@{window=@{pid=12;history=$true;chatReadVersion=1};recipient='Fixture chat';rowKey='fixture-key'}
+$cases.peek=Read-WxOpenChat $peek
+$peek.includeLatestPage=$true
+$script:pages[0].area=@{Height=$script:pages[0].rows[-1].bottom}
+$script:peekPreview='Different latest message'
+$cases.olderPeek=Read-WxOpenChat $peek
+$script:peekPreview='From WeChat'
+$cases.latestPeek=Read-WxOpenChat $peek
+$script:pages[0].cutBottom=$true
+try { Read-WxOpenChat $peek | Out-Null } catch { $cases.clippedPeek=$_.Exception.Message }
+$peek.recipient='Another chat'
+try { Read-WxOpenChat $peek | Out-Null } catch { $cases.changedPeek=$_.Exception.Message }
+$peek.window.history=$false
+try { Read-WxOpenChat $peek | Out-Null } catch { $cases.deniedPeek=$_.Exception.Message }
 $stamps=@{}
 foreach ($label in '11:30','昨天 21:32','前天 00:00','星期三 下午 4:30','周四 09:30','星期五 11:00',
         '12月31日 星期三 09:00','2025年12月30日 23:59','撤回了一条消息','其他文字 08:30') {

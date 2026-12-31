@@ -294,6 +294,18 @@ pub(super) fn save_page(
             return Ok(());
         }
     }
+    store_verified_page(db, scope, &chat, name, result, complete)
+}
+
+fn store_verified_page(
+    db: &Connection,
+    scope: &str,
+    chat: &str,
+    name: &str,
+    result: &mut Value,
+    complete: bool,
+) -> Result<(), PersonaError> {
+    let messages = result["messages"].as_array().ok_or_else(changed)?;
     let saved = result["localSavedAt"].as_i64().unwrap_or_else(now_ms);
     let state = if !complete {
         "partial"
@@ -311,7 +323,7 @@ pub(super) fn save_page(
         .iter()
         .map(|m| {
             let mut item = json!({});
-            for field in ["text", "direction", "sender", "time", "seq", "avatarIndex"] {
+            for field in ["text", "direction", "sender", "time", "seq", "avatarIndex", "gapBefore"] {
                 if let Some(v) = m.get(field) {
                     item[field] = v.clone();
                 }
@@ -325,10 +337,124 @@ pub(super) fn save_page(
             record[field] = v.clone()
         }
     }
-    store_page(db, scope, &chat, &record)?;
+    store_page(db, scope, chat, &record)?;
     result["localState"] = json!(state);
     result["localSavedAt"] = json!(saved);
     Ok(())
+}
+
+// Only a continuous, unambiguous overlap can extend a history. A Qt runtime
+// id, a sidebar preview or an image placeholder alone is not a message id.
+pub(super) fn new_bubbles<'a>(old: &[Value], visible: &'a [Value], fits: bool) -> &'a [Value] {
+    if old.is_empty() {
+        return if fits { visible } else { &[] };
+    }
+    let same = |a: &Value, b: &Value| {
+        a["text"] == b["text"]
+            && ["direction", "time"].iter().all(|&field| {
+                !a[field].is_string() || !b[field].is_string() || a[field] == b[field]
+            })
+    };
+    for n in (1..=old.len().min(visible.len())).rev() {
+        let tail = &old[old.len() - n..];
+        if tail.iter().all(|m| m["text"] == "[图片]") {
+            break;
+        }
+        let mut matches = visible.windows(n).enumerate().filter(|(_, block)| {
+            tail.iter().zip(*block).all(|(a, b)| same(a, b))
+        });
+        if let Some((i, _)) = matches.next() {
+            // Don't interpret a scroll back to an older duplicate as an arrival.
+            if matches.next().is_some() || old[..old.len()-1].windows(n).any(|block| {
+                tail.iter().zip(block).all(|(a, b)| same(a, b))
+            }) {
+                break;
+            }
+            return &visible[i + n..];
+        }
+    }
+    &[]
+}
+
+// If a whole screen arrived between polls, the old tail can be offscreen.
+// Only the native reader can attest that this is the latest viewport. Keep
+// the discontinuity visible until a full read repairs it.
+pub(super) fn screen_updates(
+    old: &[Value],
+    visible: &[Value],
+    input: &Value,
+    source: &Value,
+) -> Vec<Value> {
+    let added = new_bubbles(old, visible, source["fits"] == true);
+    if !added.is_empty() || visible.is_empty() || input["includeLatestPage"] != true
+        || source["latestVerified"] != true
+        || old.last().is_some_and(|m| visible.iter().any(|v| v["text"] == m["text"]))
+        || old.windows(visible.len()).any(|block| {
+            block.iter().zip(visible).all(|(a, b)| a["text"] == b["text"])
+        })
+    {
+        return added.to_vec();
+    }
+    let mut latest = visible.to_vec();
+    latest[0]["gapBefore"] = json!(true);
+    latest
+}
+
+// Publish only the new suffix of this exact saved page. An OCR poll has
+// sequence numbers. A UIA poll has just the verified, stationary viewport.
+pub(super) fn refresh(
+    db: &Connection,
+    scope: &str,
+    input: &Value,
+    source: &Value,
+    ocr: bool,
+) -> Result<Value, PersonaError> {
+    let key = input["rowKey"].as_str().ok_or_else(changed)?;
+    let name = input["recipient"].as_str().ok_or_else(changed)?;
+    let target = chat(key, name);
+    let mut record = page(db, scope, &target)?.ok_or_else(changed)?;
+    if record["recipient"] != name || record["localSavedAt"] != input["localSavedAt"]
+        || !matches!(record["localState"].as_str(), Some("saved" | "empty" | "partial"))
+    {
+        return Err(changed());
+    }
+    let old = record["messages"].as_array().ok_or_else(changed)?;
+    let visible = source["messages"].as_array().ok_or_else(changed)?;
+    let added = if ocr {
+        let seq = record["lastSeq"].as_u64().ok_or_else(changed)?;
+        let offset = visible.partition_point(|m| m["seq"].as_u64().is_some_and(|v| v <= seq));
+        visible[offset..].to_vec()
+    } else if record["tailRemoved"] == true {
+        vec![]
+    } else {
+        screen_updates(old, visible, input, source)
+    };
+    let mut result = json!({"verified":true,"recipient":name,"messages":added});
+    let Some(last) = added.last() else { return Ok(result) };
+    let mut messages = old.clone();
+    messages.extend_from_slice(&added);
+    messages.drain(..messages.len().saturating_sub(100));
+    record["messages"] = Value::Array(messages);
+    let previous = input["localSavedAt"].as_i64().ok_or_else(changed)?;
+    record["localSavedAt"] = json!(now_ms().max(previous.saturating_add(1)));
+    if ocr {
+        record["lastSeq"] = last["seq"].clone();
+        result["lastSeq"] = last["seq"].clone();
+    }
+    let complete = record["localState"] != "partial" && added[0]["gapBefore"] != true;
+    // A verified suffix can advance a 100-row partial page without claiming
+    // the older gap has been filled. Never promote it to a complete history.
+    store_verified_page(db, scope, &target, name, &mut record, complete)?;
+    result["localSavedAt"] = record["localSavedAt"].clone();
+    result["localState"] = record["localState"].clone();
+    if let Some(mut dir) = directory(db, scope)? {
+        if let Some(row) = dir.rows.iter_mut().find(|r| r["key"] == key && r["name"] == name) {
+            row["preview"] = json!(last["text"].as_str().ok_or_else(changed)?.chars().take(160).collect::<String>());
+            if last["time"].is_string() { row["time"] = last["time"].clone(); }
+            save_rows(db, scope, &dir.rows, dir.saved, dir.complete)?;
+        }
+    }
+    Ok(result)
 }
 
 fn snapshot(
@@ -736,9 +862,14 @@ pub(super) fn clear_message(
     if index >= messages.len() {
         return Err(changed());
     }
-    messages.remove(index);
+    let removed = messages.remove(index);
+    if removed["gapBefore"] == true && index < messages.len() {
+        messages[index]["gapBefore"] = json!(true);
+    }
     if messages.is_empty() {
         current["localState"] = json!("cleared");
+    } else if index == messages.len() {
+        current["tailRemoved"] = json!(true);
     }
     store_page(db, scope, &target, &current)?;
     if clear_preview {

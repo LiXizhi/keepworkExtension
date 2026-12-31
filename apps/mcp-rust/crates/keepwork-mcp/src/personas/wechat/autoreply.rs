@@ -5,7 +5,9 @@ impl PersonaWechat {
         // An idle daemon has no authorized window to inspect.
         state.binding.as_ref()?;
         self.ensure_native(&mut state).ok()?;
-        state.check_idle().ok()?;
+        if !state.pending.as_ref().is_some_and(|p| p.inbox_poll) {
+            state.check_idle().ok()?;
+        }
         let binding = state.binding.as_ref()?;
         let rules = &binding.auto_reply;
         if !rules.enabled
@@ -98,6 +100,9 @@ impl PersonaWechat {
     where
         F: std::future::Future<Output = Result<Value, PersonaError>>,
     {
+        // Let an in-progress chat refresh finish before inspecting the
+        // actual open chat. Keep the window available during generation.
+        let observation = self.inbox_gate.read().await;
         if self.paused(owner, id, recipient) {
             return false;
         }
@@ -156,6 +161,7 @@ impl PersonaWechat {
             }
             return false;
         };
+        drop(observation);
         let mut result = generate(expected.question.clone())
             .await
             .unwrap_or_else(|_| json!({"status":"draft-error"}));
@@ -814,7 +820,14 @@ impl PersonaWechat {
         background: bool,
     ) -> Result<DraftInputs, PersonaError> {
         let mut state = self.lock();
-        let binding = self.connected_window(&mut state, owner, id)?;
+        // A background model result is checked a second time on return.
+        // Viewing a conversation doesn't change the question or its grant.
+        let binding = if background && state.pending.as_ref().is_some_and(|p| p.inbox_poll) {
+            self.ensure_native(&mut state)?;
+            Self::authorized_window(&state, owner, id)?
+        } else {
+            self.connected_window(&mut state, owner, id)?
+        };
         if !binding.auto_reply.enabled
             || (background && !binding.auto_reply.background_drafts)
             || binding.window.chat_read_version != Some(1)

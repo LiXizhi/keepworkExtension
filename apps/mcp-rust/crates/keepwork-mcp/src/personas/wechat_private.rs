@@ -207,10 +207,17 @@ impl PersonaWechat {
             text.starts_with("【分身代答】") || text.starts_with("【AI 代答】")
         });
         let direction = s.directions[i].as_deref();
+        // Reopening a conversation can give every existing bubble a new
+        // runtime id. Do not answer the same private tail again on a click.
+        let reopened_tail = b.directory.focused_private.as_deref() == Some(name)
+            && !fresh && previous.is_some_and(|old| {
+                old.transcript_id != s.transcript_id && old.questions.last() == s.questions.last()
+            });
         // The list control can be rebuilt while this chat stays open, so a new
         // incoming line is not always reported as new_incoming. Answer it anyway.
         let open_followup = opened
             && previous.is_some()
+            && !reopened_tail
             && !already_seen
             && !own_reply
             && latest_text.is_some()
