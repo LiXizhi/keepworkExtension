@@ -29,6 +29,7 @@ function packageRuntime({ binary, target, output, baseUrl = 'https://cdn.keepwor
     fs.mkdirSync(path.join(temporary, 'bin'));
     fs.copyFileSync(binary, path.join(temporary, entry));
     fs.chmodSync(path.join(temporary, entry), 0o755);
+    if (platform === 'windows' && info.wechatOcrModel === 'sidecar-v1') identity.stageWindowsOcr(path.join(temporary, 'bin'), root);
     fs.copyFileSync(path.join(repo, 'LICENSE'), path.join(temporary, 'LICENSE'));
     const runtime = { schemaVersion: 2, product: info.product, engine: 'rust', version: info.version, ...buildTime,
       commit: info.commit, sourceHash: info.sourceHash, platform, arch, entry, args: ['--port', '8089'], env: {},

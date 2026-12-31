@@ -1,4 +1,5 @@
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[path = "src/build_timestamp.rs"]
@@ -151,11 +152,17 @@ fn main() {
         entries.push(entry);
     }
     let script = shared_literal(&script_source, "wechatWindowScript").replace("\r\n", "\n");
-    std::fs::write(
-        Path::new(&std::env::var("OUT_DIR").unwrap()).join("wechat-window.ps1"),
-        script,
-    )
-    .expect("write shared WeChat script");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("wechat-window.ps1"), &script).expect("write shared WeChat script");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let gzip = std::fs::File::create(out_dir.join("wechat-window.ps1.gz"))
+            .expect("create bundled WeChat script");
+        let mut encoder = flate2::write::GzEncoder::new(gzip, flate2::Compression::best());
+        encoder
+            .write_all(script.as_bytes())
+            .expect("compress shared WeChat script");
+        encoder.finish().expect("finish compressed WeChat script");
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
     println!("cargo:rerun-if-changed=src");
@@ -211,6 +218,8 @@ fn main() {
         || std::env::var_os("CARGO_FEATURE_WIN7_COMPAT").is_some();
     let variant = if legacy {
         "\"variant\":\"win7-win8\",\"minWindows\":[6,1,7601],"
+    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        "\"wechatOcrModel\":\"sidecar-v1\","
     } else {
         ""
     };

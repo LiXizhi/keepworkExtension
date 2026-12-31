@@ -87,7 +87,18 @@ mod windows {
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/wechat-window.ps1"));
+    fn window_script() -> &'static str {
+        use std::io::Read;
+        static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SCRIPT.get_or_init(|| {
+            let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/wechat-window.ps1.gz"));
+            let mut script = String::new();
+            flate2::read::GzDecoder::new(compressed.as_slice())
+                .read_to_string(&mut script)
+                .expect("decode bundled WeChat script");
+            script
+        })
+    }
     // Local yes/no dialog, default No. Timeout and close are denials.
     const CONFIRM_UNBIND: &str = r#"
 $ErrorActionPreference='Stop'
@@ -406,7 +417,7 @@ try {
         let script = if action == "confirm-local-unbind" {
             CONFIRM_UNBIND
         } else {
-            SCRIPT
+            window_script()
         };
         let ocr = if bundled {
             // Only the helper chooses the script and model; never deserialize
@@ -473,6 +484,14 @@ try {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn compressed_script_preserves_the_generated_windows_source() {
+            assert_eq!(
+                window_script(),
+                include_str!(concat!(env!("OUT_DIR"), "/wechat-window.ps1"))
+            );
+        }
 
         #[test]
         fn uia_diagnostic_never_downgrades_an_ocr_grant_or_dispatches_a_write() {
@@ -610,7 +629,7 @@ try {
                 if (!$selected) { throw 'picker-regression' }
                 throw 'verified-before-consent'
             "#;
-            let script = SCRIPT
+            let script = window_script()
                 .replace("$response = $form.ShowDialog()", dialog)
                 .replace(
                 "'no-window' {",
@@ -634,7 +653,7 @@ try {
         #[ignore = "requires a real WeChat window already displaying the selected test chat"]
         async fn observes_the_open_test_chat_without_switching() {
             let recipient = std::env::var("KEEPWORK_WECHAT_TEST_CHAT").unwrap();
-            let script = SCRIPT.replace(
+            let script = window_script().replace(
                 "if ($request.action -eq 'select') {",
                 "if ($request.action -eq 'candidate') {
                     $candidates=@(Get-Candidates)

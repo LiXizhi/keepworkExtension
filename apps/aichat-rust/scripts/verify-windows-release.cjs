@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { verifyWindowsOcr } = require('../../../scripts/lib/rust-runtime-identity.cjs');
 
 const appRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(appRoot, '../..');
@@ -52,6 +53,10 @@ function verify({ directory, arch, commit, binary, installer }) {
   assert.equal(peMachine(applications[0]), machines[arch], 'Desktop architecture mismatch');
   assert.equal(peMachine(runtime), machines[arch], 'Runtime architecture mismatch');
   assert.equal(sha256(runtime), sha256(binary), 'Packaged runtime differs from build output');
+  verifyWindowsOcr(name => {
+    const asset = path.join(path.dirname(manifests[0]), name);
+    return files.includes(asset) ? fs.readFileSync(asset) : undefined;
+  });
   assert.equal(path.basename(installer), `Keepwork_${desktopVersion}_${arch}-setup.exe`);
   return { desktopVersion, runtimeVersion, engine: 'rust', platform: 'windows', arch, commit, runtimeSha256: sha256(runtime), installer: { name: path.basename(installer), size: fs.statSync(installer).size, sha256: sha256(installer) } };
 }

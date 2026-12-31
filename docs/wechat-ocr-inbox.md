@@ -57,7 +57,7 @@ Windows UIA 助手 0.2.329 可通过 `windowsChatFollowVersion=1` 跟随点选�
 
 ## 开发与验证
 
-Rust 助手通过 `include_bytes!` 携带 PP-OCRv4 移动识别模型，首次使用时写入当前用户的 `AppData/LocalLow/keepwork-mcp`。无需用户另装 Python、OCR 语言包或下载模型。模型来源、许可证和转换脚本见 [NOTICE](../apps/mcp-rust/crates/keepwork-mcp/src/personas/ocr/NOTICE.txt) 和 [prepare-wechat-ocr.py](../apps/mcp-rust/scripts/prepare-wechat-ocr.py)。模型、脚本和授权文件都计入桌面打包时的来源校验。
+现代 Windows 的桌面安装包和独立 MCP ZIP 均在运行程序旁的 `wechat-ocr` 目录携带 PP-OCRv4 移动识别模型及许可文件。助手核对模型摘要后，在首次使用时写入当前用户的 `AppData/LocalLow/keepwork-mcp`。无需用户另装 Python、OCR 语言包或下载模型。模型来源、许可证和转换脚本见 [NOTICE](../apps/mcp-rust/crates/keepwork-mcp/src/personas/ocr/NOTICE.txt) 和 [prepare-wechat-ocr.py](../apps/mcp-rust/scripts/prepare-wechat-ocr.py)。模型缺失或校验失败时，仍可使用可用的普通微信窗口功能。
 
 在 keepworkExtension 根目录执行以下本地检查。PowerShell 识别用例使用合成画面，不需要登录微信。
 

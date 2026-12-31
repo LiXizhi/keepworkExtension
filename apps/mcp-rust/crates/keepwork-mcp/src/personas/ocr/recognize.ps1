@@ -1,4 +1,4 @@
-# Dot-sourced only by the MCP helper, with its embedded model as the sole argument.
+# Dot-sourced only by the MCP helper, with its verified model path as the sole argument.
 param([Parameter(Mandatory=$true)][string]$ModelPath)
 $script:WxModelPath=$ModelPath
 $script:WxSession=$null

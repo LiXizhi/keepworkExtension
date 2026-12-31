@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { peMachine, verify } = require('../scripts/verify-windows-release.cjs');
+const { stageWindowsOcr } = require('../../../scripts/lib/rust-runtime-identity.cjs');
 
 const appRoot = path.resolve(__dirname, '..');
 
@@ -68,6 +69,7 @@ function fixture(t, arch = 'x64', applicationName = 'Keepwork.exe') {
   fs.writeFileSync(manifestFile, JSON.stringify(manifest));
   fs.writeFileSync(application, executable(arch, 1));
   fs.writeFileSync(runtime, executable(arch, 2));
+  stageWindowsOcr(path.dirname(runtime));
   fs.writeFileSync(binary, executable(arch, 2));
   // NSIS uses a launcher architecture independent of its installed payload.
   fs.writeFileSync(installer, 'fixture installer bytes');
@@ -79,6 +81,12 @@ function fixture(t, arch = 'x64', applicationName = 'Keepwork.exe') {
     },
   };
 }
+
+test('rejects a Windows installer with a tampered offline OCR model', (t) => {
+  const { options, runtime } = fixture(t);
+  fs.writeFileSync(path.join(path.dirname(runtime), 'wechat-ocr/ch_PP-OCRv4_rec_winml.onnx'), 'corrupt');
+  assert.throws(() => verify(options), /invalid Windows WeChat OCR asset/);
+});
 
 for (const arch of ['x64', 'arm64']) {
   for (const applicationName of ['Keepwork.exe', 'aichat-rust.exe']) {

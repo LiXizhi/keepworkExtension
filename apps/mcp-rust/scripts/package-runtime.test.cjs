@@ -6,6 +6,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { packageRuntime } = require('./package-runtime.cjs');
+const { verifyWindowsOcr } = require('../../../scripts/lib/rust-runtime-identity.cjs');
 
 function entries(bytes) {
   const end = bytes.lastIndexOf(Buffer.from('PK\x05\x06'));
@@ -79,4 +80,22 @@ test('compiled build timestamp survives repackaging and file mtime changes', t =
     assert.throws(() => identity.buildTimestamp({ builtAtUnix: invalid, builtAtSource: 'compile-clock' }), /Invalid compiled/);
   }
   assert.throws(() => identity.buildTimestamp({ builtAtUnix: 1700000000, builtAtSource: 'file-mtime' }), /timestamp source/);
+});
+
+test('modern Windows archives contain the verified offline OCR assets beside the daemon', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-rust-ocr-package-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const arch of ['x86_64', 'aarch64']) {
+    const target = `${arch}-pc-windows-msvc`;
+    const info = { marker: 'keepwork-mcp-build-v1', product: 'keepwork-mcp-runtime', engine: 'rust',
+      version: '0.3.0', commit: 'a'.repeat(40), sourceHash: 'b'.repeat(64), target, wechatOcrModel: 'sidecar-v1',
+      capabilities: { agentSessionApi: 'v1', agentInventoryApi: 'v1', agentContextApi: 'v1', agentModeApi: 'v1' }, endMarker: 'keepwork-mcp-build-end' };
+    const binary = path.join(root, `${arch}.exe`);
+    fs.writeFileSync(binary, Buffer.from('fixture binary\0' + JSON.stringify(info)));
+    const { archive } = packageRuntime({ binary, target, output: path.join(root, arch), expected: info });
+    const files = entries(fs.readFileSync(archive));
+    verifyWindowsOcr(name => files.get(name));
+    files.delete('bin/wechat-ocr/ch_PP-OCRv4_rec_winml.onnx');
+    assert.throws(() => verifyWindowsOcr(name => files.get(name)), /Missing or invalid Windows WeChat OCR asset/);
+  }
 });

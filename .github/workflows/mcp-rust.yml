@@ -92,6 +92,9 @@ jobs:
           for runtime_triple in $RUST_BUILD_TARGETS; do
             receipt_suffix="${runtime_triple//_/-}"
             node scripts/rust-validation-evidence.cjs run --product mcp-rust --id "source-checks-build-$receipt_suffix" --level source --output .test-runtime/mcp-rust -- cargo build --release --locked --manifest-path apps/mcp-rust/Cargo.toml --target "$runtime_triple"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              node -e 'require("./scripts/lib/rust-runtime-identity.cjs").stageWindowsOcr(process.argv[1])' "apps/mcp-rust/target/$runtime_triple/release"
+            fi
           done
       - name: Wire contract against mandatory Node reference
         timeout-minutes: 20

@@ -16,7 +16,7 @@ Node. Same wire contract, no Node in the installer.
 
 ## Current scope and acceptance
 
-For the Windows WeChat OCR grant, embedded model, account checks and inbox
+For the Windows WeChat OCR grant, bundled offline model, account checks and inbox
 acceptance tests, see [Windows WeChat OCR](../../docs/wechat-ocr-inbox.md).
 
 The [Rust capability matrix](../../docs/rust-capability-matrix.md) is the current

@@ -102,6 +102,7 @@ function writeRuntime(arch, source, info, outputRoot = resourcesRoot) {
   const binary = path.join(destination, 'bin', binName(arch.platform));
   fs.copyFileSync(source, binary);
   fs.chmodSync(binary, 0o755);
+  if (arch.platform === 'windows' && info.wechatOcrModel === 'sidecar-v1') identity.stageWindowsOcr(path.dirname(binary), rustRoot);
   if (crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex') !== sourceDigest) throw new Error('Packaged Rust binary changed during copy');
   const manifest = {
     schemaVersion: 2,

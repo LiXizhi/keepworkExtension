@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const qiniu = require('../../../scripts/lib/qiniu-release.cjs');
 const { validateRustManifest, timestamp } = require('../../../scripts/lib/update-manifest.cjs');
 const { readRuntimeArchive } = require('../../../scripts/lib/runtime-archive.cjs');
-const { validateBinary } = require('../../../scripts/lib/rust-runtime-identity.cjs');
+const { validateBinary, verifyWindowsOcr } = require('../../../scripts/lib/rust-runtime-identity.cjs');
 const { writeCdnSummary } = require('../../../scripts/lib/cdn-summary.cjs');
 
 const BASE = 'https://cdn.keepwork.com/keepwork/mcp-stable-rs';
@@ -40,6 +40,9 @@ function collectRelease(directory, { target, version, commit }) {
     const binary = path.join(temporary, 'binary');
     fs.writeFileSync(binary, members.get(binaryName));
     const info = validateBinary(binary, { triple: TRIPLES[target] }, metadata);
+    if (metadata.platform === 'windows' && info.wechatOcrModel === 'sidecar-v1') {
+      verifyWindowsOcr(name => members.get(name));
+    }
     if (info.builtAt !== undefined) {
       for (const key of ['builtAt', 'builtAtSource']) {
         if (runtime[key] !== info[key] || metadata[key] !== info[key]) {

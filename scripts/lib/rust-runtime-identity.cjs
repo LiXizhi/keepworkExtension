@@ -2,6 +2,34 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const windowsOcrDirectory = 'wechat-ocr';
+const windowsOcrFiles = {
+  'ch_PP-OCRv4_rec_winml.onnx': '81f1d266b266b64f31462a62a975f611fa1d1c9332c24344f8e50cfe39cef188',
+  'LICENSE.txt': '3840c5c0c61c294264d2dd77b8777be6ddd90121ef4e0e64abcd22edea581d6e',
+  'NOTICE.txt': '04e5820f86fc94831d6512567524d2a6f44d113b3b818161da96f428791c4b00',
+};
+
+function readWindowsOcrFiles(read) {
+  return Object.entries(windowsOcrFiles).map(([name, expected]) => {
+    const bytes = read(name);
+    if (!bytes || crypto.createHash('sha256').update(bytes).digest('hex') !== expected) {
+      throw new Error('Missing or invalid Windows WeChat OCR asset: ' + name);
+    }
+    return [name, bytes];
+  });
+}
+
+function stageWindowsOcr(binaryDirectory, rustRoot = path.resolve(__dirname, '../../apps/mcp-rust')) {
+  const source = path.join(rustRoot, 'crates/keepwork-mcp/src/personas/ocr');
+  const files = readWindowsOcrFiles(name => fs.readFileSync(path.join(source, name)));
+  const output = path.join(binaryDirectory, windowsOcrDirectory);
+  fs.mkdirSync(output, { recursive: true });
+  for (const [name, bytes] of files) fs.writeFileSync(path.join(output, name), bytes);
+}
+
+function verifyWindowsOcr(read) {
+  readWindowsOcrFiles(name => read(`bin/${windowsOcrDirectory}/${name}`));
+}
 
 function sourceFingerprint(root) {
   const crate = path.join(root, 'crates/keepwork-mcp');
@@ -72,4 +100,4 @@ function validateBinary(binary, target, expected) {
   }
 }
 
-module.exports = { sourceFingerprint, readBuildInfo, validateBinary, buildTimestamp };
+module.exports = { sourceFingerprint, readBuildInfo, validateBinary, buildTimestamp, stageWindowsOcr, verifyWindowsOcr };
