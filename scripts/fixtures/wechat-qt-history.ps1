@@ -1,12 +1,30 @@
 # Synthetic transcript pages only. No UI Automation objects, user32 calls or real windows.
 $ErrorActionPreference='Stop'
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase,System.Drawing
 class WxWindow {
     # Synthetic avatar slots keyed by absolute top coordinate.
     static [hashtable] $screen=@{}
     static [hashtable] $rendered=@{}
     static [Collections.ArrayList] $batches=[Collections.ArrayList]::new()
     static [object] $recycledItem
+    static [string[]] $frames
+    static [int] $samples
+    static [int] $viewSamples
+    static [int] $animatedViews
+    static [string] HistoryImagePreview([IntPtr]$handle,[int]$left,[int]$top,[int]$right,[int]$bottom,[string]$side) {
+        if ($handle -ne [IntPtr]7 -or $side -cne 'incoming') { throw 'unexpected preview' }
+        # One sticker per view. A second capture starts a motion sample.
+        [WxWindow]::viewSamples++
+        if ([WxWindow]::viewSamples -eq 2) { [WxWindow]::animatedViews++ }
+        $index=[WxWindow]::samples % [WxWindow]::frames.Length
+        [WxWindow]::samples++
+        return [WxWindow]::frames[$index]
+    }
+    static [string[]] HistoryBubbleSlots([IntPtr]$handle,[int[]]$rects,[string[]]$photos) {
+        if ($handle -ne [IntPtr]7 -or $rects.Length -ne 4*$photos.Length) { throw 'unexpected slots' }
+        [WxWindow]::viewSamples=0
+        return @('incoming')*$photos.Length
+    }
     static [string] BubbleDirection([IntPtr]$handle,[int]$left,[int]$top,[int]$right,[int]$bottom) {
         if ($handle -ne [IntPtr]7) { throw 'unexpected window' }
         if ([WxWindow]::screen.ContainsKey($top)) { return [WxWindow]::screen[$top] }
@@ -32,7 +50,12 @@ $parsePage=${function:Get-WxHistoryPage}
 function Property-Is($property,$value) { return $value }
 function Resolve-Grant($grant) { return [IntPtr]7 }
 function Assert-WxHistoryList($packet,$list) { Assert-WxSelected $packet }
-function New-WxHistoryGuard($packet,$list) { return @{} }
+function New-WxHistoryGuard($packet,$list) {
+    if ($script:scenario -ne 'history-motion') { return @{} }
+    $inputGuard=[pscustomobject]@{}
+    $inputGuard | Add-Member ScriptMethod Changed { return $false }
+    return @{input=$inputGuard;until=[DateTime]::UtcNow.AddSeconds(90);repeat=1}
+}
 $script:selectedRecipient='Fixture chat'
 function Assert-WxSelected($packet) {
     if ($packet.rowKey -cne 'fixture-key' -or $packet.recipient -cne $script:selectedRecipient -or $script:switched) {
@@ -100,8 +123,12 @@ function New-MixedPage($layout,[double]$offset) {
     return @{rows=$rows;mark="offset$offset";area=@{Height=$height};seekLatest=$true
         atTop=($offset -eq $layout.max);cutBottom=($rows[-1].bottom -gt $height)}
 }
-function Get-WxHistoryPage($packet,$list) {
+function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
     Assert-WxSelected $packet
+    if ($script:scenario -eq 'history-motion') {
+        $script:items=$script:pages[$script:position].items
+        return & $parsePage @PSBoundParameters
+    }
     if ($script:scenario -like 'empty-*') {
         if ($script:scenario -eq 'empty-delayed' -and $script:up) {
             $ready=New-Page 'loaded' @('a=Loaded later','b=Latest')
@@ -416,8 +443,14 @@ function Invoke-HistoryCase($name,$screens,[int]$start=0) {
     }
     $script:switched=$false
     $packet=@{rowKey='fixture-key';recipient=$script:selectedRecipient;includeHistory=$true;window=@{pid=12;chatReadVersion=1;history=$true}}
+    if ($name -eq 'overshoot') { $packet.includeHistoryPreview=$true }
     if ($script:scenario -in 'jump-gap','jump-loop','jump-rebuild-input') { $packet.includeHistoryMedia=$true }
     $list=@{id='fixture-transcript'}
+    if ($name -eq 'history-motion') {
+        $packet.action='read-chat'
+        $packet.window.imagePreview=$packet.includeImagePreviews=$packet.includeChatMedia=$packet.includeHistoryMedia=$true
+        $list=$script:motionList
+    }
     $first=Get-WxHistoryPage $packet $list
     $visible=@(foreach($row in $first.rows) { if ($row.message) { $row.message.Clone() } })
     $ids=@(foreach($row in $first.rows) { if ($row.message) { $row.id } })
@@ -501,6 +534,44 @@ $script:items+=(New-QtItem 5 'ChatBubbleReferItemView' '动画表情' -height 52
 $script:items+=(New-QtItem 6 'ChatBubbleReferItemView' 'Other card')
 $cases.stickers=Invoke-HistoryCase 'stickers' @((& $parsePage $packet $list))
 $originalItems=$script:items[0..5]
+
+# Exercise the real page parser, GIF encoder and overlap merger. Only the
+# older views contain the sticker. The newest view supplies the reply context.
+[WxWindow]::frames=@(foreach ($color in 'Red','Blue') {
+    # A moving transparent sticker may have different crop dimensions.
+    $bitmap=[Drawing.Bitmap]::new(132,$(if ($color -eq 'Red') { 132 } else { 128 }))
+    $g=[Drawing.Graphics]::FromImage($bitmap)
+    $stream=[IO.MemoryStream]::new()
+    try {
+        $g.Clear($color)
+        $bitmap.Save($stream,[Drawing.Imaging.ImageFormat]::Jpeg)
+        'data:image/jpeg;base64,'+[Convert]::ToBase64String($stream.ToArray())
+    } finally { $stream.Dispose(); $g.Dispose(); $bitmap.Dispose() }
+})
+$script:motionList=$list
+$motionPages=foreach ($start in 3,2,1) {
+    @{items=@(foreach ($i in $start..($start+2)) {
+        $top=50+100*($i-$start)
+        if ($i -eq 2) { New-QtItem $i 'ChatBubbleReferItemView' '动画表情' -top $top -height 100 }
+        else { New-QtItem $i 'ChatTextItemView' "Message $i" -top $top -height 100 }
+    })}
+}
+$cases.motion=Invoke-HistoryCase 'history-motion' $motionPages
+$cases.motion.animatedViews=[WxWindow]::animatedViews
+$url=if ($cases.motion.value.messages) { $cases.motion.value.messages[1].imagePreview }
+if ($url -clike 'data:image/gif;base64,*') {
+    $stream=[IO.MemoryStream]::new([Convert]::FromBase64String($url.Split(',')[1]))
+    $gif=[Drawing.Image]::FromStream($stream)
+    try {
+        $time=[Drawing.Imaging.FrameDimension]::Time
+        $cases.motion.colors=@(for ($i=0;$i -lt $gif.GetFrameCount($time);$i++) {
+            [void]$gif.SelectActiveFrame($time,$i)
+            $pixel=$gif.GetPixel(10,10)
+            if ($pixel.R -gt 220 -and $pixel.B -lt 30) { 'red' }
+            elseif ($pixel.B -gt 220 -and $pixel.R -lt 30) { 'blue' }
+        })
+    } finally { $gif.Dispose(); $stream.Dispose() }
+}
 $script:items=@(
     New-QtItem 0 'ChatTextItemView' 'Before'
     New-QtItem 1 'ChatItemView' '04:59'
@@ -669,7 +740,13 @@ foreach ($variant in 'both-edges','changed-id','changed-text','changed-height','
 }
 $short=@($scrolled[0..2])
 $short[-1].atTop=$true
-$cases.overshoot=Invoke-HistoryCase 'overshoot' $short 1
+$originalOut=[Console]::Out
+$frames=New-Object IO.StringWriter
+try {
+    [Console]::SetOut($frames)
+    $cases.overshoot=Invoke-HistoryCase 'overshoot' $short 1
+} finally { [Console]::SetOut($originalOut) }
+$cases.preview=$frames.ToString().Trim()
 $plain=New-Page 'undated' @('u1=没有时间条','u2=早期消息','u3=最近消息')
 $plain.fits=$true
 $cases.undated=Invoke-HistoryCase 'undated' @($plain)

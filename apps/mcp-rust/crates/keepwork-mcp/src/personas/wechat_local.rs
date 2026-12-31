@@ -30,13 +30,24 @@ fn chat(key: &str, name: &str) -> String {
     sha256_hex(&[stable.as_bytes(), b"\0", name.as_bytes()])
 }
 pub(super) fn init(db: &Connection) -> Result<(), PersonaError> {
+    // Older helpers use positional INSERTs and return local_view_page.data
+    // verbatim. Keep media separate and invalidate it even on a legacy write.
     db.execute_batch("
     CREATE TABLE IF NOT EXISTS local_view_grant(
       owner TEXT NOT NULL,persona TEXT NOT NULL,scope TEXT NOT NULL,token TEXT NOT NULL,PRIMARY KEY(owner,persona));
     CREATE TABLE IF NOT EXISTS local_view_directory(
       scope TEXT PRIMARY KEY,saved INTEGER NOT NULL,complete INTEGER NOT NULL,rows_json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS local_view_page(
-      scope TEXT NOT NULL,chat TEXT NOT NULL,saved INTEGER NOT NULL,state TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(scope,chat));").map_err(disk)
+      scope TEXT NOT NULL,chat TEXT NOT NULL,saved INTEGER NOT NULL,state TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(scope,chat));
+    CREATE TABLE IF NOT EXISTS local_view_preview_grant(scope TEXT PRIMARY KEY,token TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS local_view_previews(
+      scope TEXT NOT NULL,chat TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(scope,chat));
+    CREATE TRIGGER IF NOT EXISTS local_view_replace_previews AFTER INSERT ON local_view_page BEGIN
+      DELETE FROM local_view_previews WHERE scope=NEW.scope AND chat=NEW.chat;
+    END;
+    CREATE TRIGGER IF NOT EXISTS local_view_delete_previews AFTER DELETE ON local_view_page BEGIN
+      DELETE FROM local_view_previews WHERE scope=OLD.scope AND chat=OLD.chat;
+    END;").map_err(disk)
 }
 pub(super) fn revoke(db: &Connection, owner: &str, id: &str) -> Result<(), PersonaError> {
     db.execute(
@@ -81,6 +92,17 @@ fn grant(db: &Connection, owner: &str, id: &str) -> Result<Option<(String, Strin
 fn enabled(db: &Connection, scope: &str) -> Result<bool, PersonaError> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM local_view_grant WHERE scope=?)",
+        [scope],
+        |r| r.get(0),
+    )
+    .map_err(disk)
+}
+// A reconnect rotates the local token, including on older helpers and OCR.
+// Only a UIA connection with both grants may enable previews for that token.
+fn preview_granted(db: &Connection, scope: &str) -> Result<bool, PersonaError> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_view_grant JOIN local_view_preview_grant
+         USING(scope,token) WHERE scope=?)",
         [scope],
         |r| r.get(0),
     )
@@ -204,19 +226,86 @@ pub(super) fn add_search_rows(
     save_rows(db, scope, &dir.rows, dir.saved, dir.complete)
 }
 
+const PREVIEW_BUDGET: usize = 1024 * 1024;
+
+fn valid_preview(message: &Value, url: &str, remaining: usize) -> bool {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if url.len() > remaining.min(144 * 1024)
+        || !matches!(message["direction"].as_str(), Some("incoming" | "outgoing"))
+        || !matches!(message["text"].as_str(), Some("[图片]" | "[动画表情]"))
+    {
+        return false;
+    }
+    let Some((kind, data)) = url.split_once(',') else {
+        return false;
+    };
+    let allowed = match kind {
+        "data:image/jpeg;base64" => data.starts_with("/9j/") && data.len() > 4,
+        "data:image/gif;base64" => {
+            message["text"] == "[动画表情]" && data.starts_with("R0lGODlh") && data.len() > 8
+        }
+        _ => false,
+    };
+    allowed && STANDARD.decode(data).is_ok()
+}
+
 fn page(db: &Connection, scope: &str, chat: &str) -> Result<Option<Value>, PersonaError> {
     let data = db
         .query_row(
-            "SELECT data FROM local_view_page WHERE scope=? AND chat=?",
+            "SELECT p.data,i.data FROM local_view_page p LEFT JOIN local_view_previews i
+             ON i.scope=p.scope AND i.chat=p.chat AND EXISTS(
+                 SELECT 1 FROM local_view_grant JOIN local_view_preview_grant USING(scope,token) WHERE scope=?1)
+             WHERE p.scope=?1 AND p.chat=?2",
             params![scope, chat],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()
         .map_err(disk)?;
-    data.map(|s| serde_json::from_str(&s).map_err(disk))
-        .transpose()
+    let Some((data, images)) = data else {
+        return Ok(None);
+    };
+    let mut page: Value = serde_json::from_str(&data).map_err(disk)?;
+    // A damaged preview cache must never prevent text from opening.
+    if let Some(images) = images.and_then(|s| serde_json::from_str::<Vec<(usize, String)>>(&s).ok())
+    {
+        let mut remaining = PREVIEW_BUDGET;
+        for (index, url) in images {
+            let message = &page["messages"][index];
+            if valid_preview(message, &url, remaining) {
+                remaining -= url.len();
+                page["messages"][index]["imagePreview"] = Value::String(url);
+            }
+        }
+    }
+    Ok(Some(page))
 }
-fn store_page(db: &Connection, scope: &str, chat: &str, page: &Value) -> Result<(), PersonaError> {
+fn store_page(
+    db: &Connection,
+    scope: &str,
+    chat: &str,
+    mut page: Value,
+) -> Result<(), PersonaError> {
+    // Store only bounded display copies, newest first. Rebuild the indexes
+    // alongside the page in this transaction on append, eviction or deletion.
+    let mut previews = Vec::new();
+    let mut remaining = PREVIEW_BUDGET;
+    for (index, message) in page["messages"]
+        .as_array_mut()
+        .ok_or_else(changed)?
+        .iter_mut()
+        .enumerate()
+        .rev()
+    {
+        if let Some(Value::String(url)) = message
+            .as_object_mut()
+            .and_then(|m| m.remove("imagePreview"))
+        {
+            if valid_preview(message, &url, remaining) {
+                remaining -= url.len();
+                previews.push((index, url));
+            }
+        }
+    }
     db.execute(
         "INSERT OR REPLACE INTO local_view_page VALUES(?,?,?,?,?)",
         params![
@@ -224,10 +313,17 @@ fn store_page(db: &Connection, scope: &str, chat: &str, page: &Value) -> Result<
             chat,
             page["localSavedAt"].as_i64().unwrap_or(0),
             page["localState"].as_str().ok_or_else(changed)?,
-            serde_json::to_string(page).map_err(disk)?
+            serde_json::to_string(&page).map_err(disk)?
         ],
     )
     .map_err(disk)?;
+    if !previews.is_empty() && preview_granted(db, scope)? {
+        db.execute(
+            "INSERT INTO local_view_previews VALUES(?,?,?)",
+            params![scope, chat, serde_json::to_string(&previews).map_err(disk)?],
+        )
+        .map_err(disk)?;
+    }
     Ok(())
 }
 fn cached(name: &str, state: &str, saved: i64, messages: Vec<Value>) -> Value {
@@ -292,8 +388,32 @@ pub(super) fn save_page(
                         })
                 })
             {
+                for (prior, fresh) in old["messages"]
+                    .as_array_mut()
+                    .ok_or_else(changed)?
+                    .iter_mut()
+                    .zip(messages)
+                {
+                    if let Some(url) = fresh["imagePreview"]
+                        .as_str()
+                        .filter(|url| valid_preview(fresh, url, PREVIEW_BUDGET))
+                    {
+                        // This is a thumbnail-only update of the retained page.
+                        // A paused WeChat window can yield a still for a sticker
+                        // whose animation was already captured on that page.
+                        if url.starts_with("data:image/jpeg;")
+                            && prior["imagePreview"]
+                                .as_str()
+                                .is_some_and(|old| old.starts_with("data:image/gif;"))
+                        {
+                            continue;
+                        }
+                        prior["imagePreview"] = json!(url);
+                    }
+                }
                 result["localState"] = json!("partial");
                 result["localSavedAt"] = old["localSavedAt"].clone();
+                store_page(db, scope, &chat, old)?;
                 return Ok(());
             }
             old["localRetained"] = json!(true);
@@ -342,6 +462,7 @@ fn store_verified_page(
                 "time",
                 "seq",
                 "avatarIndex",
+                "imagePreview",
                 "gapBefore",
             ] {
                 if let Some(v) = m.get(field) {
@@ -357,7 +478,7 @@ fn store_verified_page(
             record[field] = v.clone()
         }
     }
-    store_page(db, scope, chat, &record)?;
+    store_page(db, scope, chat, record)?;
     result["localState"] = json!(state);
     result["localSavedAt"] = json!(saved);
     Ok(())
@@ -445,7 +566,18 @@ pub(super) fn refresh(
     let key = input["rowKey"].as_str().ok_or_else(changed)?;
     let name = input["recipient"].as_str().ok_or_else(changed)?;
     let target = chat(key, name);
-    let mut record = page(db, scope, &target)?.ok_or_else(changed)?;
+    // The five-second poll usually finds nothing. Compare just the text and
+    // metadata first, then load the media only if we must rewrite this page.
+    let data: String = db
+        .query_row(
+            "SELECT data FROM local_view_page WHERE scope=? AND chat=?",
+            params![scope, &target],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(disk)?
+        .ok_or_else(changed)?;
+    let mut record: Value = serde_json::from_str(&data).map_err(disk)?;
     if record["recipient"] != name
         || record["localSavedAt"] != input["localSavedAt"]
         || !matches!(
@@ -470,10 +602,12 @@ pub(super) fn refresh(
     let Some(last) = added.last() else {
         return Ok(result);
     };
-    let mut messages = old.clone();
+    if !ocr && preview_granted(db, scope)? {
+        record = page(db, scope, &target)?.ok_or_else(changed)?;
+    }
+    let messages = record["messages"].as_array_mut().ok_or_else(changed)?;
     messages.extend_from_slice(&added);
     messages.drain(..messages.len().saturating_sub(100));
-    record["messages"] = Value::Array(messages);
     let previous = input["localSavedAt"].as_i64().ok_or_else(changed)?;
     record["localSavedAt"] = json!(now_ms().max(previous.saturating_add(1)));
     if ocr {
@@ -576,9 +710,11 @@ fn snapshot(
             });
         }
     }
-    Ok(Some(
-        json!({"id":token,"rows":data.rows,"savedAt":data.saved,"complete":data.complete,"hasDirectory":has_directory}),
-    ))
+    let mut local = json!({"id":token,"rows":data.rows,"savedAt":data.saved,"complete":data.complete,"hasDirectory":has_directory});
+    if preview_granted(db, &scope)? {
+        local["imagePreviewVersion"] = json!(1);
+    }
+    Ok(Some(local))
 }
 
 pub(super) fn decorate(db: &Connection, owner: &str, id: &str, view: &mut Value) {
@@ -637,14 +773,14 @@ pub(super) fn clear(
                 .and_then(|m| m.last())
                 .map(|m| m["seq"].clone())
                 .unwrap_or(json!(0));
-            store_page(db, scope, &target, &current)?;
+            store_page(db, scope, &target, current)?;
             if !was_last {
                 continue;
             }
         } else {
             let mut empty = cached(name, "cleared", 0, vec![]);
             empty["historyCleared"] = json!(true);
-            store_page(db, scope, &target, &empty)?;
+            store_page(db, scope, &target, empty)?;
             row["historyCleared"] = json!(true);
             row["unread"] = json!(0);
             row["mentioned"] = json!(false);
@@ -701,7 +837,7 @@ pub(super) fn sent(
         record["localState"] = json!("saved");
     }
     record["historyCleared"] = json!(false);
-    store_page(db, scope, &target, &record)
+    store_page(db, scope, &target, record)
 }
 
 impl PersonaWechat {
@@ -884,6 +1020,14 @@ impl PersonaWechat {
         store.transaction(|db| {
             authorize(db, owner, id, account)?;
             if let Some(account) = account {
+                if window.image_preview {
+                    db.execute(
+                        "INSERT OR REPLACE INTO local_view_preview_grant
+                         SELECT scope,token FROM local_view_grant WHERE owner=? AND persona=?",
+                        params![owner, id],
+                    )
+                    .map_err(disk)?;
+                }
                 if let Some(data) = directory(db, &scope(owner, id, account))? {
                     restored.restore(&data.rows, data.complete)?;
                 }
@@ -921,7 +1065,7 @@ pub(super) fn clear_message(
     } else if index == messages.len() {
         current["tailRemoved"] = json!(true);
     }
-    store_page(db, scope, &target, &current)?;
+    store_page(db, scope, &target, current)?;
     if clear_preview {
         if let Some(mut dir) = directory(db, scope)? {
             for r in dir

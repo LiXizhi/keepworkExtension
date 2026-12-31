@@ -149,6 +149,19 @@ for (const implementation of ["typescript", "rust-init-script"]) {
     assert.equal(popup(bar), undefined);
   });
 
+  test(`${implementation}: Help uses shared English labels and keeps status rows read-only`, async () => {
+    const bar = renderer(implementation, "win32", false, false, { items: [
+      { id: "mcp-status", label: "查看状态…", labelEn: "View status…", enabled: true },
+      { type: "separator" },
+      { id: "menu-info:update", label: "桌面更新：idle", labelEn: "Desktop update: idle", enabled: false },
+    ] });
+    bar.document.documentElement.lang = "en";
+    await open(bar, 3);
+    assert.deepEqual(bar.elements(".menu-label").map(row => row.textContent), ["View status…", "Desktop update: idle"]);
+    assert.deepEqual(commands(bar).map(row => row.dataset.command), ["mcp-status"]);
+    assert.equal(bar.elements(".menu-separator").length, 1);
+  });
+
   test(`${implementation}: labels stay plain text and authoritative checked state stays separate from unknown state`, async () => {
     const unsafeLabel = '<img src=x onerror="alert(1)">';
     const bar = renderer(implementation, "win32", false, false, { items: [

@@ -315,6 +315,8 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
     const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
     const scan=source.slice(source.indexOf('function Read-Row('),source.indexOf('function Restore-WxReadWindow('))
         .replace('[Windows.Automation.AutomationElement]::FromHandle($handle)','$script:list');
+    const read=source.match(/^function Read-Window\(.*?^\}/ms)[0]
+        .replace('[Windows.Automation.AutomationElement]::FromHandle($handle)','$script:list');
     const fixture=`
         $ErrorActionPreference='Stop'
         Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
@@ -327,8 +329,11 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
             static [int] $largeIgnored
             static [int] $singleSteps
             static [int] $avatarCalls
+            static [bool] $capture
+            static [string] ClassName([IntPtr]$h){return 'fixture'}
             static [string[]] SessionAvatarSlots([IntPtr]$h,[int[]]$slots){
                 [WxWindow]::avatarCalls++
+                if([WxWindow]::capture){return @('fixture-avatar') * ($slots.Length/4)}
                 throw 'optional avatar capture failed'
             }
             static [bool] IsWindowVisible([IntPtr]$h){return $true}
@@ -422,6 +427,25 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
         $withPhotos=Read-WxDirectory @{pid=12;chatReadVersion=1;imagePreview=$true} $null
         if(!$withPhotos.complete -or !$withPhotos.restored -or $withPhotos.rows.Count -ne 62 -or
            [WxWindow]::avatarCalls -ne 1){throw 'optional avatar capture blocked UIA scrolling'}
+        ${read}
+        [WxWindow]::position=0
+        [WxWindow]::avatarCalls=0
+        $request=@{action='read';visibleOnly=$true;includeDirectoryAvatars=$true}
+        $grant=@{pid=12;unified=$true;chatReadVersion=1;imagePreview=$false}
+        $plain=Read-Window $grant $true
+        if([WxWindow]::avatarCalls -or $plain.rows[0].avatarPreview){throw 'avatar capture without consent'}
+        $grant.imagePreview=$true
+        $failed=Read-Window $grant $true
+        if($failed.status -ne '已连接' -or $failed.rows[0].avatarPreview){throw 'avatar failure blocked connection'}
+        [WxWindow]::capture=$true
+        $visible=Read-Window $grant $true
+        if([WxWindow]::avatarCalls -ne 2 -or [WxWindow]::position -ne 0 -or $visible.rows.Count -ne 8 -or
+           @($visible.rows | Where-Object {$_.avatarPreview -eq 'fixture-avatar'}).Count -ne 8){
+            throw 'expected eight visible avatars without scrolling'
+        }
+        $request.uiaOnly=$true
+        $diagnostic=Read-Window $grant $true
+        if([WxWindow]::avatarCalls -ne 2 -or $diagnostic.rows[0].avatarPreview){throw 'capture during UIA diagnosis'}
         'ok'
     `;
     const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
@@ -1785,11 +1809,17 @@ function Get-Candidates {
     @{pid=1; hwnd='0'}
 }
 function Restore-TrayCandidate { $script:wakeAttempts++; return $scenario -eq 'woken' }
-function Resolve-Grant($grant) { return $grant.pid -eq 1 -and $grant.hwnd -eq '0' }
-function Wait-InboxConsentIdle {}
+function Resolve-Grant($grant) { return !$script:gone -and $grant.pid -eq 1 -and $grant.hwnd -eq '0' }
+function Wait-InboxConsentIdle {
+    if ($scenario -like 'grant-local-busy*') {
+        $script:gone=$scenario -eq 'grant-local-busy-gone'
+        throw 'scan-user'
+    }
+}
 function Get-InboxIdentity($grant,$interactive,[bool]$localHistory) {
     if (!$interactive) { throw 'unexpected background account check' }
     $script:probed=$true
+    if ($scenario -eq 'grant-local-interrupted') { throw 'scan-user' }
     $script:strict=$localHistory
     $grant.ocrAccount='wxid_fixture'; $grant.ocrInboxVersion=1; $grant.ocrAvatar='fixture'
     $grant.chatReadVersion=1; $grant.history=$true
@@ -1866,7 +1896,9 @@ function Invoke-FixtureDialog($form,$timer,$scanTimer) {
 }
 ${hiddenPicker}
 $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken','grant-legacy','grant-default','grant-session','grant-invalid','grant-chat','grant-target',
-    'grant-local-unchecked','grant-local-only','grant-local-history-off','grant-local-chat-off','grant-local-ocr','grant-local-fallback','grant-local-reconnect') {
+    'grant-local-unchecked','grant-local-only','grant-local-history-off','grant-local-chat-off','grant-local-ocr','grant-local-fallback','grant-local-reconnect',
+    'grant-local-busy','grant-local-busy-gone','grant-local-busy-ocr','grant-local-busy-saved','grant-local-busy-legacy','grant-local-interrupted') {
+    $script:gone=$false
     $request=@{action='select';persona='fixture'}
     if ($scenario -in 'grant-default','grant-session') { $request.offerSessionSend=$true }
     if ($scenario -eq 'grant-target') { $request.offerSessionSend=$true;$request.offerTargetDraft=$true }
@@ -1876,10 +1908,11 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
     if ($scenario -eq 'grant-invalid') { $request.offerSessionSend='true'; $request.sendMode='session'; $request.offerChatRead='true'; $request.chatReadVersion=1 }
     if ($scenario -like 'grant-local-*' -or $scenario -in 'cancel','timeout') {
         $request.offerChatRead=$true; $request.offerHistory=$true; $request.offerLocalHistory=$true
-        if ($scenario -eq 'grant-local-reconnect') { $request.savedInboxScope='fixture' }
-        if ($scenario -eq 'grant-local-ocr') { $request.offerOcrInbox=$true }
+        if ($scenario -ne 'grant-local-busy-legacy') { $request.allowVisibleOnly=$true }
+        if ($scenario -in 'grant-local-reconnect','grant-local-busy-saved') { $request.savedInboxScope='fixture' }
+        if ($scenario -in 'grant-local-ocr','grant-local-busy-ocr') { $request.offerOcrInbox=$true }
         else { $request.offerUnified=$true; $request.offerOcrFallback=$true; $request.offerImagePreview=$true }
-        if ($scenario -in 'cancel','timeout','grant-local-fallback','grant-local-reconnect') {
+        if ($scenario -in 'cancel','timeout','grant-local-fallback','grant-local-reconnect','grant-local-busy') {
             $request.offerSessionSend=$true; $request.offerTargetDraft=$true; $request.offerChatMedia=$true
         }
     }
@@ -1901,6 +1934,7 @@ $cases=foreach ($scenario in 'cancel','timeout','hidden','late','missing','woken
       chatVersion=$packet.value.chatReadVersion; targetVersion=$packet.value.targetDraftVersion; hasImages=$script:hasImages; images=$packet.value.imagePreview;
       hasHistory=$script:hasHistory; history=$packet.value.history; probed=$script:probed; strict=$script:strict; allDefault=$script:allDefault
       localAccess=($packet.value.localHistoryAccount -ceq 'wxid_fixture'); fallback=$packet.value.ocrFallback
+      deferred=$packet.value.localHistoryDeferred
       ocr=($packet.value.ocrInboxVersion -eq 1); hasProfile=!!($packet.value.ocrAccount -or $packet.value.ocrAvatar)}
 }
 ConvertTo-Json -InputObject @($cases) -Compress
@@ -1957,6 +1991,14 @@ ConvertTo-Json -InputObject @($cases) -Compress
     assert.deepEqual(selections.map(row => row.images), [null,null,true,null,null]);
     assert.deepEqual(selections.map(row => row.hasHistory), [false,true,true,false,true]);
     assert.deepEqual(selections.map(row => row.history), [null,null,true,null,null]);
+    const [busy,gone,ocr,saved,legacy,interrupted] = result.splice(19);
+    assert.ok(busy.ok && busy.deferred && !busy.probed && !busy.localAccess && !busy.hasProfile && !busy.ocr);
+    assert.ok(busy.history && busy.images && busy.fallback && busy.sendMode==='session' && busy.targetVersion===1);
+    for (const row of [gone,ocr,saved,legacy,interrupted]) {
+        assert.ok(!row.ok && !row.deferred && !row.localAccess, row.name);
+        assert.equal(row.probed, row===interrupted);
+        if (row!==gone) assert.match(row.error,/键鼠操作/);
+    }
     const local = result.slice(12);
     for (const key of ['localAccess','probed','strict']) {
         assert.deepEqual(local.map(row => row[key]), [false,true,false,false,true,true,true], key);

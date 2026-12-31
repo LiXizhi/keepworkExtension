@@ -885,6 +885,8 @@ pub(super) fn start_local_source(app: &AppHandle, core: &Arc<AppCore>) -> Result
         *entry = url.clone();
     }
     core.local_source_enabled.store(true, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    super::host_menu::refresh_mac_help(app);
     navigate_main_window(app, core, &url);
     Ok(())
 }
@@ -900,6 +902,8 @@ pub(super) fn use_published_site(app: &AppHandle, core: &Arc<AppCore>) {
         *entry = ENTRY.to_string();
     }
     core.local_source_enabled.store(false, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    super::host_menu::refresh_mac_help(app);
     navigate_main_window(app, core, ENTRY);
 }
 

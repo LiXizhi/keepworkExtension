@@ -1,5 +1,7 @@
 use super::*;
 
+const STICKER_GIF: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAP8AAAAA/yH/C05FVFNDQVBFMi4wAwEAAAAh+QQEDAAAACwAAAAAAQABAAACAkQBACH5BAQMAAAALAAAAAABAAEAAAICTAEAOw==";
+
 fn native_connect() -> Value {
     json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1,
         "historyVersion":2,"imagePreviewVersion":1,"windowsUnifiedConnectVersion":1,"windowsLocalHistoryVersion":1})
@@ -53,6 +55,118 @@ fn restart(f: &Fixture) -> Fixture {
     let mut next = Fixture::new();
     Arc::get_mut(&mut next.service).unwrap().legacy = f.service.legacy.clone();
     next
+}
+
+#[tokio::test]
+async fn history_preview_is_bound_to_one_active_read_and_never_saved_as_history() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    assert_eq!(view["windowsHistoryPreviewVersion"], 1);
+    let mut read = user_action(&view, "directory-read");
+    read["windowsHistoryPreviewVersion"] = json!(1);
+    read["historyPreviewId"] = json!(uuid::Uuid::new_v4().to_string());
+    let mut probe = read.clone();
+    probe["action"] = json!("directory-history-preview");
+    assert_eq!(f.action(probe.clone()).await.unwrap()["pending"], true);
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
+    let (entered, release) = f.gate("read-chat");
+    let check = async {
+        entered.await.unwrap();
+        assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["includeHistoryPreview"], true);
+        let page = f.action(probe.clone()).await.unwrap();
+        assert_eq!(page["messages"][0]["text"], "消息100");
+        let mut stale = probe.clone();
+        stale["historyPreviewId"] = json!("stale");
+        assert!(f.action(stale).await.unwrap()["messages"].is_null());
+        let mut other = probe.clone();
+        other["rowKey"] = json!("key2");
+        other["recipient"] = json!("会话2");
+        assert!(f.action(other).await.unwrap()["messages"].is_null());
+        assert!(f.service.history_preview("other", "persona", &probe).is_err());
+        assert_eq!(f.service.view("owner", "persona")["localHistory"]["rows"][0]["localState"], "missing");
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(f.action(read), check);
+    assert_eq!(result.unwrap()["messages"].as_array().unwrap().len(), 100);
+    assert!(f.action(probe).await.unwrap()["messages"].is_null());
+}
+
+#[tokio::test]
+async fn busy_preflight_connects_only_a_readable_window_without_offline_access() {
+    let f = Fixture::new();
+    selected(&f);
+    {
+        let mut m = f.mock.lock().unwrap();
+        m.selection["localHistoryAccount"] = Value::Null;
+        m.selection["localHistoryDeferred"] = json!(true);
+        m.selection["ocrFallback"] = json!(true);
+        m.snapshot["rows"][1]["avatarPreview"] = json!("https://invalid.example/avatar");
+    }
+    let view = f.action(native_connect()).await.unwrap();
+    assert_eq!(view["status"], "已连接");
+    assert_eq!(view["directoryRows"].as_array().unwrap().len(), 2);
+    assert_eq!(view["directoryRows"][0]["avatarPreview"], roster(2, false)["rows"][0]["avatarPreview"]);
+    assert!(view["directoryRows"][1]["avatarPreview"].is_null());
+    assert!(view["rows"][0]["avatarPreview"].is_null());
+    assert_eq!(view["directoryComplete"], false);
+    assert!(view["localHistory"].is_null());
+    assert!(view["localHistoryNotice"].as_str().unwrap().contains("未开启离线查看"));
+    assert!(restart(&f).service.view("owner", "persona")["localHistory"].is_null());
+    {
+        let mut m = f.mock.lock().unwrap();
+        assert_eq!(m.calls[0]["allowVisibleOnly"], true);
+        assert_eq!(m.calls[1]["visibleOnly"], true);
+        assert_eq!(m.calls[1]["includeDirectoryAvatars"], true);
+        assert_eq!(m.calls.len(), 2);
+        assert!(m.calls[1]["window"]["localHistoryDeferred"].is_null());
+        m.snapshot = json!({"status":"未能读取会话列表","uiaUnavailable":true});
+    }
+    assert!(f.action(native_connect()).await.is_err());
+    assert_eq!(f.mock.lock().unwrap().calls.len(), 4); // no automatic OCR
+    assert_eq!(f.service.view("owner", "persona")["directoryId"], view["directoryId"]);
+}
+
+#[tokio::test]
+async fn visible_connection_needs_both_image_support_and_native_consent_for_avatars() {
+    for (offered, granted) in [(true, false), (false, true)] {
+        let f = Fixture::new();
+        selected(&f);
+        {
+            let mut m = f.mock.lock().unwrap();
+            m.selection["localHistoryAccount"] = Value::Null;
+            m.selection["localHistoryDeferred"] = json!(true);
+            m.selection["imagePreview"] = json!(granted);
+        }
+        let mut request = native_connect();
+        if !offered {
+            request["imagePreviewVersion"] = Value::Null;
+        }
+        request["includeDirectoryAvatars"] = json!(true);
+        let view = f.action(request).await.unwrap();
+        assert_eq!(view["status"], "已连接");
+        assert!(f.mock.lock().unwrap().calls[1]["includeDirectoryAvatars"].is_null());
+        assert!(view["directoryRows"][0]["avatarPreview"].is_null());
+        assert!(view["rows"][0]["avatarPreview"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn busy_preflight_cannot_replace_saved_history_or_be_requested_by_the_browser() {
+    let f = Fixture::new();
+    selected(&f);
+    let mut request = native_connect();
+    request["localHistoryDeferred"] = json!(true);
+    let view = f.action(request).await.unwrap();
+    assert!(view["localHistory"]["id"].is_string());
+    {
+        let mut m = f.mock.lock().unwrap();
+        assert!(m.calls[1]["visibleOnly"].is_null());
+        m.selection["localHistoryAccount"] = Value::Null;
+        m.selection["localHistoryDeferred"] = json!(true);
+    }
+    assert!(f.action(native_connect()).await.is_err());
+    assert!(f.mock.lock().unwrap().calls[2]["allowVisibleOnly"].is_null());
+    assert_eq!(f.service.view("owner", "persona")["localHistory"]["id"], view["localHistory"]["id"]);
 }
 
 #[tokio::test]
@@ -222,10 +336,7 @@ async fn passive_sticker_frames_are_display_only_and_do_not_duplicate_the_bubble
         .action(user_action(&view, "read-local-history"))
         .await
         .unwrap();
-    assert_eq!(
-        page["messages"][3],
-        json!({"text":"[动画表情]","direction":"outgoing"})
-    );
+    assert_eq!(page["messages"][3], delta["messages"][0]);
     assert!(!page.to_string().contains(&mark));
 }
 
@@ -649,10 +760,20 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
     let mut live = bubbles(1, 86, "unverified");
     live["history"]["unverifiedReason"] = json!("gap");
     live["history"]["verifiedImageRange"] = json!(true);
+    let animation = STICKER_GIF;
+    let still = "data:image/jpeg;base64,/9j/AAAA";
+    live["messages"][83] = json!({"text":"[动画表情]","direction":"outgoing","imagePreview":animation});
+    live["messages"][84] = json!({"text":"[动画表情]","direction":"incoming","imagePreview":still});
     live["messages"][85] = json!({"text":"[图片]","direction":"incoming",
         "imagePreview":"data:image/jpeg;base64,/9j/AAAA","imageKey":STANDARD.encode([21; 32])});
     f.mock.lock().unwrap().receipt = Some(live.clone());
     for n in 0..2 {
+        if n == 1 {
+            live["messages"][83]["imagePreview"] = json!(still);
+            live["messages"][84]["imagePreview"] = json!(animation);
+            live["messages"][85]["imagePreview"] = json!("data:image/jpeg;base64,/9j/BBBB");
+            f.mock.lock().unwrap().receipt = Some(live.clone());
+        }
         read["imageFetchClick"] = click(n);
         let page = f.action(read.clone()).await.unwrap();
         assert_eq!(page["localState"], "partial");
@@ -665,6 +786,12 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
         .await
         .unwrap();
     assert!(cached["imageFetchTicket"].is_null() && !cached.to_string().contains("imageKey"));
+    assert_eq!(cached["messages"][83]["imagePreview"], animation);
+    assert_eq!(cached["messages"][84]["imagePreview"], animation);
+    assert_eq!(
+        cached["messages"][85]["imagePreview"],
+        live["messages"][85]["imagePreview"]
+    );
     for (n, (field, value)) in [
         ("reason", json!("interrupted")),
         ("reason", json!("timeout")),
@@ -688,6 +815,143 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
     assert_eq!(retained["localRetained"], true);
     assert_eq!(retained["messages"].as_array().unwrap().len(), 100);
     assert!(retained["imageFetchTicket"].is_null());
+}
+
+#[tokio::test]
+async fn native_local_previews_survive_restart_only_under_the_image_and_view_grants() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    let mut read = user_action(&view, "directory-read");
+    for key in [
+        "imagePreviewVersion",
+        "windowsChatMediaVersion",
+        "windowsAutoMediaVersion",
+    ] {
+        read[key] = json!(1);
+    }
+    let jpeg = "data:image/jpeg;base64,/9j/AAAA";
+    let gif = STICKER_GIF;
+    let mut data = bubbles(1, 9, "start");
+    data["messages"][0] = json!({"text":"[图片]","direction":"incoming","imagePreview":jpeg,"imageKey":"never-cache"});
+    data["messages"][1] = json!({"text":"[动画表情]","direction":"outgoing","imagePreview":gif});
+    data["messages"][2] = json!({"text":"[动画表情]","direction":"incoming","imagePreview":jpeg});
+    data["messages"][3]["imagePreview"] = json!(jpeg);
+    data["messages"][4] = json!({"text":"[图片]","direction":"unknown","imagePreview":jpeg});
+    data["messages"][5] = json!({"text":"[图片]","direction":"incoming","imagePreview":gif});
+    data["messages"][6] = json!({"text":"[动画表情]","direction":"incoming","imagePreview":"https://example.invalid/a.gif"});
+    data["messages"][7] = json!({"text":"[图片]","direction":"incoming","imagePreview":"data:image/jpeg;base64,/9j/%%%"});
+    f.mock.lock().unwrap().receipt = Some(data);
+    f.action(read.clone()).await.unwrap();
+    let mut poll = user_action(&view, "directory-refresh");
+    let cached = user_action(&view, "read-local-history");
+    poll["localSavedAt"] = f.action(cached.clone()).await.unwrap()["localSavedAt"].clone();
+    poll["windowsChatRefreshVersion"] = json!(1);
+    f.mock.lock().unwrap().receipt = Some(json!({"recipient":"会话1","verified":true,"messages":[
+        {"text":"消息9","direction":"incoming"},{"text":"更新","direction":"outgoing"}]}));
+    f.action(poll).await.unwrap();
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 2, "interrupted"));
+    let retained = f.action(read).await.unwrap();
+    assert_eq!(retained["localRetained"], true);
+    assert_eq!(retained["messages"][1]["imagePreview"], gif);
+    let next = restart(&f);
+    drop(f);
+    let offline = next.service.view("owner", "persona");
+    assert_eq!(offline["localHistory"]["imagePreviewVersion"], 1);
+    let restored = next.action(cached.clone()).await.unwrap();
+    assert_eq!(restored["messages"][0]["imagePreview"], jpeg);
+    assert_eq!(restored["messages"][1]["imagePreview"], gif);
+    assert_eq!(restored["messages"][2]["imagePreview"], jpeg);
+    assert!(restored["messages"].as_array().unwrap()[3..]
+        .iter()
+        .all(|m| m.get("imagePreview").is_none()));
+    assert_eq!(restored["messages"][9]["text"], "更新");
+    assert!(!restored.to_string().contains("imageKey"));
+    assert_eq!(restored["history"]["visibleCount"], 0);
+    assert!(next.mock.lock().unwrap().calls.is_empty());
+
+    selected(&next);
+    next.mock.lock().unwrap().selection["imagePreview"] = json!(false);
+    let denied = next.action(native_connect()).await.unwrap();
+    assert!(next.action(cached).await.is_err());
+    assert!(denied["localHistory"]["imagePreviewVersion"].is_null());
+    let locked = restart(&next)
+        .action(user_action(&denied, "read-local-history"))
+        .await
+        .unwrap();
+    assert_eq!(locked["messages"][1]["text"], "[动画表情]");
+    assert!(!locked.to_string().contains("imagePreview"));
+}
+
+#[tokio::test]
+async fn native_preview_budget_and_positions_follow_the_saved_page() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    let mut read = user_action(&view, "directory-read");
+    read["imagePreviewVersion"] = json!(1);
+    read["windowsChatMediaVersion"] = json!(1);
+    read["windowsAutoMediaVersion"] = json!(1);
+    let mut data = bubbles(1, 100, "limit");
+    let url = |i: usize| {
+        format!(
+            "data:image/jpeg;base64,/9j/{i:04}{}",
+            "A".repeat(128 * 1024)
+        )
+    };
+    for i in 90..99 {
+        data["messages"][i] = json!({"text":"[图片]","direction":"incoming","imagePreview":url(i)});
+    }
+    f.mock.lock().unwrap().receipt = Some(data);
+    let saved = f.action(read).await.unwrap();
+    let cached = user_action(&view, "read-local-history");
+    let page = f.action(cached.clone()).await.unwrap();
+    // Only seven previews fit. Keep all 100 bubbles and prefer newer images.
+    assert_eq!(page["messages"][91]["text"], "[图片]");
+    assert!(page["messages"][91]["imagePreview"].is_null());
+    assert_eq!(
+        page["messages"][92]["imagePreview"].as_str().map(str::len),
+        Some(url(92).len())
+    );
+    let store = f.service.history_store(false).unwrap().unwrap();
+    let scope = local::scope("owner", "persona", "synthetic_account");
+    store
+        .transaction(|db| {
+            local::sent(db, &scope, "key1", "已发送", None)?;
+            local::clear_message(
+                db,
+                &scope,
+                "key1",
+                "会话1",
+                92,
+                saved["localSavedAt"].as_i64().unwrap(),
+                false,
+            )
+        })
+        .unwrap();
+    let page = restart(&f).action(cached.clone()).await.unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 99);
+    assert!(page["messages"][91]["imagePreview"] == url(92));
+    assert!(page["messages"][92]["imagePreview"] == url(94));
+    assert!(page["messages"][96]["imagePreview"] == url(98));
+    assert_eq!(page["messages"][98]["text"], "已发送");
+
+    // Legacy helpers see plain text and replace the page via positional INSERT.
+    let db = store.connection();
+    let legacy: String = db
+        .query_row("SELECT data FROM local_view_page", [], |r| r.get(0))
+        .unwrap();
+    assert!(!legacy.contains("imagePreview"));
+    db.execute(
+        "INSERT OR REPLACE INTO local_view_page SELECT * FROM local_view_page",
+        [],
+    )
+    .unwrap();
+    let after = f.action(cached).await.unwrap();
+    assert_eq!(after["messages"][92]["text"], "[图片]");
+    assert!(after["messages"][92]["imagePreview"].is_null());
+    let remaining: i64 = db
+        .query_row("SELECT count(*) FROM local_view_previews", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
 }
 
 #[tokio::test]

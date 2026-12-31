@@ -567,6 +567,11 @@ impl PersonaWechat {
             Some("connect-windows-direct" | "connect-mac-accessibility") => true,
             Some("connect-windows") if !self.mac => true,
             #[cfg(all(windows, not(target_vendor = "win7")))]
+            Some("directory-history-preview") if !self.mac && !wechat_native::uia_only() => {
+                if !still_exists() { return Err(PersonaError::bad(CHANGED)); }
+                return self.history_preview(owner, id, input);
+            }
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             Some("directory-refresh") if !self.mac && !wechat_native::uia_only() => {
                 if !still_exists() { return Err(PersonaError::bad(CHANGED)); }
                 return self.refresh_open_chat(owner, id, input).await;
@@ -672,6 +677,8 @@ impl PersonaWechat {
         if !still_exists() {
             return Err(PersonaError::bad("分身已删除，请重新选择"));
         }
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let mut visible_only = false;
         let mut window = if direct {
             // Discovery returns only signed-client candidates. Never accept an HWND
             // or permission bits supplied by the browser.
@@ -736,7 +743,22 @@ impl PersonaWechat {
             if offer_local {
                 self.offer_local(owner, id, &mut offer)?;
             }
+            // A partial connection must never replace a persistent grant.
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            let allow_visible = offer_local && unified && offer["savedInboxScope"].is_null()
+                && self.lock().inbox.is_none();
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if allow_visible {
+                offer["allowVisibleOnly"] = json!(true);
+            }
             let result = op.call(offer, CHANGED).await?;
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if result["localHistoryDeferred"] == true {
+                if !allow_visible || !result["localHistoryAccount"].is_null() {
+                    return Err(PersonaError::bad(CHANGED));
+                }
+                visible_only = true;
+            }
             let mut window = Window::from_selection(result, offered, offer_read)?;
             window.target_draft_version = window.target_draft_version.filter(|v| offer_target && *v == 1);
             window.image_preview &= offer_images && window.chat_read_version == Some(1);
@@ -751,12 +773,19 @@ impl PersonaWechat {
         } else {
             current_window.expect("checked above")
         };
-        let read = op
-            .call(
-                json!({"action":"read","window":window,"directory":input["directoryVersion"]==1}),
-                CHANGED,
-            )
-            .await;
+        let read_request = json!({"action":"read","window":window,"directory":input["directoryVersion"]==1});
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let read_request = if visible_only {
+            let mut request = read_request;
+            request["visibleOnly"] = json!(true);
+            if window.image_preview && window.chat_read_version == Some(1) {
+                request["includeDirectoryAvatars"] = json!(true);
+            }
+            request
+        } else { read_request };
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let mut visible_directory = visible_only.then(directory::Directory::default);
+        let read = op.call(read_request, CHANGED).await;
         if self.mac {
             window.system_capture = read.as_ref().ok()
                 .filter(|result| result["status"] == PREVIEW_ONLY && result["systemCapture"] == true)
@@ -766,7 +795,7 @@ impl PersonaWechat {
                 .map(|_| true);
         }
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        if window.unified && window.ocr_fallback && window.history && window.chat_read_version == Some(1)
+        if !visible_only && window.unified && window.ocr_fallback && window.history && window.chat_read_version == Some(1)
             && read.as_ref().is_ok_and(|v| v["uiaUnavailable"] == true && v["expired"] != true
                 && v["status"] == "未能读取会话列表")
         {
@@ -774,6 +803,12 @@ impl PersonaWechat {
         }
         let snapshot: Snapshot = read
             .and_then(|v| {
+                // Keep avatar bytes in the local directory only. Snapshot rows
+                // deliberately omit them and are also used outside the sidebar.
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                if let Some(directory) = visible_directory.as_mut().filter(|_| window.image_preview) {
+                    directory.cache_avatars(&v["rows"]);
+                }
                 serde_json::from_value(v)
                     .map_err(|_| PersonaError::bad("微信窗口识别结果无效，请刷新重试。"))
             })
@@ -787,6 +822,10 @@ impl PersonaWechat {
                 rows: None,
                 notice: None,
             });
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if visible_only && (snapshot.expired || snapshot.status != "已连接") {
+            return Err(PersonaError::bad("系统持续报告输入，无法核对微信账号，也未能读取可见会话。请打开微信主窗口，切到聊天页后重新连接。"));
+        }
         if snapshot.expired || snapshot.status == PREVIEW_ONLY {
             window.confirm();
             window.chat_read_version = None;
@@ -835,7 +874,7 @@ impl PersonaWechat {
         }
         #[cfg(all(windows, not(target_vendor = "win7")))]
         if let Some(inbox) = &state.inbox {
-            if !unified || !inbox.belongs_to(owner, id) || snapshot.expired || snapshot.status != "已连接" {
+            if visible_only || !unified || !inbox.belongs_to(owner, id) || snapshot.expired || snapshot.status != "已连接" {
                 return Err(PersonaError::bad("微信窗口暂时不可用，已保留原连接。请打开聊天页后重新连接。"));
             }
             // Retire the persisted grant only after the replacement UIA probe succeeds.
@@ -843,7 +882,9 @@ impl PersonaWechat {
             state.inbox = None;
         }
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        let directory = if select && !self.mac && !snapshot.expired && snapshot.status == "已连接" {
+        let directory = if let Some(visible) = visible_directory {
+            visible
+        } else if select && !self.mac && !snapshot.expired && snapshot.status == "已连接" {
             self.bind_local(owner, id, &window)?
         } else {
             if select && !self.mac {
@@ -896,6 +937,15 @@ impl PersonaWechat {
             #[cfg(all(windows, not(target_vendor = "win7")))]
             history: Default::default(),
         });
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        if visible_only {
+            // The panel displays this notice and skips automatic scrolling on connect.
+            let mut view = self.view_locked(&mut state, owner, id);
+            if view["localHistoryNotice"].is_null() {
+                view["localHistoryNotice"] = json!("微信窗口已连接。系统持续报告输入，未核对微信号，未开启离线查看。可手动同步全部会话，或在系统空闲时重新连接以启用离线查看。");
+            }
+            return Ok(view);
+        }
         Ok(self.view_locked(&mut state, owner, id))
     }
 

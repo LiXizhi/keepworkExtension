@@ -133,6 +133,16 @@ try {
     if ($gif.GetPixel(10,10).B -lt 220) {throw 'missing second frame'}
 } finally { $gif.Dispose(); $bytes.Dispose() }
 if (ConvertTo-WxStickerGif ([WxWindow]::frames) 10 100) {throw 'exceeded GIF budget'}
+$red=[WxWindow]::frames[0]; $blue=[WxWindow]::frames[1]
+if (ConvertTo-WxStickerGif @($red,$red,$red) 10 64000) {throw 'still converted to animation'}
+$held=ConvertTo-WxStickerGif @($red,$red,$red,$blue) 12 64000
+$bytes=[IO.MemoryStream]::new([Convert]::FromBase64String($held.Split(',')[1]))
+$gif=[Drawing.Image]::FromStream($bytes)
+try {
+    if ($gif.GetFrameCount($time) -ne 2 -or $gif.GetPropertyItem(0x5100).Value[0] -ne 36) {
+        throw 'repeated frames must keep their combined display time'
+    }
+} finally { $gif.Dispose(); $bytes.Dispose() }
 $packet.action='read-chat'
 $still=(Get-WxHistoryPage $packet $list).rows[2].message
 if (!$still.imagePreview.StartsWith('data:image/jpeg;') -or $still.ContainsKey('imageKey')) {throw 'sticker in older history'}

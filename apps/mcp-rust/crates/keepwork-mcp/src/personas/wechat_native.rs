@@ -2,6 +2,13 @@
 use super::PersonaError;
 use serde_json::Value;
 
+// The native reader and its pending directory operation share one transient
+// screen. Other tasks, including concurrent window checks, cannot publish it.
+#[cfg(windows)]
+tokio::task_local! {
+    pub(super) static HISTORY_PREVIEW: std::sync::Arc<std::sync::OnceLock<Value>>;
+}
+
 #[cfg(all(windows, not(target_vendor = "win7"), not(feature = "win7-compat")))]
 #[path = "ocr/mod.rs"]
 mod ocr;
@@ -85,7 +92,7 @@ mod windows {
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     fn window_script() -> &'static str {
         use std::io::Read;
@@ -175,6 +182,28 @@ try {
         }
     }
 
+    async fn read_response(stdout: impl tokio::io::AsyncRead + Unpin, limit: u64) -> io::Result<Vec<u8>> {
+        let mut reader = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        if let Ok(slot) = HISTORY_PREVIEW.try_with(Clone::clone) {
+            // A short chat or a failed seek may return just the legacy result.
+            (&mut reader).take(limit + 1).read_until(b'\n', &mut bytes).await?;
+            if let Some(frame) = bytes.strip_prefix(b"WX-PREVIEW ") {
+                if frame.len() <= 512 * 1024 + 2 && frame.ends_with(b"\n") {
+                    if let Ok(page) = serde_json::from_slice(frame) {
+                        let _ = slot.set(page);
+                    }
+                }
+                bytes.clear();
+            }
+        }
+        reader.take((limit + 1).saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes).await?;
+        if bytes.len() > limit as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WeChat response too large"));
+        }
+        Ok(bytes)
+    }
+
     async fn exchange(packet: Vec<u8>, limit: u64) -> io::Result<Vec<u8>> {
         let mut command = tokio::process::Command::from(command(BOOTSTRAP));
         let mut child = command
@@ -190,17 +219,7 @@ try {
             stdin.write_all(&packet).await?;
             stdin.shutdown().await
         };
-        let read = async move {
-            let mut bytes = Vec::new();
-            stdout.take(limit + 1).read_to_end(&mut bytes).await?;
-            if bytes.len() > limit as usize {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "WeChat response too large",
-                ));
-            }
-            Ok(bytes)
-        };
+        let read = read_response(stdout, limit);
         let read_err = async move {
             let mut bytes = Vec::new();
             stderr.take(8 * 1024).read_to_end(&mut bytes).await?;
@@ -484,6 +503,26 @@ try {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn history_preview_precedes_eof_and_preserves_the_final_json() {
+            let (mut writer, reader) = tokio::io::duplex(512);
+            let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+            let read = tokio::spawn(HISTORY_PREVIEW.scope(slot.clone(), read_response(reader, 128)));
+            writer.write_all(b"WX-PREVIEW {\"verified\":true}\r\n").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while slot.get().is_none() { tokio::task::yield_now().await; }
+            }).await.unwrap();
+            assert_eq!(slot.get().unwrap()["verified"], true);
+            assert!(!read.is_finished());
+            writer.write_all(b"{\"ok\":true}\r\n").await.unwrap();
+            drop(writer);
+            assert_eq!(read.await.unwrap().unwrap(), b"{\"ok\":true}\r\n");
+            let single = b"{\"error\":true}\r\n";
+            let legacy = HISTORY_PREVIEW.scope(Default::default(), read_response(&single[..], 128)).await.unwrap();
+            assert_eq!(legacy, single);
+            assert!(read_response(&single[..], 4).await.is_err());
+        }
 
         #[test]
         fn compressed_script_preserves_the_generated_windows_source() {

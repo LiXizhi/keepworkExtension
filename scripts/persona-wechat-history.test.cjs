@@ -56,6 +56,13 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
 
     await t.test('restores a middle position after the clipped top step overshoots it', () => {
         const row=cases.overshoot;
+        assert.match(cases.preview,/^WX-PREVIEW /);
+        const first=JSON.parse(cases.preview.slice('WX-PREVIEW '.length));
+        assert.equal(first.recipient,'Fixture chat');
+        assert.equal(first.verified,true);
+        assert.equal(first.messages.at(-1).text,'Message 102');
+        assert.ok(first.messages.length<row.value.messages.length);
+        assert.ok(!cases.preview.includes('imageKey'));
         assert.equal(messages(row,'start',0).at(-1),'Message 102');
         assert.equal(row.value.history.restored,true);
         assert.equal(row.position,1);
@@ -79,6 +86,20 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
         assert.deepEqual(row.value.messages.map(message => message.time), ['昨天 23:40','昨天 23:40']);
         assert.equal(row.value.history.screens, 1);
         assert.equal(row.value.truncated, false);
+    });
+
+    await t.test('an older sticker keeps changing frames across overlapping history pages', () => {
+        const row=cases.motion;
+        assert.deepEqual(messages(row,'start',3),['Message 1','[动画表情]','Message 3','Message 4','Message 5']);
+        assert.equal(row.value.history.screens,3);
+        assert.equal(row.value.history.restored,true);
+        const sticker=row.value.messages[1];
+        assert.equal(sticker.direction,'incoming');
+        assert.equal(sticker.imageKey,undefined);
+        assert.match(sticker.imagePreview,/^data:image\/gif;base64,R0lGODlh/);
+        assert.ok(sticker.imagePreview.length<=96*1024);
+        assert.deepEqual([...new Set(row.colors)].sort(),['blue','red']);
+        assert.equal(row.animatedViews,1,'do not re-record the sticker on overlap or restoration');
     });
 
     await t.test('recognizes a WeChat 4 video between text bubbles and checks recycled durations', () => {

@@ -12,6 +12,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 use tauri_plugin_notification::NotificationExt;
 
 pub(super) fn broadcast_update_status(app: &AppHandle, core: &AppCore) {
+    #[cfg(target_os = "macos")]
+    super::host_menu::refresh_mac_help(app);
     let snap = core.updates.snapshot(&core.mcp_supervisor.snapshot());
     broadcast_to_main(app, "update-status", &json!(snap));
     let _ = app.emit("aichat-desktop:update-status", &snap);

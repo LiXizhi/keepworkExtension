@@ -376,15 +376,28 @@ function ConvertTo-WxStickerGif($frames,[int]$delay,[int]$limit) {
     Add-Type -AssemblyName PresentationCore,WindowsBase
     $out=[IO.MemoryStream]::new()
     try {
-        $count=0
+        $count=0; $previous=$null
         foreach ($url in $frames) {
+            # Hold still frames for their original duration without filling
+            # the byte budget before the first change in a slow animation.
+            if ($url -ceq $previous) {
+                $duration+=$delay
+                $out.Position=$delayOffset
+                $out.WriteByte($duration -band 255)
+                $out.WriteByte($duration -shr 8)
+                $out.Position=$out.Length
+                continue
+            }
             $stream=[IO.MemoryStream]::new([Convert]::FromBase64String($url.Split(',')[1]))
             $part=[IO.MemoryStream]::new()
             try {
                 $image=[Windows.Media.Imaging.BitmapImage]::new()
                 $image.BeginInit()
                 $image.CacheOption='OnLoad'
+                # Transparent artwork can change its non-background bounds.
+                # Decode subsequent crops onto the same GIF canvas.
                 $image.DecodePixelWidth=112
+                if ($count) { $image.DecodePixelHeight=$height }
                 $image.StreamSource=$stream
                 $image.EndInit()
                 $encoder=[Windows.Media.Imaging.GifBitmapEncoder]::new()
@@ -400,6 +413,7 @@ function ConvertTo-WxStickerGif($frames,[int]$delay,[int]$limit) {
                 $out.Write($loop,0,$loop.Length)
             }
             if ($image.PixelHeight -ne $height -or $out.Length+$data.Length -gt $limit) { break }
+            $previous=$url; $duration=$delay; $delayOffset=$out.Length+4
             $out.Write([byte[]](33,249,4,4,$delay,0,0,0),0,8)
             $out.Write($data,13,$data.Length-14)
             $count++
@@ -417,8 +431,8 @@ function Test-WxStickerSlot($record,$processId) {
         ($record.item.GetRuntimeId() -join '.') -ceq $record.id
 }
 function Add-WxStickerMotion($packet,$list,$handle,$records,[bool]$history,[int]$remaining) {
-    # A short in-memory preview, never the original file. Sample only the
-    # current viewport, in one bounded batch rather than delaying every scroll.
+    # Sample the verified viewport in one bounded batch. Only the encoded
+    # preview, never individual samples or the original file, leaves the reader.
     if (!$records.Count -or $packet.includeChatMedia -ne $true -or $remaining -le 0) { return }
     $area=$list.Current.BoundingRectangle
     $batch=@($records | Sort-Object { $_.rect.Top } -Descending | Select-Object -First 3)
@@ -472,7 +486,7 @@ function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
     if ($area.IsEmpty -or $area.Height -lt 36 -or $area.Width -lt 32) { throw 'chat-list' }
     $photosEnabled=$packet.rowKey -and $packet.action -cin 'read-chat','peek-chat' -and [object]::Equals($packet.window.imagePreview,$true) -and
         [object]::Equals($packet.includeImagePreviews,$true) -and [object]::Equals($packet.includeChatMedia,$true)
-    $rows=@(); $captures=@(); $slots=[Collections.Generic.List[int]]::new()
+    $rows=@(); $captures=@(); $stickers=@(); $slots=[Collections.Generic.List[int]]::new()
     $items=$list.FindAll('Children',(Property-Is ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)))
     foreach ($item in $items) {
         $c=$item.Current
@@ -514,7 +528,7 @@ function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
                 if ($side -cin 'incoming','outgoing') { $value.direction=$side }
                 if ($side -ceq 'covered' -or ($photosEnabled -and $row.message)) {
                     $slots.AddRange([int[]]@($rect.Left,$rect.Top,$rect.Right,$end))
-                    $captures+=@{value=$value;item=$item;rect=$rect;id=$id;kind=$row.kind;complete=[bool]$row.message;sticker=$row.sticker}
+                    $captures+=@{row=$row;value=$value;item=$item;rect=$rect;id=$id;kind=$row.kind;complete=[bool]$row.message;sticker=$row.sticker}
                 }
             }
         } elseif ($c.ClassName -cnotmatch '^mmui::Chat[A-Za-z]+ItemView$') { continue }
@@ -550,7 +564,6 @@ function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
         }
         if ($photosEnabled -and $packet.includeHistoryMedia -eq $true -and ($packet.includeHistory -eq $true -or $packet.action -ceq 'peek-chat') -and
             [object]::Equals($packet.window.history,$true)) {
-            $stickers=@()
             foreach ($record in $captures) {
                 if (!$record.complete -or (!$record.sticker -and $null -eq $record.value.videoDuration -and $record.kind -cne 'mmui::ChatImageItemView') -or
                     $record.value.direction -cnotin 'incoming','outgoing') { continue }
@@ -584,7 +597,37 @@ function Get-WxHistoryPage($packet,$list,[switch]$sampleStickers) {
     $atTop=$rows.Count -gt 0 -and [Math]::Abs($rows[0].top) -le 1
     $fits=$atTop -and $rows[-1].bottom -lt $area.Height-2
     $cutBottom=$rows.Count -gt 0 -and $rows[-1].bottom -gt $area.Height+1
-    return @{rows=$rows;mark=$mark;area=$area;handle=$handle;atTop=$atTop;fits=$fits;seekLatest=$true;cutBottom=$cutBottom}
+    return @{rows=$rows;stickers=$stickers;mark=$mark;area=$area;handle=$handle;atTop=$atTop;fits=$fits;seekLatest=$true;cutBottom=$cutBottom}
+}
+function Add-WxHistoryMotion($packet,$list,$page,$all,$guard) {
+    # Only after seeking the newest edge or accepting a contiguous older
+    # page. Map fresh UIA slots to the merged prefix, never by recycled id.
+    if (!$page.stickers.Count -or $guard.motionMs -ge 12000 -or $guard.motionBytes -lt 4096 -or
+        [DateTime]::UtcNow.AddSeconds(2) -ge $guard.until) { return }
+    $batch=@()
+    foreach ($slot in ($page.stickers | Sort-Object { $_.rect.Top } -Descending)) {
+        $index=[array]::IndexOf($page.rows,$slot.row)
+        if ($index -lt 0 -or $index -ge $all.Count) { continue }
+        $row=$all[$index]
+        if (!$row.sticker -or $row.sampled -or !$row.message.imagePreview -or
+            $row.message.direction -cne $slot.value.direction) { continue }
+        $row.sampled=$true
+        $slot.value=$row.message
+        $batch+=$slot
+        if ($batch.Count -eq 3) { break }
+    }
+    if (!$batch.Count) { return }
+    if ($guard.input.Changed()) { throw 'scan-user' }
+    Assert-WxHistoryList $packet $list
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    Add-WxStickerMotion $packet $list $page.handle $batch $true $guard.motionBytes
+    $guard.motionMs+=$watch.ElapsedMilliseconds
+    foreach ($slot in $batch) {
+        if ($slot.value.imagePreview.StartsWith('data:image/gif;')) { $guard.motionBytes-=$slot.value.imagePreview.Length }
+        [void]$slot.Remove('frames')
+    }
+    Assert-WxHistoryList $packet $list
+    if ($guard.input.Changed()) { throw 'scan-user' }
 }
 function Move-WxHistoryPage($packet,$list,$page,[int]$direction,$guard) {
     if ([DateTime]::UtcNow -ge $guard.until) { throw 'scan-timeout' }
@@ -768,10 +811,38 @@ function Get-WxHistoryOffset($page,$target) {
     $n=Get-WxHistoryOverlap $target.rows $page.rows
     if ($n) { return $page.rows[0].top-$target.rows[$target.rows.Count-$n].top }
 }
+# The Rust helper opts into one extra, bounded line on its private stdout pipe.
+# Copy display fields only. Never change the rows used for overlap or replies.
+function Write-WxHistoryPreview($packet,$page) {
+    $messages=@(); $stamp=$null; $remaining=144*1024
+    foreach ($row in $page.rows) {
+        if ($row.stamp) { $stamp=$row.stamp }
+        if (!$row.message) { continue }
+        $m=@{text=$row.message.text}
+        if ($stamp) { $m.time=$stamp }
+        if ($row.message.direction -cin 'incoming','outgoing') {
+            $m.direction=$row.message.direction
+            $image=$row.message.imagePreview
+            if ($packet.includeHistoryMedia -and $image -and $image.Length -le $remaining) {
+                $m.imagePreview=$image
+                $remaining-=$image.Length
+            }
+        }
+        if ($null -ne $row.message.videoDuration) { $m.videoDuration=$row.message.videoDuration }
+        $messages+=$m
+    }
+    if (!$messages.Count -or $messages.Count -gt 100) { return }
+    $frame=@{verified=$true;recipient=$packet.recipient;messages=$messages} | ConvertTo-Json -Depth 4 -Compress
+    if ([Text.Encoding]::UTF8.GetByteCount($frame) -le 512*1024) {
+        [Console]::Out.WriteLine('WX-PREVIEW '+$frame)
+        [Console]::Out.Flush()
+    }
+}
 function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow.AddSeconds(110)) {
     $guard=New-WxHistoryGuard $packet $list
     if ($guard.until -gt $deadline.AddSeconds(-15)) { $guard.until=$deadline.AddSeconds(-15) }
-    $first=Get-WxHistoryPage $packet $list -sampleStickers
+    $guard.motionMs=0; $guard.motionBytes=768*1024
+    $first=Get-WxHistoryPage $packet $list
     $h=@{version=2;maxMessages=100;screens=1;visibleCount=0;restored=$true;reason='unverified'}
     $unverifiedReason='empty'; $stoppedBeforeOlderPage=$false
     # Bind previews and delegated reply context to the original stable viewport
@@ -843,6 +914,11 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
         $guard.repeat=1
         $latest=$page.mark
         $all=@($page.rows)
+        Add-WxHistoryMotion $packet $list $page $all $guard
+        if ($packet.includeHistoryPreview -eq $true -and $page.seekLatest -and !$page.cutBottom) {
+            Assert-WxHistoryList $packet $list
+            Write-WxHistoryPreview $packet $page
+        }
         while ($all.Count) {
             # Count verified bubbles after merging, never per page.
             $count=0; $total=0
@@ -974,6 +1050,7 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
             }
             if ($prefix) { $all=@($next.rows[0..($prefix-1)])+$all }
             $h.screens++
+            Add-WxHistoryMotion $packet $list $page $all $guard
         }
     } catch {
         switch ($_.Exception.Message) {

@@ -163,6 +163,39 @@ function Select-Grant { [InputFixture]::Moving=$true;Wait-InboxConsentIdle }
     assert.doesNotMatch(check.error,/读取可见消息/);
 });
 
+test('a deferred account check never restores a window or switches tabs',windows,()=>{
+    const read=script.match(/^function Read-Window\(.*?^\}/ms)[0]
+        .replaceAll('[WxWindow]', '[VisibleFixture]')
+        .replaceAll('[Windows.Automation.AutomationElement]', '[VisibleFixture]');
+    const result=run(prelude+'\n'+read+String.raw`
+class VisibleFixture {
+    static [bool]$Hidden
+    static [bool]$Minimized
+    static [bool] IsWindowVisible([int]$h) {return ![VisibleFixture]::Hidden}
+    static [bool] IsIconic([int]$h) {return [VisibleFixture]::Minimized}
+    static [string] ClassName([int]$h) {return 'fixture'}
+    static [object] FromHandle([int]$h) {return @{Current=@{ProcessId=7}}}
+}
+function Resolve-Grant { 1 }
+function Restore-WxReadWindow { throw 'unexpected wake' }
+function Restore-WxChatTab { throw 'unexpected tab switch' }
+function Find-SessionList { if ($case -eq 'ready') { @{Current=@{ProcessId=7}} } }
+function Get-WxPage { @{rows=@(@{name='fixture'})} }
+$request=@{visibleOnly=$true}
+$results=foreach ($case in 'hidden','minimized','no-list','ready') {
+    [VisibleFixture]::Hidden=$case -eq 'hidden'
+    [VisibleFixture]::Minimized=$case -eq 'minimized'
+    Read-Window @{pid=7;unified=$true} $true
+}
+ConvertTo-Json -InputObject $results -Depth 4 -Compress
+`);
+    assert.match(result[0].status,/还原/);
+    assert.match(result[1].status,/还原/);
+    assert.equal(result[2].uiaUnavailable,true);
+    assert.equal(result[3].status,'已连接');
+    assert.equal(result[3].rows[0].name,'fixture');
+});
+
 test('the bundled OCR recognizes a synthetic conversation strip including rows below the old five-row limit', {
     skip: process.platform !== 'win32' || Number(require('node:os').release().split('.')[2]) < 17763,
 }, () => {

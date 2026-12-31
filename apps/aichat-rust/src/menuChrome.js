@@ -217,7 +217,7 @@ export function mountDesktopMenus({ host, shadow, left, invoke, menus, nativeMen
       mark.textContent = checked === true ? "✓" : "";
       const label = document.createElement("span");
       label.className = "menu-label";
-      label.textContent = translate(item.id, item.label);
+      label.textContent = english() && typeof item.labelEn === "string" ? item.labelEn : translate(item.id, item.label);
       const shortcut = document.createElement("span");
       shortcut.className = "menu-shortcut";
       shortcut.textContent = typeof item.shortcut === "string" ? item.shortcut : "";

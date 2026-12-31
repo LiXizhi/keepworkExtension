@@ -153,6 +153,13 @@ impl Fixture {
                         };
                         (mock.reply(&packet), gate)
                     };
+                    #[cfg(all(windows, not(target_vendor = "win7")))]
+                    if packet["includeHistoryPreview"] == true {
+                        wechat_native::HISTORY_PREVIEW.with(|slot| {
+                            slot.set(json!({"verified":true,"recipient":packet["recipient"],
+                                "messages":[{"text":"消息100"}]})).unwrap();
+                        });
+                    }
                     if let Some(gate) = gate {
                         let _ = gate.started.send(());
                         // When the operation is canceled, the receiver is dropped.
