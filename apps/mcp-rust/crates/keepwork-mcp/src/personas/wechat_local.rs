@@ -398,6 +398,16 @@ pub(super) fn save_page(
                         .as_str()
                         .filter(|url| valid_preview(fresh, url, PREVIEW_BUDGET))
                     {
+                        // This is a thumbnail-only update of the retained page.
+                        // A paused WeChat window can yield a still for a sticker
+                        // whose animation was already captured on that page.
+                        if url.starts_with("data:image/jpeg;")
+                            && prior["imagePreview"]
+                                .as_str()
+                                .is_some_and(|old| old.starts_with("data:image/gif;"))
+                        {
+                            continue;
+                        }
                         prior["imagePreview"] = json!(url);
                     }
                 }

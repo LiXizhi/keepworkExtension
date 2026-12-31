@@ -1,5 +1,7 @@
 use super::*;
 
+const STICKER_GIF: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAP8AAAAA/yH/C05FVFNDQVBFMi4wAwEAAAAh+QQEDAAAACwAAAAAAQABAAACAkQBACH5BAQMAAAALAAAAAABAAEAAAICTAEAOw==";
+
 fn native_connect() -> Value {
     json!({"action":"connect-windows","directoryVersion":1,"chatReadVersion":1,
         "historyVersion":2,"imagePreviewVersion":1,"windowsUnifiedConnectVersion":1,"windowsLocalHistoryVersion":1})
@@ -693,11 +695,17 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
     let mut live = bubbles(1, 86, "unverified");
     live["history"]["unverifiedReason"] = json!("gap");
     live["history"]["verifiedImageRange"] = json!(true);
+    let animation = STICKER_GIF;
+    let still = "data:image/jpeg;base64,/9j/AAAA";
+    live["messages"][83] = json!({"text":"[动画表情]","direction":"outgoing","imagePreview":animation});
+    live["messages"][84] = json!({"text":"[动画表情]","direction":"incoming","imagePreview":still});
     live["messages"][85] = json!({"text":"[图片]","direction":"incoming",
         "imagePreview":"data:image/jpeg;base64,/9j/AAAA","imageKey":STANDARD.encode([21; 32])});
     f.mock.lock().unwrap().receipt = Some(live.clone());
     for n in 0..2 {
         if n == 1 {
+            live["messages"][83]["imagePreview"] = json!(still);
+            live["messages"][84]["imagePreview"] = json!(animation);
             live["messages"][85]["imagePreview"] = json!("data:image/jpeg;base64,/9j/BBBB");
             f.mock.lock().unwrap().receipt = Some(live.clone());
         }
@@ -713,6 +721,8 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
         .await
         .unwrap();
     assert!(cached["imageFetchTicket"].is_null() && !cached.to_string().contains("imageKey"));
+    assert_eq!(cached["messages"][83]["imagePreview"], animation);
+    assert_eq!(cached["messages"][84]["imagePreview"], animation);
     assert_eq!(
         cached["messages"][85]["imagePreview"],
         live["messages"][85]["imagePreview"]
@@ -755,7 +765,7 @@ async fn native_local_previews_survive_restart_only_under_the_image_and_view_gra
         read[key] = json!(1);
     }
     let jpeg = "data:image/jpeg;base64,/9j/AAAA";
-    let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAP8AAAAA/yH/C05FVFNDQVBFMi4wAwEAAAAh+QQEDAAAACwAAAAAAQABAAACAkQBACH5BAQMAAAALAAAAAABAAEAAAICTAEAOw==";
+    let gif = STICKER_GIF;
     let mut data = bubbles(1, 9, "start");
     data["messages"][0] = json!({"text":"[图片]","direction":"incoming","imagePreview":jpeg,"imageKey":"never-cache"});
     data["messages"][1] = json!({"text":"[动画表情]","direction":"outgoing","imagePreview":gif});

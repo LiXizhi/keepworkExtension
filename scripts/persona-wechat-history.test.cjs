@@ -81,6 +81,20 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
         assert.equal(row.value.truncated, false);
     });
 
+    await t.test('an older sticker keeps changing frames across overlapping history pages', () => {
+        const row=cases.motion;
+        assert.deepEqual(messages(row,'start',3),['Message 1','[动画表情]','Message 3','Message 4','Message 5']);
+        assert.equal(row.value.history.screens,3);
+        assert.equal(row.value.history.restored,true);
+        const sticker=row.value.messages[1];
+        assert.equal(sticker.direction,'incoming');
+        assert.equal(sticker.imageKey,undefined);
+        assert.match(sticker.imagePreview,/^data:image\/gif;base64,R0lGODlh/);
+        assert.ok(sticker.imagePreview.length<=96*1024);
+        assert.deepEqual([...new Set(row.colors)].sort(),['blue','red']);
+        assert.equal(row.animatedViews,1,'do not re-record the sticker on overlap or restoration');
+    });
+
     await t.test('recognizes a WeChat 4 video between text bubbles and checks recycled durations', () => {
         assert.deepEqual(messages(cases.videos,'start',3),['Before','[视频]','After']);
         assert.deepEqual(cases.videos.value.messages[1],{text:'[视频]',videoDuration:'0:20',time:'04:59',direction:'incoming'});
