@@ -36,7 +36,10 @@ test('SSH host suggestions are on demand and cannot be discovered through the re
   const saved = await post({action: 'profiles'});
   assert.equal(saved.sshConfigApi, 'hosts-v1');
   assert.equal(saved.hosts, undefined);
-  assert.deepEqual(await post(discover), {
+  const discovered = await post(discover);
+  // OpenSSH configs can retain forward slashes on Windows.
+  const hosts = discovered.hosts.map(host => ({ ...host, identityFile: path.normalize(host.identityFile) }));
+  assert.deepEqual({ ...discovered, hosts }, {
     hosts: [{name:'studio', host:'studio.invalid', port:2222, user:'reader', identityFile:path.join(directory, 'fixture')}],
     partial: true,
   });
