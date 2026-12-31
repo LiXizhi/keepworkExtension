@@ -315,6 +315,8 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
     const {wechatWindowScript:source}=require('../src/core/wechatWindowScript.ts');
     const scan=source.slice(source.indexOf('function Read-Row('),source.indexOf('function Restore-WxReadWindow('))
         .replace('[Windows.Automation.AutomationElement]::FromHandle($handle)','$script:list');
+    const read=source.match(/^function Read-Window\(.*?^\}/ms)[0]
+        .replace('[Windows.Automation.AutomationElement]::FromHandle($handle)','$script:list');
     const fixture=`
         $ErrorActionPreference='Stop'
         Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
@@ -327,8 +329,11 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
             static [int] $largeIgnored
             static [int] $singleSteps
             static [int] $avatarCalls
+            static [bool] $capture
+            static [string] ClassName([IntPtr]$h){return 'fixture'}
             static [string[]] SessionAvatarSlots([IntPtr]$h,[int[]]$slots){
                 [WxWindow]::avatarCalls++
+                if([WxWindow]::capture){return @('fixture-avatar') * ($slots.Length/4)}
                 throw 'optional avatar capture failed'
             }
             static [bool] IsWindowVisible([IntPtr]$h){return $true}
@@ -422,6 +427,25 @@ test('Windows directory sorts Qt cells, keeps recycled IDs distinct and restores
         $withPhotos=Read-WxDirectory @{pid=12;chatReadVersion=1;imagePreview=$true} $null
         if(!$withPhotos.complete -or !$withPhotos.restored -or $withPhotos.rows.Count -ne 62 -or
            [WxWindow]::avatarCalls -ne 1){throw 'optional avatar capture blocked UIA scrolling'}
+        ${read}
+        [WxWindow]::position=0
+        [WxWindow]::avatarCalls=0
+        $request=@{action='read';visibleOnly=$true;includeDirectoryAvatars=$true}
+        $grant=@{pid=12;unified=$true;chatReadVersion=1;imagePreview=$false}
+        $plain=Read-Window $grant $true
+        if([WxWindow]::avatarCalls -or $plain.rows[0].avatarPreview){throw 'avatar capture without consent'}
+        $grant.imagePreview=$true
+        $failed=Read-Window $grant $true
+        if($failed.status -ne '已连接' -or $failed.rows[0].avatarPreview){throw 'avatar failure blocked connection'}
+        [WxWindow]::capture=$true
+        $visible=Read-Window $grant $true
+        if([WxWindow]::avatarCalls -ne 2 -or [WxWindow]::position -ne 0 -or $visible.rows.Count -ne 8 -or
+           @($visible.rows | Where-Object {$_.avatarPreview -eq 'fixture-avatar'}).Count -ne 8){
+            throw 'expected eight visible avatars without scrolling'
+        }
+        $request.uiaOnly=$true
+        $diagnostic=Read-Window $grant $true
+        if([WxWindow]::avatarCalls -ne 2 -or $diagnostic.rows[0].avatarPreview){throw 'capture during UIA diagnosis'}
         'ok'
     `;
     const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');

@@ -108,6 +108,23 @@ impl Default for Directory {
 }
 
 impl Directory {
+    pub(super) fn cache_avatars(&mut self, rows: &Value) {
+        for row in rows.as_array().into_iter().flatten() {
+            let (Some(key), Some(name), Some(url)) = (
+                row["key"].as_str(),
+                row["name"].as_str(),
+                row["avatarPreview"].as_str(),
+            ) else {
+                continue;
+            };
+            if !key.is_empty() && !name.trim().is_empty() && url.len() <= 10000
+                && url.starts_with("data:image/png;base64,iVBORw0KGgo")
+            {
+                self.avatars.insert(key.into(), (name.into(), url.into()));
+            }
+        }
+    }
+
     #[cfg(all(windows, not(target_vendor = "win7")))]
     pub(super) fn restore(&mut self, rows: &[Value], complete: bool) -> Result<(), PersonaError> {
         self.rows = rows
@@ -950,18 +967,7 @@ impl PersonaWechat {
                     .retain(|key, _| keys.contains(key));
             }
             if directory_photos {
-                for (row, raw) in rows
-                    .iter()
-                    .zip(value["rows"].as_array().into_iter().flatten())
-                {
-                    if let Some(url) = raw["avatarPreview"].as_str().filter(|s| {
-                        s.len() <= 10000 && s.starts_with("data:image/png;base64,iVBORw0KGgo")
-                    }) {
-                        b.directory
-                            .avatars
-                            .insert(row.key.clone(), (row.name.clone(), url.into()));
-                    }
-                }
+                b.directory.cache_avatars(&value["rows"]);
             }
             if !b.directory.complete && !b.directory.rows.is_empty() && !b.directory.local_display {
                 b.directory.refresh_visible(&rows);

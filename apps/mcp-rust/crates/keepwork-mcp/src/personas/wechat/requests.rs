@@ -773,8 +773,13 @@ impl PersonaWechat {
         let read_request = if visible_only {
             let mut request = read_request;
             request["visibleOnly"] = json!(true);
+            if window.image_preview && window.chat_read_version == Some(1) {
+                request["includeDirectoryAvatars"] = json!(true);
+            }
             request
         } else { read_request };
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let mut visible_directory = visible_only.then(directory::Directory::default);
         let read = op.call(read_request, CHANGED).await;
         if self.mac {
             window.system_capture = read.as_ref().ok()
@@ -793,6 +798,12 @@ impl PersonaWechat {
         }
         let snapshot: Snapshot = read
             .and_then(|v| {
+                // Keep avatar bytes in the local directory only. Snapshot rows
+                // deliberately omit them and are also used outside the sidebar.
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                if let Some(directory) = visible_directory.as_mut().filter(|_| window.image_preview) {
+                    directory.cache_avatars(&v["rows"]);
+                }
                 serde_json::from_value(v)
                     .map_err(|_| PersonaError::bad("微信窗口识别结果无效，请刷新重试。"))
             })
@@ -866,8 +877,8 @@ impl PersonaWechat {
             state.inbox = None;
         }
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        let directory = if visible_only {
-            directory::Directory::default()
+        let directory = if let Some(visible) = visible_directory {
+            visible
         } else if select && !self.mac && !snapshot.expired && snapshot.status == "已连接" {
             self.bind_local(owner, id, &window)?
         } else {

@@ -1667,7 +1667,8 @@ function Get-WxPage($grant) {
                     if ($fresh.ProcessId -ne $grant.pid -or $fresh.IsOffscreen -or $fresh.BoundingRectangle -ne $face.rect -or
                         $fresh.ClassName -cne 'mmui::ChatSessionCell' -or $fresh.AutomationId -cne ('session_item_'+$face.row.name) -or
                         (Get-WxRowKey $face.item) -cne $face.row.key) { continue }
-                    $directoryPhotos.byKey[$face.row.key]=@{name=$face.row.name;url=$url}
+                    if ($directoryPhotos.visibleOnly) { $face.row.avatarPreview=$url }
+                    else { $directoryPhotos.byKey[$face.row.key]=@{name=$face.row.name;url=$url} }
                     $directoryPhotos.remaining-=$url.Length
                 } catch { continue }
             }
@@ -2107,6 +2108,14 @@ function Read-Window($grant,[bool]$directory=$false) {
         return @{status='未能读取会话列表';notice='请打开微信聊天页，展开左侧会话列表并滚到顶部后点击刷新。若仍失败，微信可能未提供无障碍控件或本机无法识别列表。'}
     }
     if ($directory) {
+        # A deferred connection skips the full scan. Reuse its verified avatar
+        # slots only on the current page, leaving room in the 256 KiB read reply.
+        $directoryPhotos=$null
+        if ($visibleOnly -and $request.action -ceq 'read' -and $request.uiaOnly -ne $true -and
+            [object]::Equals($request.includeDirectoryAvatars,$true) -and $grant.chatReadVersion -eq 1 -and
+            [object]::Equals($grant.imagePreview,$true)) {
+            $directoryPhotos=@{visibleOnly=$true;byKey=@{};remaining=128*1024}
+        }
         try { return @{status='已连接';rows=@((Get-WxPage $grant).rows | Where-Object { !$_.cut })} }
         catch {
             if ($grant.unified -and $_.Exception.Message -eq 'chat-list') {

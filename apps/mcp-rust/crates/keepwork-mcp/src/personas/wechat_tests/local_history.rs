@@ -66,10 +66,15 @@ async fn busy_preflight_connects_only_a_readable_window_without_offline_access()
         m.selection["localHistoryAccount"] = Value::Null;
         m.selection["localHistoryDeferred"] = json!(true);
         m.selection["ocrFallback"] = json!(true);
+        m.snapshot["rows"][1]["avatarPreview"] = json!("https://invalid.example/avatar");
     }
     let view = f.action(native_connect()).await.unwrap();
     assert_eq!(view["status"], "已连接");
     assert_eq!(view["directoryRows"].as_array().unwrap().len(), 2);
+    assert_eq!(view["directoryRows"][0]["avatarPreview"], roster(2, false)["rows"][0]["avatarPreview"]);
+    assert!(view["directoryRows"][1]["avatarPreview"].is_null());
+    assert!(view["rows"][0]["avatarPreview"].is_null());
+    assert_eq!(view["directoryComplete"], false);
     assert!(view["localHistory"].is_null());
     assert!(view["localHistoryNotice"].as_str().unwrap().contains("未开启离线查看"));
     assert!(restart(&f).service.view("owner", "persona")["localHistory"].is_null());
@@ -77,12 +82,38 @@ async fn busy_preflight_connects_only_a_readable_window_without_offline_access()
         let mut m = f.mock.lock().unwrap();
         assert_eq!(m.calls[0]["allowVisibleOnly"], true);
         assert_eq!(m.calls[1]["visibleOnly"], true);
+        assert_eq!(m.calls[1]["includeDirectoryAvatars"], true);
+        assert_eq!(m.calls.len(), 2);
         assert!(m.calls[1]["window"]["localHistoryDeferred"].is_null());
         m.snapshot = json!({"status":"未能读取会话列表","uiaUnavailable":true});
     }
     assert!(f.action(native_connect()).await.is_err());
     assert_eq!(f.mock.lock().unwrap().calls.len(), 4); // no automatic OCR
     assert_eq!(f.service.view("owner", "persona")["directoryId"], view["directoryId"]);
+}
+
+#[tokio::test]
+async fn visible_connection_needs_both_image_support_and_native_consent_for_avatars() {
+    for (offered, granted) in [(true, false), (false, true)] {
+        let f = Fixture::new();
+        selected(&f);
+        {
+            let mut m = f.mock.lock().unwrap();
+            m.selection["localHistoryAccount"] = Value::Null;
+            m.selection["localHistoryDeferred"] = json!(true);
+            m.selection["imagePreview"] = json!(granted);
+        }
+        let mut request = native_connect();
+        if !offered {
+            request["imagePreviewVersion"] = Value::Null;
+        }
+        request["includeDirectoryAvatars"] = json!(true);
+        let view = f.action(request).await.unwrap();
+        assert_eq!(view["status"], "已连接");
+        assert!(f.mock.lock().unwrap().calls[1]["includeDirectoryAvatars"].is_null());
+        assert!(view["directoryRows"][0]["avatarPreview"].is_null());
+        assert!(view["rows"][0]["avatarPreview"].is_null());
+    }
 }
 
 #[tokio::test]
