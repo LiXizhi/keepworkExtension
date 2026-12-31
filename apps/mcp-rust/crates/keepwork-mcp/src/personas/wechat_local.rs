@@ -561,7 +561,9 @@ pub(super) fn screen_updates(
             latest = &visible[i + 1..];
             if latest.is_empty()
                 || latest.iter().all(media_placeholder)
-                || latest.iter().any(|m| old.iter().any(|v| v["text"] == m["text"]))
+                || latest
+                    .iter()
+                    .any(|m| old.iter().any(|v| v["text"] == m["text"]))
             {
                 return vec![];
             }

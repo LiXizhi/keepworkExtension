@@ -72,7 +72,10 @@ async fn history_preview_is_bound_to_one_active_read_and_never_saved_as_history(
     let (entered, release) = f.gate("read-chat");
     let check = async {
         entered.await.unwrap();
-        assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["includeHistoryPreview"], true);
+        assert_eq!(
+            f.mock.lock().unwrap().calls.last().unwrap()["includeHistoryPreview"],
+            true
+        );
         let page = f.action(probe.clone()).await.unwrap();
         assert_eq!(page["messages"][0]["text"], "消息100");
         let mut stale = probe.clone();
@@ -82,8 +85,14 @@ async fn history_preview_is_bound_to_one_active_read_and_never_saved_as_history(
         other["rowKey"] = json!("key2");
         other["recipient"] = json!("会话2");
         assert!(f.action(other).await.unwrap()["messages"].is_null());
-        assert!(f.service.history_preview("other", "persona", &probe).is_err());
-        assert_eq!(f.service.view("owner", "persona")["localHistory"]["rows"][0]["localState"], "missing");
+        assert!(f
+            .service
+            .history_preview("other", "persona", &probe)
+            .is_err());
+        assert_eq!(
+            f.service.view("owner", "persona")["localHistory"]["rows"][0]["localState"],
+            "missing"
+        );
         release.send(()).unwrap();
     };
     let (result, ()) = tokio::join!(f.action(read), check);
@@ -105,12 +114,18 @@ async fn busy_preflight_connects_only_a_readable_window_without_offline_access()
     let view = f.action(native_connect()).await.unwrap();
     assert_eq!(view["status"], "已连接");
     assert_eq!(view["directoryRows"].as_array().unwrap().len(), 2);
-    assert_eq!(view["directoryRows"][0]["avatarPreview"], roster(2, false)["rows"][0]["avatarPreview"]);
+    assert_eq!(
+        view["directoryRows"][0]["avatarPreview"],
+        roster(2, false)["rows"][0]["avatarPreview"]
+    );
     assert!(view["directoryRows"][1]["avatarPreview"].is_null());
     assert!(view["rows"][0]["avatarPreview"].is_null());
     assert_eq!(view["directoryComplete"], false);
     assert!(view["localHistory"].is_null());
-    assert!(view["localHistoryNotice"].as_str().unwrap().contains("未开启离线查看"));
+    assert!(view["localHistoryNotice"]
+        .as_str()
+        .unwrap()
+        .contains("未开启离线查看"));
     assert!(restart(&f).service.view("owner", "persona")["localHistory"].is_null());
     {
         let mut m = f.mock.lock().unwrap();
@@ -123,7 +138,10 @@ async fn busy_preflight_connects_only_a_readable_window_without_offline_access()
     }
     assert!(f.action(native_connect()).await.is_err());
     assert_eq!(f.mock.lock().unwrap().calls.len(), 4); // no automatic OCR
-    assert_eq!(f.service.view("owner", "persona")["directoryId"], view["directoryId"]);
+    assert_eq!(
+        f.service.view("owner", "persona")["directoryId"],
+        view["directoryId"]
+    );
 }
 
 #[tokio::test]
@@ -166,7 +184,10 @@ async fn busy_preflight_cannot_replace_saved_history_or_be_requested_by_the_brow
     }
     assert!(f.action(native_connect()).await.is_err());
     assert!(f.mock.lock().unwrap().calls[2]["allowVisibleOnly"].is_null());
-    assert_eq!(f.service.view("owner", "persona")["localHistory"]["id"], view["localHistory"]["id"]);
+    assert_eq!(
+        f.service.view("owner", "persona")["localHistory"]["id"],
+        view["localHistory"]["id"]
+    );
 }
 
 #[tokio::test]
@@ -347,7 +368,10 @@ async fn verified_reply_after_an_image_tail_survives_a_rescan_and_appends_once()
     let mut history = bubbles(1, 100, "limit");
     history["messages"][99]["text"] = json!("[图片]");
     f.mock.lock().unwrap().receipt = Some(history);
-    let saved = f.action(user_action(&view, "directory-read")).await.unwrap();
+    let saved = f
+        .action(user_action(&view, "directory-read"))
+        .await
+        .unwrap();
     let mut scan = user_action(&view, "directory-sync");
     scan["confirmed"] = json!(true);
     let mut rows = roster(65, true);
@@ -833,7 +857,8 @@ async fn gap_allows_only_fresh_verified_photos_without_replacing_better_history(
     live["history"]["verifiedImageRange"] = json!(true);
     let animation = STICKER_GIF;
     let still = "data:image/jpeg;base64,/9j/AAAA";
-    live["messages"][83] = json!({"text":"[动画表情]","direction":"outgoing","imagePreview":animation});
+    live["messages"][83] =
+        json!({"text":"[动画表情]","direction":"outgoing","imagePreview":animation});
     live["messages"][84] = json!({"text":"[动画表情]","direction":"incoming","imagePreview":still});
     live["messages"][85] = json!({"text":"[图片]","direction":"incoming",
         "imagePreview":"data:image/jpeg;base64,/9j/AAAA","imageKey":STANDARD.encode([21; 32])});

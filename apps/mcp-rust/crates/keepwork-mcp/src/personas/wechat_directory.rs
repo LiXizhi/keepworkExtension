@@ -14,29 +14,44 @@ pub(super) struct HistoryPreview {
 impl PersonaWechat {
     // This lookup never acquires the native window or starts another scan.
     // Dropping the operation also drops the screen, including on cancellation.
-    pub(super) fn history_preview(&self, owner: &str, id: &str, input: &Value) -> Result<Value, PersonaError> {
+    pub(super) fn history_preview(
+        &self,
+        owner: &str,
+        id: &str,
+        input: &Value,
+    ) -> Result<Value, PersonaError> {
         let state = self.lock();
         let b = Self::authorized_window(&state, owner, id)?;
-        if input["directoryId"] != b.directory.id || input["windowsHistoryPreviewVersion"] != 1
-            || !b.window.history || b.window.chat_read_version != Some(1)
+        if input["directoryId"] != b.directory.id
+            || input["windowsHistoryPreviewVersion"] != 1
+            || !b.window.history
+            || b.window.chat_read_version != Some(1)
         {
             return Err(PersonaError::bad(CHANGED));
         }
         let recipient = b.recipient_for(input)?;
-        let page = state.pending.as_ref()
+        let page = state
+            .pending
+            .as_ref()
             .filter(|p| p.owner == owner && p.id == id && p.cancel.is_some())
             .and_then(|p| p.history_preview.as_ref())
             .filter(|p| input["historyPreviewId"] == p.request && input["rowKey"] == p.row)
             .and_then(|p| p.page.get());
-        let Some(page) = page else { return Ok(json!({"pending":true})) };
-        if page["verified"] != true || page["recipient"] != recipient ||
-            !page["messages"].as_array().is_some_and(|rows| !rows.is_empty() && rows.len() <= 100
-                && rows.iter().all(|m| m["text"].is_string()))
+        let Some(page) = page else {
+            return Ok(json!({"pending":true}));
+        };
+        if page["verified"] != true
+            || page["recipient"] != recipient
+            || !page["messages"].as_array().is_some_and(|rows| {
+                !rows.is_empty() && rows.len() <= 100 && rows.iter().all(|m| m["text"].is_string())
+            })
         {
             return Err(PersonaError::bad(CHANGED));
         }
-        Ok(json!({"verified":true,"recipient":recipient,"historyPreviewId":input["historyPreviewId"],
-            "messages":page["messages"]}))
+        Ok(
+            json!({"verified":true,"recipient":recipient,"historyPreviewId":input["historyPreviewId"],
+            "messages":page["messages"]}),
+        )
     }
 }
 
@@ -154,7 +169,9 @@ impl Directory {
             ) else {
                 continue;
             };
-            if !key.is_empty() && !name.trim().is_empty() && url.len() <= 10000
+            if !key.is_empty()
+                && !name.trim().is_empty()
+                && url.len() <= 10000
                 && url.starts_with("data:image/png;base64,iVBORw0KGgo")
             {
                 self.avatars.insert(key.into(), (name.into(), url.into()));
@@ -878,18 +895,23 @@ impl PersonaWechat {
             }
             let operation = self.begin(&mut state, owner, id, true);
             #[cfg(all(windows, not(target_vendor = "win7")))]
-            if action == "directory-read" && packet["includeHistory"] == true && !self.mac
-                && !wechat_native::uia_only() && input["windowsHistoryPreviewVersion"] == 1
+            if action == "directory-read"
+                && packet["includeHistory"] == true
+                && !self.mac
+                && !wechat_native::uia_only()
+                && input["windowsHistoryPreviewVersion"] == 1
             {
-                if let Some(request) = input["historyPreviewId"].as_str()
+                if let Some(request) = input["historyPreviewId"]
+                    .as_str()
                     .filter(|s| s.len() == 36 && uuid::Uuid::parse_str(s).is_ok())
                 {
                     let page = std::sync::Arc::new(std::sync::OnceLock::new());
-                    state.pending.as_mut().expect("reserved").history_preview = Some(HistoryPreview {
-                        request: request.into(),
-                        row: input["rowKey"].as_str().unwrap_or_default().into(),
-                        page: page.clone(),
-                    });
+                    state.pending.as_mut().expect("reserved").history_preview =
+                        Some(HistoryPreview {
+                            request: request.into(),
+                            row: input["rowKey"].as_str().unwrap_or_default().into(),
+                            page: page.clone(),
+                        });
                     packet["includeHistoryPreview"] = json!(true);
                     preview = Some(page);
                 }
