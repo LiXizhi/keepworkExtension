@@ -157,6 +157,7 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
     $ocr=[object]::Equals($request.offerOcrInbox,$true)
     $offerLocal=[object]::Equals($request.offerLocalHistory,$true) -and $request.uiaOnly -ne $true -and
         [object]::Equals($offerChatRead,$true) -and [object]::Equals($request.offerHistory,$true)
+    $canDeferLocal=$unified -and !$ocr -and !$request.savedInboxScope -and [object]::Equals($request.allowVisibleOnly,$true)
     if ($ocr) { $offerChatRead=$false; $offerTargetDraft=$false }
     $form = New-Object Windows.Forms.Form -Property @{
         Text='Keepwork · 连接本机微信窗口'; Width=520; Height=280; StartPosition='CenterScreen'
@@ -270,6 +271,9 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
                 Left=40;Top=($allow.Top+26);Width=437;Height=48;UseMnemonic=$false
                 Text='本机 OCR 会核对微信号，可能切到微信。重启后，同一 Keepwork 账号和分身可在微信未启动时只读查看。可在渠道设置中撤销。'
             }
+            if ($canDeferLocal) {
+                $localDetails.Text='本机 OCR 可能切到微信核对账号。系统持续报告输入时只连接可见窗口。核验后，同一账号和分身可离线只读查看，可在渠道设置撤销。'
+            }
             $form.Controls.AddRange(@($localOption,$localDetails))
             $form.Height+=80; $allow.Top+=80; $cancel.Top+=80
             $form.AutoScroll=$true
@@ -369,7 +373,15 @@ function Select-Grant($persona, $offerSessionSend, $offerChatRead, $offerTargetD
         $local=$offerLocal -and $localOption.Enabled -and $localOption.Checked -and ($ocr -or $grant.history)
         if ($ocr -or $local) {
             $timer.Stop()
-            Wait-InboxConsentIdle
+            # Some desktops continuously update GetLastInputInfo. Only the
+            # preflight may fall back to a passive read, never a started scan.
+            try { Wait-InboxConsentIdle }
+            catch {
+                if (!$canDeferLocal -or !$local -or $_.Exception.Message -cne 'scan-user') { throw }
+                if (!(Resolve-Grant $grant)) { throw 'gone' }
+                $grant.localHistoryDeferred=$true
+                return $grant
+            }
             # A UIA grant uses only the verified account. Do not import any
             # background collection, send or other OCR permissions from this probe.
             $profile=Get-InboxIdentity $grant.Clone() $true -localHistory $local
@@ -2050,7 +2062,11 @@ function Restore-WxReadWindow($grant,$handle,[bool]$requireList) {
 function Read-Window($grant,[bool]$directory=$false) {
     $handle=Resolve-Grant $grant
     if (!$handle) { return @{status='微信窗口已关闭或更换，请重新选择窗口';expired=$true} }
-    if ($directory -and ![WxWindow]::IsWindowVisible($handle)) {
+    $visibleOnly=[object]::Equals($request.visibleOnly,$true)
+    if ($visibleOnly) {
+        # Do not wake, restore or switch tabs while input is active.
+        if (!$grant.unified -or !$directory) { throw 'chat-permission' }
+    } elseif ($directory -and ![WxWindow]::IsWindowVisible($handle)) {
         Restore-WxReadWindow $grant $handle (!$grant.unified)
     } elseif ([WxWindow]::IsIconic($handle)) {
         [void][WxWindow]::ShowWindowAsync($handle,9) # SW_RESTORE, only after consent.
@@ -2069,7 +2085,7 @@ function Read-Window($grant,[bool]$directory=$false) {
         }
         $list=Find-SessionList $root
         if ($list) { break }
-        if ($grant.unified -and !$attempted) {
+        if ($grant.unified -and !$visibleOnly -and !$attempted) {
             $attempted=$true
             [void](Restore-WxChatTab $grant $handle $root)
         }
