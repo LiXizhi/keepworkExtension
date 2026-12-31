@@ -113,7 +113,7 @@ const HOST_COMMAND_ALIASES: &[(&str, &str)] = &[
     ("help:open-keepwork", "open-keepwork"),
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MenuContextState {
     pub local_source_available: bool,
@@ -251,42 +251,96 @@ fn view_menu() -> Value {
     ])
 }
 
-fn help_menu(state: &MenuContextState) -> Value {
-    let mut items: Vec<Value> = vec![
-        json!({ "id": "check-updates", "label": "检查更新…" }),
-        json!({ "type": "separator" }),
-        json!({
-            "id": "menu-info:mcp",
-            "label": format!("MCP：{} {}（{}）", state.mcp_state, state.mcp_version, state.mcp_owner),
-            "enabled": false
-        }),
+// The Windows popup and the macOS menu bar consume the same ordered rows.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum HelpRow {
+    Separator {
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+    Item {
+        id: &'static str,
+        label: String,
+        #[serde(rename = "labelEn")]
+        english: String,
+        enabled: bool,
+    },
+}
+
+pub(crate) fn help_menu(state: &MenuContextState) -> Vec<HelpRow> {
+    let separator = || HelpRow::Separator { kind: "separator" };
+    let action = |id, label: &str, english: &str| HelpRow::Item {
+        id,
+        label: label.into(),
+        english: english.into(),
+        enabled: true,
+    };
+    let info = |id, label: String, english: Option<String>| HelpRow::Item {
+        id,
+        english: english.unwrap_or_else(|| label.clone()),
+        label,
+        enabled: false,
+    };
+    let mcp = format!("{} {}", state.mcp_state, state.mcp_version);
+    let mut items = vec![
+        action("check-updates", "检查更新…", "Check for updates…"),
+        separator(),
+        info(
+            "menu-info:mcp",
+            format!("MCP：{mcp}（{}）", state.mcp_owner),
+            Some(format!("MCP: {mcp} ({})", state.mcp_owner)),
+        ),
     ];
     if !state.mcp_error.trim().is_empty() {
-        items.push(json!({ "id": "menu-info:mcp-error", "label": clip(&state.mcp_error, 80), "enabled": false }));
+        items.push(info(
+            "menu-info:mcp-error",
+            clip(&state.mcp_error, 80),
+            None,
+        ));
     }
-    items.push(json!({ "id": "mcp-status", "label": "查看状态…", "enabled": true }));
-    items.push(json!({ "id": "mcp-dashboard", "label": "打开 Dashboard" }));
-    items.push(json!({ "id": "mcp-restart", "label": "重启 Keepwork MCP", "enabled": true }));
-    items.push(json!({ "type": "separator" }));
-    items.push(json!({ "id": "open-browser", "label": "在浏览器中打开" }));
-    items.push(json!({ "id": "local-source", "label": "使用本地源码服务器…" }));
-    items.push(json!({ "id": "published-site", "label": "使用线上服务器" }));
-    items.push(json!({ "id": "menu-info:entry", "label": state.entry_url, "enabled": false }));
-    items.push(json!({ "type": "separator" }));
-    items.push(json!({ "id": "menu-info:update", "label": state.update_label, "enabled": false }));
+    items.extend([
+        action("mcp-status", "查看状态…", "View status…"),
+        action("mcp-dashboard", "打开 Dashboard", "Open Dashboard"),
+        action("mcp-restart", "重启 Keepwork MCP", "Restart Keepwork MCP"),
+        separator(),
+        action("open-browser", "在浏览器中打开", "Open in browser"),
+        action(
+            "local-source",
+            "使用本地源码服务器…",
+            "Use local source server…",
+        ),
+        action("published-site", "使用线上服务器", "Use online server"),
+        info("menu-info:entry", state.entry_url.clone(), None),
+        separator(),
+        info(
+            "menu-info:update",
+            state.update_label.clone(),
+            Some(
+                state
+                    .update_label
+                    .replace("桌面更新：", "Desktop update: ")
+                    .replace(
+                        "MCP 更新将在退出并重新打开后生效",
+                        "MCP update takes effect after restarting the app",
+                    ),
+            ),
+        ),
+    ]);
     if !state.update_error.trim().is_empty() {
-        items.push(json!({
-            "id": "menu-info:update-error",
-            "label": format!("更新失败：{}", clip(&state.update_error, 80)),
-            "enabled": false
-        }));
+        let error = clip(&state.update_error, 80);
+        items.push(info(
+            "menu-info:update-error",
+            format!("更新失败：{error}"),
+            Some(format!("Update failed: {error}")),
+        ));
     }
-    items.push(json!({
-        "id": "menu-info:version",
-        "label": format!("桌面版本 {}", state.desktop_version),
-        "enabled": false
-    }));
-    Value::Array(items)
+    items.push(info(
+        "menu-info:version",
+        format!("桌面版本 {}", state.desktop_version),
+        Some(format!("Desktop version {}", state.desktop_version)),
+    ));
+    items
 }
 
 /// 按字符（而不是字节/UTF-16 单元）截断，避免截断多字节中文。
@@ -300,7 +354,7 @@ pub fn menu_payload(menu_id: &str, state: &MenuContextState) -> Option<Value> {
         "file" => file_menu(state),
         "edit" => edit_menu(),
         "view" => view_menu(),
-        "help" => help_menu(state),
+        "help" => json!(help_menu(state)),
         _ => return None,
     };
 

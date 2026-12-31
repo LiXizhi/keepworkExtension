@@ -824,6 +824,8 @@ pub fn run() {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let _ = core_bg.mcp_supervisor.ensure_started(false).await;
+                    #[cfg(target_os = "macos")]
+                    super::host_menu::refresh_mac_help(&app_bg);
                     let _ = core_bg.local_model_supervisor.ensure_started(false).await;
                     let channels = fetch_tray_channels(MCP_PORT, &core_bg.mcp_home).await;
                     if let Ok(mut guard) = core_bg.channels.lock() {

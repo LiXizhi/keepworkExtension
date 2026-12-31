@@ -377,8 +377,8 @@ pub(super) async fn desktop_run_menu_command(
     Ok(true)
 }
 
-fn menu_context(state: &AppCore) -> MenuContextState {
-    let settings = state.settings();
+// Help refreshes during downloads. Keep it independent of settings files and source discovery.
+pub(super) fn help_context(state: &AppCore) -> MenuContextState {
     let mcp = state.mcp_supervisor.snapshot();
     let updates = state.updates.snapshot(&mcp);
     let entry_url = state
@@ -392,10 +392,6 @@ fn menu_context(state: &AppCore) -> MenuContextState {
         format!("桌面更新：{}", updates.desktop.state)
     };
     MenuContextState {
-        local_source_available: resolve_local_aichat_source_dir().is_some(),
-        local_source_enabled: state.local_source_enabled.load(Ordering::Relaxed),
-        pet_visible: settings.pet_visible,
-        open_at_login: state.login_startup.is_enabled(),
         mcp_state: mcp.state,
         mcp_owner: mcp.owner,
         mcp_error: mcp.error,
@@ -404,6 +400,7 @@ fn menu_context(state: &AppCore) -> MenuContextState {
         entry_url,
         update_label,
         update_error: updates.desktop.error,
+        ..Default::default()
     }
 }
 
@@ -439,7 +436,17 @@ pub(super) async fn desktop_open_menu(
     if render_mode.as_deref().is_some_and(|mode| mode != "shell") {
         return Err("Unsupported menu render mode".to_string());
     }
-    let ctx = menu_context(&state);
+    let ctx = if menu_id == "help" {
+        help_context(&state)
+    } else {
+        MenuContextState {
+            local_source_available: resolve_local_aichat_source_dir().is_some(),
+            local_source_enabled: state.local_source_enabled.load(Ordering::Relaxed),
+            pet_visible: state.settings().pet_visible,
+            open_at_login: state.login_startup.is_enabled(),
+            ..Default::default()
+        }
+    };
     let mut payload =
         menu_payload(&menu_id, &ctx).ok_or_else(|| format!("Unsupported menu: {menu_id}"))?;
     payload["anchor"] = json!({ "left": left, "bottom": bottom });

@@ -200,8 +200,9 @@ pub async fn execute_host_command(
             open_in_system_browser(&format!("http://127.0.0.1:{MCP_PORT}/dashboard"))?;
         }
         "mcp-restart" => {
-            let _ = core.mcp_supervisor.restart().await?;
+            let result = core.mcp_supervisor.restart().await;
             broadcast_update_status(app, core);
+            result?;
         }
         "mcp-status" => show_mcp_status(app, core).await?,
         "open-browser" => {
@@ -438,21 +439,6 @@ pub(super) fn setup_mac_native_menu(
         core.login_startup.is_enabled(),
         None::<&str>,
     )?;
-    let mac_mcp_dashboard = MenuItem::with_id(
-        app,
-        "help:mcp-dashboard",
-        mac_menu_text(language, "打开本地 MCP 面板"),
-        true,
-        None::<&str>,
-    )?;
-    let mac_restart_mcp = MenuItem::with_id(
-        app,
-        "help:restart-mcp",
-        mac_menu_text(language, "重启本地 MCP 服务"),
-        true,
-        None::<&str>,
-    )?;
-
     let app_sub = Submenu::with_items(
         app,
         "Keepwork",
@@ -604,34 +590,81 @@ pub(super) fn setup_mac_native_menu(
             &mac_toggle_startup,
         ],
     )?;
-    let mac_help_version = MenuItem::with_id(
-        app,
-        "help:desktop-version",
-        format!("{} {APP_VERSION}", mac_menu_text(language, "桌面版本")),
-        false,
-        None::<&str>,
-    )?;
-    let help_sub = Submenu::with_items(
-        app,
-        mac_menu_text(language, "帮助"),
-        true,
-        &[
-            &mac_mcp_dashboard,
-            &mac_restart_mcp,
-            &MenuItem::with_id(
-                app,
-                "help:check-updates",
-                mac_menu_text(language, "检查更新…"),
-                true,
-                None::<&str>,
-            )?,
-            &PredefinedMenuItem::separator(app)?,
-            &mac_help_version,
-        ],
-    )?;
+    let help_sub = Submenu::new(app, mac_menu_text(language, "帮助"), true)?;
+    let mut help = MacHelp {
+        submenu: help_sub.clone(),
+        english: language == "en",
+        rows: Vec::new(),
+    };
+    help.refresh(app, core)?;
     let mac_menu = Menu::with_items(app, &[&app_sub, &file_sub, &edit_sub, &view_sub, &help_sub])?;
     app.set_menu(mac_menu)?;
+    app.manage(std::sync::Mutex::<Option<MacHelp>>::default());
+    *app.state::<std::sync::Mutex<Option<MacHelp>>>()
+        .lock()
+        .unwrap() = Some(help);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct MacHelp {
+    submenu: Submenu<tauri::Wry>,
+    english: bool,
+    rows: Vec<crate::menu::HelpRow>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacHelp {
+    fn refresh(&mut self, app: &AppHandle, core: &AppCore) -> tauri::Result<()> {
+        use crate::menu::{help_menu, HelpRow};
+        let rows = help_menu(&super::commands::help_context(core));
+        if self.rows == rows {
+            return Ok(());
+        }
+        self.rows.clear();
+        for index in (0..self.submenu.items()?.len()).rev() {
+            self.submenu.remove_at(index)?;
+        }
+        for row in &rows {
+            match row {
+                HelpRow::Separator { .. } => {
+                    self.submenu.append(&PredefinedMenuItem::separator(app)?)?
+                }
+                HelpRow::Item {
+                    id,
+                    label,
+                    english,
+                    enabled,
+                } => {
+                    let title = if self.english { english } else { label };
+                    self.submenu.append(&MenuItem::with_id(
+                        app,
+                        *id,
+                        title,
+                        *enabled,
+                        None::<&str>,
+                    )?)?;
+                }
+            }
+        }
+        self.rows = rows;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn refresh_mac_help(app: &AppHandle) {
+    // Serialize with language changes and read the latest state on the UI thread.
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(state) = handle.try_state::<std::sync::Mutex<Option<MacHelp>>>() {
+            if let Some(help) = state.lock().unwrap().as_mut() {
+                if let Err(err) = help.refresh(&handle, &handle.state::<Arc<AppCore>>()) {
+                    eprintln!("Failed to refresh Help menu: {err}");
+                }
+            }
+        }
+    });
 }
 
 pub(super) fn show_host_error(app: &AppHandle, message: &str) {
