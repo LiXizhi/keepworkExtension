@@ -236,6 +236,49 @@ fn saved_pictures_are_deduplicated_checked_and_retrievable_without_a_listing() {
 }
 
 #[test]
+fn reselecting_a_picture_folder_rechecks_bytes_and_never_overwrites_existing_files() {
+    for different in [false, true] {
+        let temp = Temp::new();
+        let id = temp.select("pick-save")["id"].clone();
+        let key = STANDARD.encode([11u8; 32]);
+        let url = picture_url(ImageFormat::Png, 360, 240);
+        let mut input = json!({"scope":"a","id":id,"imageKey":key,"dataUrl":url});
+        temp.call("save", input.clone()).unwrap();
+        let original = fs::read_dir(temp.folder())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = fs::read(&original).unwrap();
+        temp.select("pick");
+        let new_id = temp.select("pick-save")["id"].clone();
+        let find = json!({"scope":"a","id":new_id,"imageKey":key});
+        assert_eq!(temp.call("lookup", find.clone()).unwrap(), Value::Null);
+        input["id"] = new_id;
+        if different {
+            input["dataUrl"] = json!(picture_url(ImageFormat::Png, 480, 320));
+        }
+        let link = temp.0.join("outside");
+        fs::hard_link(&original, &link).unwrap();
+        assert!(temp.call("save", input.clone()).is_err());
+        fs::remove_file(link).unwrap();
+        assert_eq!(temp.call("save", input.clone()).unwrap(), true);
+        assert_eq!(temp.call("save", input.clone()).unwrap(), true);
+        assert_eq!(
+            fs::read_dir(temp.folder()).unwrap().count(),
+            if different { 2 } else { 1 }
+        );
+        assert_eq!(fs::read(original).unwrap(), bytes);
+        let (_, expected) = viewer_copy(input["dataUrl"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            temp.call("lookup", find).unwrap(),
+            format!("data:image/png;base64,{}", STANDARD.encode(expected))
+        );
+    }
+}
+
+#[test]
 fn rejects_fake_thumbnails_redirects_and_non_image_payloads() {
     let temp = Temp::new();
     let grant = temp.select("pick-save");
