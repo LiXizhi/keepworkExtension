@@ -443,6 +443,7 @@ function Invoke-HistoryCase($name,$screens,[int]$start=0) {
     }
     $script:switched=$false
     $packet=@{rowKey='fixture-key';recipient=$script:selectedRecipient;includeHistory=$true;window=@{pid=12;chatReadVersion=1;history=$true}}
+    if ($name -eq 'overshoot') { $packet.includeHistoryPreview=$true }
     if ($script:scenario -in 'jump-gap','jump-loop','jump-rebuild-input') { $packet.includeHistoryMedia=$true }
     $list=@{id='fixture-transcript'}
     if ($name -eq 'history-motion') {
@@ -739,7 +740,13 @@ foreach ($variant in 'both-edges','changed-id','changed-text','changed-height','
 }
 $short=@($scrolled[0..2])
 $short[-1].atTop=$true
-$cases.overshoot=Invoke-HistoryCase 'overshoot' $short 1
+$originalOut=[Console]::Out
+$frames=New-Object IO.StringWriter
+try {
+    [Console]::SetOut($frames)
+    $cases.overshoot=Invoke-HistoryCase 'overshoot' $short 1
+} finally { [Console]::SetOut($originalOut) }
+$cases.preview=$frames.ToString().Trim()
 $plain=New-Page 'undated' @('u1=没有时间条','u2=早期消息','u3=最近消息')
 $plain.fits=$true
 $cases.undated=Invoke-HistoryCase 'undated' @($plain)

@@ -216,6 +216,8 @@ impl Binding {
 }
 
 struct Pending {
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    history_preview: Option<directory::HistoryPreview>,
 #[cfg(all(windows, not(target_vendor = "win7")))]
     inbox_poll: bool,
     owner: String,
@@ -467,6 +469,8 @@ impl PersonaWechat {
         let (sender, canceled) = oneshot::channel();
         state.pending = Some(Pending {
             #[cfg(all(windows, not(target_vendor = "win7")))]
+            history_preview: None,
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             inbox_poll: false,
             owner: owner.into(),
             id: id.into(),
@@ -710,6 +714,7 @@ impl PersonaWechat {
                         if !self.mac && !wechat_native::uia_only() && snapshot.status == "已连接" && !binding.window.draft_only {
                             view["windowsChatRefreshVersion"] = json!(1);
                             view["windowsChatFollowVersion"] = json!(1);
+                            view["windowsHistoryPreviewVersion"] = json!(1);
                         }
                     }
                 }

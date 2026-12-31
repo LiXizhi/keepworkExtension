@@ -58,6 +58,40 @@ fn restart(f: &Fixture) -> Fixture {
 }
 
 #[tokio::test]
+async fn history_preview_is_bound_to_one_active_read_and_never_saved_as_history() {
+    let f = Fixture::new();
+    let view = synced(&f).await;
+    assert_eq!(view["windowsHistoryPreviewVersion"], 1);
+    let mut read = user_action(&view, "directory-read");
+    read["windowsHistoryPreviewVersion"] = json!(1);
+    read["historyPreviewId"] = json!(uuid::Uuid::new_v4().to_string());
+    let mut probe = read.clone();
+    probe["action"] = json!("directory-history-preview");
+    assert_eq!(f.action(probe.clone()).await.unwrap()["pending"], true);
+    f.mock.lock().unwrap().receipt = Some(bubbles(1, 100, "limit"));
+    let (entered, release) = f.gate("read-chat");
+    let check = async {
+        entered.await.unwrap();
+        assert_eq!(f.mock.lock().unwrap().calls.last().unwrap()["includeHistoryPreview"], true);
+        let page = f.action(probe.clone()).await.unwrap();
+        assert_eq!(page["messages"][0]["text"], "消息100");
+        let mut stale = probe.clone();
+        stale["historyPreviewId"] = json!("stale");
+        assert!(f.action(stale).await.unwrap()["messages"].is_null());
+        let mut other = probe.clone();
+        other["rowKey"] = json!("key2");
+        other["recipient"] = json!("会话2");
+        assert!(f.action(other).await.unwrap()["messages"].is_null());
+        assert!(f.service.history_preview("other", "persona", &probe).is_err());
+        assert_eq!(f.service.view("owner", "persona")["localHistory"]["rows"][0]["localState"], "missing");
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(f.action(read), check);
+    assert_eq!(result.unwrap()["messages"].as_array().unwrap().len(), 100);
+    assert!(f.action(probe).await.unwrap()["messages"].is_null());
+}
+
+#[tokio::test]
 async fn busy_preflight_connects_only_a_readable_window_without_offline_access() {
     let f = Fixture::new();
     selected(&f);

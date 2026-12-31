@@ -4,6 +4,43 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 #[cfg(all(windows, not(target_vendor = "win7")))]
+pub(super) struct HistoryPreview {
+    request: String,
+    row: String,
+    page: std::sync::Arc<std::sync::OnceLock<Value>>,
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+impl PersonaWechat {
+    // This lookup never acquires the native window or starts another scan.
+    // Dropping the operation also drops the screen, including on cancellation.
+    pub(super) fn history_preview(&self, owner: &str, id: &str, input: &Value) -> Result<Value, PersonaError> {
+        let state = self.lock();
+        let b = Self::authorized_window(&state, owner, id)?;
+        if input["directoryId"] != b.directory.id || input["windowsHistoryPreviewVersion"] != 1
+            || !b.window.history || b.window.chat_read_version != Some(1)
+        {
+            return Err(PersonaError::bad(CHANGED));
+        }
+        let recipient = b.recipient_for(input)?;
+        let page = state.pending.as_ref()
+            .filter(|p| p.owner == owner && p.id == id && p.cancel.is_some())
+            .and_then(|p| p.history_preview.as_ref())
+            .filter(|p| input["historyPreviewId"] == p.request && input["rowKey"] == p.row)
+            .and_then(|p| p.page.get());
+        let Some(page) = page else { return Ok(json!({"pending":true})) };
+        if page["verified"] != true || page["recipient"] != recipient ||
+            !page["messages"].as_array().is_some_and(|rows| !rows.is_empty() && rows.len() <= 100
+                && rows.iter().all(|m| m["text"].is_string()))
+        {
+            return Err(PersonaError::bad(CHANGED));
+        }
+        Ok(json!({"verified":true,"recipient":recipient,"historyPreviewId":input["historyPreviewId"],
+            "messages":page["messages"]}))
+    }
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
 struct HistoryImages {
     recipient: String,
     verified_row: String,
@@ -591,6 +628,8 @@ impl PersonaWechat {
         let resume = action == "directory-resume";
         let mut new_pause = false;
         #[cfg(all(windows, not(target_vendor = "win7")))]
+        let mut preview = None;
+        #[cfg(all(windows, not(target_vendor = "win7")))]
         let mut issue_ticket = false;
         let (mut op, packet, recipient) = {
             let mut state = self.lock();
@@ -835,6 +874,23 @@ impl PersonaWechat {
                 }
             }
             let operation = self.begin(&mut state, owner, id, true);
+            #[cfg(all(windows, not(target_vendor = "win7")))]
+            if action == "directory-read" && packet["includeHistory"] == true && !self.mac
+                && !wechat_native::uia_only() && input["windowsHistoryPreviewVersion"] == 1
+            {
+                if let Some(request) = input["historyPreviewId"].as_str()
+                    .filter(|s| s.len() == 36 && uuid::Uuid::parse_str(s).is_ok())
+                {
+                    let page = std::sync::Arc::new(std::sync::OnceLock::new());
+                    state.pending.as_mut().expect("reserved").history_preview = Some(HistoryPreview {
+                        request: request.into(),
+                        row: input["rowKey"].as_str().unwrap_or_default().into(),
+                        page: page.clone(),
+                    });
+                    packet["includeHistoryPreview"] = json!(true);
+                    preview = Some(page);
+                }
+            }
             state.pending.as_mut().expect("reserved").directory_scan = sync;
             #[cfg(all(windows, not(target_vendor = "win7")))]
             if follow {
@@ -867,9 +923,14 @@ impl PersonaWechat {
         let history_media = packet["includeHistoryMedia"] == true;
         let image_cache = packet["includeImageCache"] == true;
         let directory_photos = packet["includeDirectoryAvatars"] == true;
-        let result = op
-            .call(packet, if send { UNKNOWN_SEND } else { CHANGED })
-            .await;
+        let native = op.call(packet, if send { UNKNOWN_SEND } else { CHANGED });
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        let result = match preview {
+            Some(slot) => wechat_native::HISTORY_PREVIEW.scope(slot, native).await,
+            None => native.await,
+        };
+        #[cfg(not(all(windows, not(target_vendor = "win7"))))]
+        let result = native.await;
         #[cfg(all(windows, not(target_vendor = "win7")))]
         if (sync || action == "directory-read")
             && input["windowsUnifiedConnectVersion"] == 1

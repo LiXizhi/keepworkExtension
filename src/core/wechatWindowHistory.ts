@@ -811,6 +811,33 @@ function Get-WxHistoryOffset($page,$target) {
     $n=Get-WxHistoryOverlap $target.rows $page.rows
     if ($n) { return $page.rows[0].top-$target.rows[$target.rows.Count-$n].top }
 }
+# The Rust helper opts into one extra, bounded line on its private stdout pipe.
+# Copy display fields only. Never change the rows used for overlap or replies.
+function Write-WxHistoryPreview($packet,$page) {
+    $messages=@(); $stamp=$null; $remaining=144*1024
+    foreach ($row in $page.rows) {
+        if ($row.stamp) { $stamp=$row.stamp }
+        if (!$row.message) { continue }
+        $m=@{text=$row.message.text}
+        if ($stamp) { $m.time=$stamp }
+        if ($row.message.direction -cin 'incoming','outgoing') {
+            $m.direction=$row.message.direction
+            $image=$row.message.imagePreview
+            if ($packet.includeHistoryMedia -and $image -and $image.Length -le $remaining) {
+                $m.imagePreview=$image
+                $remaining-=$image.Length
+            }
+        }
+        if ($null -ne $row.message.videoDuration) { $m.videoDuration=$row.message.videoDuration }
+        $messages+=$m
+    }
+    if (!$messages.Count -or $messages.Count -gt 100) { return }
+    $frame=@{verified=$true;recipient=$packet.recipient;messages=$messages} | ConvertTo-Json -Depth 4 -Compress
+    if ([Text.Encoding]::UTF8.GetByteCount($frame) -le 512*1024) {
+        [Console]::Out.WriteLine('WX-PREVIEW '+$frame)
+        [Console]::Out.Flush()
+    }
+}
 function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow.AddSeconds(110)) {
     $guard=New-WxHistoryGuard $packet $list
     if ($guard.until -gt $deadline.AddSeconds(-15)) { $guard.until=$deadline.AddSeconds(-15) }
@@ -888,6 +915,10 @@ function Read-WxHistory($packet,$list,$initial,$ids,$deadline=[DateTime]::UtcNow
         $latest=$page.mark
         $all=@($page.rows)
         Add-WxHistoryMotion $packet $list $page $all $guard
+        if ($packet.includeHistoryPreview -eq $true -and $page.seekLatest -and !$page.cutBottom) {
+            Assert-WxHistoryList $packet $list
+            Write-WxHistoryPreview $packet $page
+        }
         while ($all.Count) {
             # Count verified bubbles after merging, never per page.
             $count=0; $total=0

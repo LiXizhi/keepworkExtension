@@ -56,6 +56,13 @@ test('Windows WeChat history reads only verified pages of the selected chat', {s
 
     await t.test('restores a middle position after the clipped top step overshoots it', () => {
         const row=cases.overshoot;
+        assert.match(cases.preview,/^WX-PREVIEW /);
+        const first=JSON.parse(cases.preview.slice('WX-PREVIEW '.length));
+        assert.equal(first.recipient,'Fixture chat');
+        assert.equal(first.verified,true);
+        assert.equal(first.messages.at(-1).text,'Message 102');
+        assert.ok(first.messages.length<row.value.messages.length);
+        assert.ok(!cases.preview.includes('imageKey'));
         assert.equal(messages(row,'start',0).at(-1),'Message 102');
         assert.equal(row.value.history.restored,true);
         assert.equal(row.position,1);

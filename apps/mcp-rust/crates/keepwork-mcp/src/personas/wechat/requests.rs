@@ -567,6 +567,11 @@ impl PersonaWechat {
             Some("connect-windows-direct" | "connect-mac-accessibility") => true,
             Some("connect-windows") if !self.mac => true,
             #[cfg(all(windows, not(target_vendor = "win7")))]
+            Some("directory-history-preview") if !self.mac && !wechat_native::uia_only() => {
+                if !still_exists() { return Err(PersonaError::bad(CHANGED)); }
+                return self.history_preview(owner, id, input);
+            }
+            #[cfg(all(windows, not(target_vendor = "win7")))]
             Some("directory-refresh") if !self.mac && !wechat_native::uia_only() => {
                 if !still_exists() { return Err(PersonaError::bad(CHANGED)); }
                 return self.refresh_open_chat(owner, id, input).await;
