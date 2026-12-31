@@ -682,6 +682,7 @@ impl PersonaWechat {
                             ));
                         }
                         packet["action"] = json!("read-chat");
+                        #[cfg(all(windows, not(target_vendor = "win7")))]
                         if follow
                             && (!binding.window.history
                                 || input["draftSession"] != binding.draft_session
