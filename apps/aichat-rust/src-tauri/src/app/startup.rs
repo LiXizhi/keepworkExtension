@@ -955,33 +955,49 @@ pub fn run() {
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = (&app, &core_for_events);
-                // Keep DMG staging and signature checks off the event thread.
+                // Keep BLE/WinRT teardown, Bumi cleanup, and DMG/installer checks
+                // off the event thread so WinRT callbacks cannot race DLL unload.
                 // Hiding the main window never requests process exit.
-                if let tauri::RunEvent::ExitRequested { code: Some(0), api, .. } = &event {
-                    if core_for_events.quitting.load(Ordering::Relaxed)
-                        && !core_for_events.replacing_instance.load(Ordering::Relaxed)
-                        && !automatic_exit_finished.load(Ordering::Acquire)
-                    {
+                if let tauri::RunEvent::ExitRequested { code, api, .. } = &event {
+                    let exit_code = code.unwrap_or(0);
+                    let quitting = core_for_events.quitting.load(Ordering::Relaxed);
+                    let replacing = core_for_events.replacing_instance.load(Ordering::Relaxed);
+                    let should_install_updates = *code == Some(0) && quitting && !replacing;
+                    let needs_async_shutdown = should_install_updates
+                        || quitting
+                        || replacing
+                        || voice.has_active_workers();
+                    if needs_async_shutdown && !automatic_exit_finished.load(Ordering::Acquire) {
                         api.prevent_exit();
                         if automatic_exit_started.swap(true, Ordering::AcqRel) {
                             return;
                         }
+                        core_for_events.remote_demo.stop(&voice);
                         let finished = Arc::clone(&automatic_exit_finished);
                         let core = Arc::clone(&core_for_events);
+                        let voice = Arc::clone(&voice);
                         let app = app.clone();
                         #[cfg(any(target_os = "macos", windows))]
                         let bumi = app.state::<Arc<super::bumi::Control>>().inner().clone();
                         tauri::async_runtime::spawn(async move {
+                            let _ = voice
+                                .shutdown_and_wait(std::time::Duration::from_secs(4))
+                                .await;
                             #[cfg(any(target_os = "macos", windows))]
                             bumi.shutdown().await;
-                            tauri::async_runtime::spawn_blocking(move || {
-                                if let Err(error) = core.updates.install_on_exit() {
-                                    core.updates.record_install_failure(&error);
-                                    eprintln!("自动更新未启动，保留下载包供下次重试：{error}");
-                                }
+                            if should_install_updates {
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    if let Err(error) = core.updates.install_on_exit() {
+                                        core.updates.record_install_failure(&error);
+                                        eprintln!("自动更新未启动，保留下载包供下次重试：{error}");
+                                    }
+                                    finished.store(true, Ordering::Release);
+                                    app.exit(exit_code);
+                                });
+                            } else {
                                 finished.store(true, Ordering::Release);
-                                app.exit(0);
-                            });
+                                app.exit(exit_code);
+                            }
                         });
                         return;
                     }

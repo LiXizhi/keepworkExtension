@@ -428,6 +428,7 @@ pub struct RemoteVoice {
     demo_mode: watch::Sender<DemoMode>,
     main_window: watch::Sender<MainWindowVoiceState>,
     auto_events: watch::Sender<()>,
+    workers: watch::Sender<usize>,
     recording_focus: std::sync::OnceLock<Box<RecordingFocusCallback>>,
     single_tap: std::sync::OnceLock<Box<SingleTapCallback>>,
     bumi_target: std::sync::OnceLock<Box<BumiTargetCallback>>,
@@ -498,11 +499,13 @@ impl RemoteVoice {
         let (auto_events, _) = watch::channel(());
         let (demo_mode, _) = watch::channel(DemoMode::default());
         let (main_window, _) = watch::channel(MainWindowVoiceState::default());
+        let (workers, _) = watch::channel(0);
         Self {
             config_path,
             auto_events,
             demo_mode,
             main_window,
+            workers,
             recording_focus: std::sync::OnceLock::new(),
             single_tap: std::sync::OnceLock::new(),
             bumi_target: std::sync::OnceLock::new(),
@@ -958,7 +961,9 @@ impl RemoteVoice {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let service = Arc::clone(self);
+            let worker = WorkerGuard::acquire(&self.workers);
             tauri::async_runtime::spawn(async move {
+                let _worker = worker;
                 let result =
                     ble::run(&service, generation, config, receiver, toolbar_attempt).await;
                 service.finish(generation, result.err());
@@ -1080,6 +1085,29 @@ impl RemoteVoice {
         };
         self.publish_key_activity(activity, None);
     }
+
+    pub fn has_active_workers(&self) -> bool {
+        *self.workers.borrow() > 0
+    }
+
+    /// Signals all background BLE workers to stop and waits up to `limit` for
+    /// them to finish releasing WinRT/CoreBluetooth handles before process exit.
+    pub async fn shutdown_and_wait(&self, limit: std::time::Duration) -> bool {
+        self.shutdown();
+        let mut rx = self.workers.subscribe();
+        if *rx.borrow_and_update() == 0 {
+            return true;
+        }
+        tokio::time::timeout(limit, async {
+            while *rx.borrow_and_update() > 0 {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
     #[cfg(windows)]
     pub fn set_windows_key_mode(&self, mode: WindowsKeyMode) -> Result<VoiceSnapshot, String> {
         let mut inner = self.inner.lock().unwrap();
@@ -1170,7 +1198,9 @@ impl RemoteVoice {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let service = Arc::clone(self);
+            let worker = WorkerGuard::acquire(&self.workers);
             tauri::async_runtime::spawn(async move {
+                let _worker = worker;
                 let result = ble::scan_devices(&receiver).await;
                 match result {
                     Ok(devices) => {
@@ -1258,7 +1288,9 @@ impl RemoteVoice {
             inner.automatic.monitor_started = true;
             let mut changes = self.auto_events.subscribe();
             let weak = Arc::downgrade(self);
+            let worker = WorkerGuard::acquire(&self.workers);
             tauri::async_runtime::spawn(async move {
+                let _worker = worker;
                 let mut setup_shown = false;
                 loop {
                     let Some(service) = weak.upgrade() else {
@@ -1902,6 +1934,26 @@ impl RemoteVoice {
 impl Drop for RemoteVoice {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+struct WorkerGuard {
+    workers: watch::Sender<usize>,
+}
+
+impl WorkerGuard {
+    fn acquire(workers: &watch::Sender<usize>) -> Self {
+        workers.send_modify(|count| *count += 1);
+        Self {
+            workers: workers.clone(),
+        }
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.workers
+            .send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 pub(super) async fn cancelled(cancel: &mut watch::Receiver<bool>) {

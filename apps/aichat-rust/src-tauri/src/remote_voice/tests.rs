@@ -1484,3 +1484,53 @@ async fn live_remote_session_reaches_ready_across_reconnects_without_repairing()
     std::fs::remove_dir_all(profile).unwrap();
     eprintln!("[live] report\n{}", report.join("\n"));
 }
+
+#[tokio::test]
+async fn shutdown_and_wait_drains_active_workers_before_returning() {
+    let voice = Arc::new(RemoteVoice::new(Path::new("unused-voice-fixture")));
+    assert!(!voice.has_active_workers());
+    assert!(
+        voice
+            .shutdown_and_wait(std::time::Duration::from_millis(50))
+            .await
+    );
+
+    let voice = Arc::new(RemoteVoice::new(Path::new("unused-voice-fixture")));
+    let (cancel, mut receiver) = watch::channel(false);
+    {
+        let mut inner = voice.inner.lock().unwrap();
+        inner.generation = 1;
+        inner.cancel = Some(cancel);
+        inner.snapshot.running = true;
+    }
+    let guard = WorkerGuard::acquire(&voice.workers);
+    assert!(voice.has_active_workers());
+    let worker = tokio::spawn(async move {
+        let _guard = guard;
+        let _ = receiver.changed().await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    });
+
+    let drained = voice
+        .shutdown_and_wait(std::time::Duration::from_secs(1))
+        .await;
+    assert!(drained);
+    assert!(!voice.has_active_workers());
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_and_wait_returns_false_when_worker_exceeds_timeout() {
+    let voice = Arc::new(RemoteVoice::new(Path::new("unused-voice-fixture")));
+    let guard = WorkerGuard::acquire(&voice.workers);
+    assert!(voice.has_active_workers());
+
+    let drained = voice
+        .shutdown_and_wait(std::time::Duration::from_millis(30))
+        .await;
+    assert!(!drained);
+    assert!(voice.has_active_workers());
+
+    drop(guard);
+    assert!(!voice.has_active_workers());
+}
